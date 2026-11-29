@@ -67,6 +67,8 @@ fi
 docker info >/dev/null
 docker compose version >/dev/null
 cd -- "$project_dir"
+# Surface conflicts early: Hearth owns a fixed port map (see FIRST_TIME_INSTALL.md).
+bash deploy/reserve-hearth-ports.sh || true
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' || {
   echo 'Python 3.12 or newer is required. Install a supported Python version, then retry.' >&2
   exit 1
