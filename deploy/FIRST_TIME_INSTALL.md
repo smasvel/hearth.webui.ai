@@ -13,6 +13,38 @@ opencode.ai models, generated OpenCode/Continue client configurations, live logs
 request metrics, system statistics, quizzes, and user administration are also
 supported. Availability depends on installed models, backends, and host hardware.
 
+## Port reservations
+
+Hearth uses a fixed port map. Do not assign these ports to other applications;
+`deploy/reserve-hearth-ports.sh` checks for conflicts during first-time install and
+prints a warning when an unexpected listener is present.
+
+| Port | Owner |
+|---:|---|
+| 5443 | Hearth web UI (HTTPS) |
+| 8443 | Caddy LM Studio gateway on the LAN / Tailscale app proxy |
+| 8444 | Caddy Lemonade gateway |
+| 8445 | Caddy vLLM gateway |
+| 8446 | Caddy KoboldCPP gateway |
+| 8447 | Caddy FastFlowLM gateway |
+| 1234 | LM Studio OpenAI-compatible API |
+| 13305 | Lemonade API |
+| 13306 | Lemonade guard shim (Caddy upstream) |
+| 13307 | LM Studio compatibility shim (Caddy upstream and Hearth model tests) |
+| 8000 | vLLM OpenAI-compatible API |
+| 5001 | KoboldCPP API |
+| 13308 | KoboldCPP compatibility shim |
+| 52625 | FastFlowLM API |
+| 52626 | FastFlowLM tool shim (Caddy upstream) |
+| 8008 | q38rocm llama-server |
+| 8765 | Hearth backend control broker |
+| 55432 | Hearth PostgreSQL host port |
+| 2019 | Caddy admin API (shared with the system Caddy install) |
+
+The Tailscale Serve entries for Hearth are 8443 (web UI) and the Caddy gateway ports
+above. Other applications must not reserve these numbers on this host; for example, a
+Tailscale Serve on 8447 previously prevented Hearth's Caddy from starting.
+
 The Lemonade gateway removes disabled tool schemas for `tool_choice: none`, avoiding
 native parser failures on ordinary answers. Restart `lemonade-guard-shim.service`
 after updating the gateway code to apply this behavior.
