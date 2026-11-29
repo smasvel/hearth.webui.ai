@@ -38,7 +38,10 @@ and retry from Models. On Linux, `lmstudio.service` can appear active while the 
 server has stopped; the system `lmstudio-server.service` user unit installed by Hearth
 keeps both processes healthy at boot, so only a manual LM Studio restart should ever put
 them out of sync. Confirm the configured endpoint responds instead of relying on
-service status alone.
+service status alone. Newer GGUF architectures (for example `inkling2_loop`) require a
+current LM Studio llama.cpp runtime. The first-time installer updates installed
+llama.cpp runtimes automatically; if a load still reports `unknown model architecture`,
+run `lms runtime update llama.cpp -y` and reload the model from Models.
 
 ## Windows, macOS, and Linux release bundles
 
