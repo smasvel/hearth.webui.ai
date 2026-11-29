@@ -40,7 +40,12 @@ if __name__ == '__main__':
             else:
                 wire()
             break
-        except requests.RequestException:
+        except requests.RequestException as exc:
             if attempt == 29:
-                raise
+                # Caddy's admin endpoint being down must not restart the whole
+                # compatibility proxy — the shim still serves port 13307 for
+                # Hearth's live tests and chat, so degrade to unwired routing.
+                print(f'Hearth proxy routing skipped: Caddy admin unavailable ({exc}).',
+                      file=sys.stderr, flush=True)
+                break
             time.sleep(1)
