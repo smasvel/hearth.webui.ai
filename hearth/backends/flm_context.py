@@ -115,7 +115,9 @@ def _model_assets(directory, tokenizer_mtime, template_mtime):
     from tokenizers import Tokenizer
     root = Path(directory)
     tokenizer = Tokenizer.from_file(str(root / 'tokenizer.json'))
-    env = Environment()
+    # The template is a trusted installed model file, not user-supplied markup; autoescape
+    # would corrupt prompt rendering. Rendered output goes to the model, never to a browser.
+    env = Environment()  # nosec B701
     def fail(message):
         raise ValueError(message)
     env.globals['raise_exception'] = fail
