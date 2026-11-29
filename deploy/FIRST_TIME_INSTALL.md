@@ -1,5 +1,18 @@
 # First-time installation
 
+## Features
+
+Hearth provides streaming chat with saved conversations and attachments, local and
+hosted model management with configurable context and reasoning, model evaluation and
+saved test reports, durable OpenCode coding agents with schedules and skills, web
+research with verified browser output and searchable history, and cross-chat recall
+using local embeddings. Voice support includes accurate local speech recognition,
+spoken replies, and a floating hands-free voice call with an animated assistant.
+Image and video generation run through local Lemonade-backed runtimes. Hosted
+opencode.ai models, generated OpenCode/Continue client configurations, live logs,
+request metrics, system statistics, quizzes, and user administration are also
+supported. Availability depends on installed models, backends, and host hardware.
+
 The Lemonade gateway removes disabled tool schemas for `tool_choice: none`, avoiding
 native parser failures on ordinary answers. Restart `lemonade-guard-shim.service`
 after updating the gateway code to apply this behavior.
@@ -46,7 +59,10 @@ Open **Downloads** with backend search fields empty. Catalogs and suggestions th
 browsing load automatically; search for a model to narrow results or search backends that
 require a query. Choose Download to install a model. Fresh Ubuntu setup automatically
 downloads required media models: Whisper-Small, kokoro-v1, Anima-Turbo, and Wan 2.2.
-Reserve about 13 GB of cache space plus temporary download headroom. Setup stops if any
+Hearth's preferred speech recognition model, faster-whisper large-v3-turbo, is cached
+separately under `~/.local/share/hearth/voice` on first use. Reserve about 13 GB of
+cache space plus temporary download headroom for the Lemonade media models, and about
+1.6 GB for the local speech model. Setup stops if any
 required model cannot be downloaded or verified. The separate `Ornith-1.5-9B-GGUF`
 chat model remains optional; `--skip-model-download` skips only that download. On
 Downloads, use **Exclude unknown support** to hide
@@ -1216,9 +1232,20 @@ Hearth uses each Lemonade image model's configured size
 and step defaults. Load an image model from the Models page before generating images.
 Generated image cards include **Copy image**, **Share**, and **Download image** controls.
 
-Microphone transcription and hands-free recording use Lemonade's Whisper-Small speech
-model; spoken replies use kokoro-v1. Hearth loads both at startup and restores them if
-Lemonade evicts them for inactivity. FFmpeg is required for audio processing.
+Microphone transcription and hands-free recording prefer a local faster-whisper
+large-v3-turbo speech model, which is more accurate than Lemonade's Whisper-Small on
+accents and mixed-language speech. The model is cached under
+`~/.local/share/hearth/voice`; set `HEARTH_VOICE_DIR` to use another location and
+`HEARTH_STT_MODEL` to choose a different faster-whisper model. If the local model is
+unavailable, Hearth falls back to Lemonade's Whisper-Small. Spoken replies use
+kokoro-v1, which Hearth loads at startup and restores if Lemonade evicts it for
+inactivity. FFmpeg is required for audio processing.
+The phone button in the chat composer opens a floating, draggable voice call with an
+animated assistant. It listens continuously using voice-activity detection, transcribes
+each utterance with the configured local speech model, streams a short reply from the selected chat model,
+and speaks it aloud sentence by sentence. Spoken turns are saved into the active chat
+conversation, so they also appear in the typed transcript. Grant the browser microphone
+access when prompted; the call can be ended with the × button on the floating panel.
 
 Text-to-video uses Wan 2.2 TI2V-5B Q4 with the Vulkan `sd-cli` bundled in the Lemonade
 container. Install and start the Docker-based Lemonade backend, and keep its Hugging Face

@@ -15,7 +15,7 @@
 | Model evaluation | Compatibility and tool-use checks, reasoning and safety evaluations, saved reports, and user-managed test scenarios |
 | Coding agents | OpenCode tasks, live progress, workspace checkpoints, verification commands, schedules, and reusable skills |
 | Research and memory | Web search and browser-based page retrieval, searchable browse history, and cross-chat recall using local embeddings |
-| Voice and translation | Microphone transcription, spoken replies, and supported local text, image, and video translation workflows |
+| Voice and translation | Accurate local speech recognition with faster-whisper, spoken replies, a floating hands-free voice call with an animated assistant, and supported local text, image, and video translation workflows |
 | Image and video | Local image generation through Lemonade and Anima-Turbo; text-to-video with Wan 2.2 through Lemonade's bundled sd.cpp runtime |
 | Hosted models | Optional opencode.ai catalog access for chat and agent assignments |
 | Coding clients | Authenticated OpenAI-compatible endpoints and generated configurations for OpenCode, Continue, and compatible clients |
@@ -96,6 +96,10 @@ successful local measurements.
 | Model tests | Coding agents |
 |---|---|
 | ![Hearth model tests and saved results](docs/screenshots/model-tests.png) | ![Hearth agent task editor](docs/screenshots/agents.png) |
+
+| Voice call |
+|---|
+| ![Hearth floating voice call](docs/screenshots/voice-call.png) |
 
 ## Installation
 
