@@ -41,7 +41,10 @@ them out of sync. Confirm the configured endpoint responds instead of relying on
 service status alone. Newer GGUF architectures (for example `inkling2_loop`) require a
 current LM Studio llama.cpp runtime. The first-time installer updates installed
 llama.cpp runtimes automatically; if a load still reports `unknown model architecture`,
-run `lms runtime update llama.cpp -y` and reload the model from Models.
+run `lms runtime update llama.cpp -y` and reload the model from Models. Large vision
+models such as `inkling2-mini-26.4b-a3.4b-unbound` can abort the Vulkan engine with
+`vk::Queue::submit: ErrorDeviceLost` when loaded with a very large context window; set
+their Models-page loading context to 8192 tokens and reload.
 
 ## Windows, macOS, and Linux release bundles
 
