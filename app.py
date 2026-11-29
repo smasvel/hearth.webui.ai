@@ -6372,9 +6372,30 @@ def api_voice_ask():
         except Exception as exc:
             yield "data: " + json.dumps({"error": str(exc)}) + "\n\n"
         answer = "".join(parts).strip()
-        if answer and conversation_id and user_id:
+        final = answer
+        if answer:
+            # The spoken reply is deliberately short; before it lands in the typed
+            # transcript, ask the same model to review it and produce a clean final
+            # answer. Falls back to the spoken text if the review call fails.
+            review = [
+                {"role": "system", "content": (
+                    "Review the draft answer to the user's question. Correct any "
+                    "mistake, remove emotion tags and spoken-only filler, and return a "
+                    "concise, complete final answer. Do not add markdown or lists.")},
+                {"role": "user", "content": f"Question: {message}\n\nDraft answer: {answer}"},
+            ]
             try:
-                chat_store.add_message(conversation_id, "assistant", answer,
+                reviewed = _collect_completion(review, served_model, temperature=0.3,
+                                               max_tokens=1024,
+                                               session_id=conversation_id or None).strip()
+                if reviewed:
+                    final = think_block.sub("", think_tag.sub("", tool_marker.sub("", reviewed))).strip()
+            except Exception as exc:
+                app.logger.warning("Voice answer review failed: %s", exc)
+            yield "data: " + json.dumps({"summary": final}) + "\n\n"
+        if final and conversation_id and user_id:
+            try:
+                chat_store.add_message(conversation_id, "assistant", final,
                                        model=model or None, backend="hearth-voice")
             except Exception:
                 pass
