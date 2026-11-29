@@ -94,7 +94,9 @@ def clear_all(*, user_id=None) -> None:
         if user_id is None:
             conn.execute("TRUNCATE TABLE request_metrics RESTART IDENTITY")
         else:
-            conn.execute("DELETE FROM request_metrics WHERE user_id = %s", (user_id,))
+            # The metrics dashboard is admin-only and includes gateway/shim rows that
+            # carry no Hearth user, so a reset must clear those too.
+            conn.execute("DELETE FROM request_metrics WHERE user_id = %s OR user_id IS NULL", (user_id,))
 
 
 def _window_clause(hours: float | None, user_id=None) -> tuple[str, list]:
@@ -103,7 +105,9 @@ def _window_clause(hours: float | None, user_id=None) -> tuple[str, list]:
         conditions.append("ts >= %s")
         params.append(time.time() - hours * 3600)
     if user_id is not None:
-        conditions.append("user_id = %s")
+        # Caddy gateway and inline-shim traffic has no signed-in Hearth user; include
+        # those unattributed rows so the admin dashboard shows all real traffic.
+        conditions.append("(user_id = %s OR user_id IS NULL)")
         params.append(user_id)
     return (" WHERE " + " AND ".join(conditions) if conditions else ""), params
 

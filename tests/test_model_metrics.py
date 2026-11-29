@@ -23,6 +23,16 @@ class ModelReportTests(unittest.TestCase):
         metrics_store.record(source="opencode", backend="lemonade", model="model-a",
                              request_type="chat_completion", ask_category="code", **fields)
 
+    def test_admin_view_includes_unattributed_gateway_rows(self):
+        metrics_store.record(source="opencode", backend="lmstudio", model="owned",
+                             user_id="admin", status=200)
+        metrics_store.record(source="lan", backend="lmstudio", model="gateway",
+                             status=200)
+        summary = metrics_store.summary(1, user_id="admin")
+        self.assertEqual(summary["totals"]["requests"], 2)
+        recent = metrics_store.recent(hours=1, user_id="admin")
+        self.assertEqual(recent["total"], 2)
+
     def test_report_counts_coverage_errors_and_reviewed_accuracy(self):
         self.record(status=200, completion_tokens=100, tokens_per_sec=10, duration_ms=1000)
         self.record(status=400, duration_ms=200)
