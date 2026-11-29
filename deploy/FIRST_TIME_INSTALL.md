@@ -76,7 +76,9 @@ llama.cpp runtimes automatically; if a load still reports `unknown model archite
 run `lms runtime update llama.cpp -y` and reload the model from Models. Large vision
 models such as `inkling2-mini-26.4b-a3.4b-unbound` need the current llama.cpp runtime
 to load at their full 65,536-token window; older runtimes abort with
-`vk::Queue::submit: ErrorDeviceLost` or report an unknown architecture.
+`vk::Queue::submit: ErrorDeviceLost` or report an unknown architecture. Hearth lets
+large vision models use LM Studio's automatic GPU placement; forcing full GPU offload
+on them aborts the engine with `SIGABRT` on shared-memory GPUs.
 
 ## Windows, macOS, and Linux release bundles
 

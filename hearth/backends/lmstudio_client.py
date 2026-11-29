@@ -121,6 +121,10 @@ def default_gpu_offload(model_key: str) -> str:
         catalog = json.loads(_run_lms(['ls', '--json'], timeout=15))
         model = next((m for m in catalog if m.get('modelKey') == model_key), {})
         size = model.get('sizeBytes')
+        # Large vision models need LM Studio's automatic placement: forcing full GPU
+        # offload on a UMA GPU aborts the engine with vk::DeviceLostError mid-load.
+        if model.get('vision') or (isinstance(size, (int, float)) and size > 14_000_000_000):
+            return 'auto'
         budget = (gtt + vram) * 0.75
         if isinstance(size, (int, float)) and size > budget > 0:
             # Round down so the chosen ratio cannot exceed the weight budget.
@@ -156,7 +160,9 @@ def load_model(
         args += ["-c", str(context_length)]
     if ttl:
         args += ["--ttl", str(ttl)]
-    args += ["--gpu", str(gpu) if gpu is not None else default_gpu_offload(model_key)]
+    offload = gpu if gpu is not None else default_gpu_offload(model_key)
+    if offload != "auto":
+        args += ["--gpu", str(offload)]
     _run_lms(args, timeout=900)
 
 
