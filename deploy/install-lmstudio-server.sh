@@ -27,6 +27,17 @@ fi
 user_dir=$HOME/.config/systemd/user
 mkdir -p "$user_dir"
 
+# Newer GGUF architectures (for example inkling2_loop) need a current llama.cpp
+# runtime. Keep installed LM Studio engines up to date on first install, but never
+# fail setup when the runtime catalog is unreachable — the model load error will
+# point the admin at the update command in the installation guide.
+lms_bin=$HOME/.lmstudio/bin/lms
+if [[ -x $lms_bin ]]; then
+  echo 'Updating LM Studio llama.cpp runtimes (needed for newer model architectures)…'
+  timeout 300 "$lms_bin" runtime update llama.cpp -y >/dev/null 2>&1 || \
+    echo 'LM Studio runtime update was skipped; newer GGUF architectures may need it later.'
+fi
+
 # `systemctl --user is-active` is the condition the caller already told us about; place
 # the check *before* any write so an existing, healthy install is untouched.
 if [[ $skip_if_active -eq 1 ]] && systemctl --user is-active --quiet lmstudio-server.timer 2>/dev/null; then
