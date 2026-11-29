@@ -93,6 +93,7 @@
   let mediaRecorder = null;
   let recordedChunks = [];
   let conversationMode = false;
+  let voiceCallActive = false;
   let vadAudioContext = null;
   let vadAnalyser = null;
   let vadStream = null;
@@ -703,6 +704,10 @@
     refreshConversations: () => fetchConversations(),
     loadConversation: (id) => loadConversation(id),
     getModel: () => modelSelectEl.value,
+    setVoiceCallActive: (active) => {
+      voiceCallActive = !!active;
+      if (voiceCallActive) cancelChatSpeech();
+    },
   };
 
   function renderConversationList() {
@@ -1943,7 +1948,7 @@
       if (currentConversationId !== id || conversationViewVersion !== version) return;
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       generationPlayback = { id: data.generation.id, spokenUpTo: 0, firstChunk: true, pendingSince: null,
-        shouldSpeak: conversationMode || speakMode, finished: false };
+        shouldSpeak: (conversationMode || speakMode) && !voiceCallActive, finished: false };
       await loadConversation(id, { refresh: true });
       await fetchConversations();
     } catch (err) {

@@ -6152,12 +6152,20 @@ def api_voice_transcribe():
     audio_bytes = audio_file.read()
     if not audio_bytes:
         return jsonify({"error": "empty audio"}), 400
+    # Prefer the local faster-whisper large-v3-turbo model: it is materially more
+    # accurate than Lemonade's Whisper-Small on accents and mixed-language speech.
+    # Lemonade remains a fallback for deployments without the voice dependencies.
     try:
-        text = lemonade.transcribe_audio(
-            audio_bytes, filename=audio_file.filename or "recording.webm"
-        )
-    except lemonade.LemonadeError as exc:
-        return jsonify({"error": str(exc)}), 502
+        from hearth.voice import stt as local_stt
+        text = local_stt.transcribe(audio_bytes, filename=audio_file.filename or "recording.webm")
+    except Exception as local_exc:
+        app.logger.warning("Local speech transcription failed (%s); using Lemonade.", local_exc)
+        try:
+            text = lemonade.transcribe_audio(
+                audio_bytes, filename=audio_file.filename or "recording.webm"
+            )
+        except lemonade.LemonadeError as exc:
+            return jsonify({"error": str(exc)}), 502
     return jsonify({"text": text})
 
 
@@ -6266,6 +6274,113 @@ def api_voice_speak():
     return Response(audio_bytes, mimetype="audio/mpeg", headers={
         "Server-Timing": f"tts;dur={elapsed * 1000:.0f}", "Cache-Control": "no-store",
     })
+
+
+@app.post("/api/voice/ask")
+@login_required
+def api_voice_ask():
+    """Short, streaming chat turns for the floating voice call.
+
+    Voice turns are real chat turns: they are saved into the active conversation so
+    the typed transcript and the spoken call stay in sync. Only the assistant's
+    visible text is streamed back — reasoning/tool markers are stripped before the
+    browser speaks or captions anything.
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    message = str(body.get("message") or "").strip()
+    if not message:
+        return jsonify({"error": "'message' is required"}), 400
+    model = str(body.get("model") or "").strip()
+    conversation_id = str(body.get("conversation_id") or "").strip()
+    user_id = session.get("user_id")
+    history = body.get("history") if isinstance(body.get("history"), list) else []
+    if conversation_id and user_id:
+        try:
+            conv = chat_store.get_conversation(conversation_id, user_id)
+            if conv is None:
+                chat_store.ensure_conversation(conversation_id, user_id, model or None, message)
+                conv = chat_store.get_conversation(conversation_id, user_id)
+            recent = (conv or {}).get("messages") or []
+            last = recent[-1] if recent else {}
+            duplicate = (last.get("role") == "user"
+                         and str(last.get("content") or "").strip() == message
+                         and time.time() - float(last.get("created_at") or 0) < 120)
+            if not duplicate:
+                chat_store.add_message(conversation_id, "user", message, model=model or None)
+        except Exception:
+            conversation_id = ""
+
+    system = {
+        "role": "system",
+        "content": (
+            "You are in a spoken voice call. Answer in one or two short, natural "
+            "sentences. Start with an emotion tag like [emotion: neutral]. Do not "
+            "think out loud, do not use markdown or lists, and keep the reply short "
+            "so it can be spoken aloud."
+        ),
+    }
+    messages = [system] + [m for m in history if isinstance(m, dict)
+                           and m.get("role") in ("user", "assistant")
+                           and isinstance(m.get("content"), str)][-8:]
+    messages.append({"role": "user", "content": message})
+
+    if lemonade.owns_model(model):
+        backend = lemonade
+    elif vllm.owns_model(model):
+        backend = vllm
+    elif zen.owns_model(model):
+        backend = zen
+    elif kobold.owns_model(model):
+        backend = kobold
+    elif q38rocm.owns_model(model):
+        backend = q38rocm
+    elif fastflowlm.owns_model(model):
+        backend = fastflowlm
+    else:
+        backend = lms
+    served_model = model or (backend.request_model_id() if hasattr(backend, "request_model_id") else model)
+
+    think_block = re.compile(r"<think>[\s\S]*?</think>", re.I)
+    think_tag = re.compile(r"</?think\s*>", re.I)
+    tool_marker = re.compile(r"🔧\s*\*Calling[^\*]*\*")
+
+    def generate():
+        parts = []
+        try:
+            options = {"session_id": conversation_id or uuid.uuid4().hex} if backend is zen else {}
+            for line in backend.chat_stream(messages, served_model, temperature=0.7,
+                                            max_tokens=2048, **options):
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    event = json.loads(line[5:].strip())
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                choice = (event.get("choices") or [{}])[0]
+                delta = (choice.get("delta") or {}).get("content") or ""
+                if not isinstance(delta, str):
+                    continue
+                delta = think_block.sub("", delta)
+                delta = think_tag.sub("", delta)
+                delta = tool_marker.sub("", delta)
+                if not delta:
+                    continue
+                parts.append(delta)
+                yield "data: " + json.dumps({"choices": [{"delta": {"content": delta}}]}) + "\n\n"
+        except Exception as exc:
+            yield "data: " + json.dumps({"error": str(exc)}) + "\n\n"
+        answer = "".join(parts).strip()
+        if answer and conversation_id and user_id:
+            try:
+                chat_store.add_message(conversation_id, "assistant", answer,
+                                       model=model or None, backend="hearth-voice")
+            except Exception:
+                pass
+        yield "data: [DONE]\n\n"
+
+    return Response(stream_with_context(generate()), mimetype="text/event-stream")
 
 
 @app.get("/api/images/<filename>")
