@@ -47,6 +47,7 @@
   // Text that was actually spoken by the incremental queue. The end-of-turn path
   // uses this to speak anything the streaming path dropped.
   let spokenText = "";
+  let finalSummary = "";
   let speechChain = Promise.resolve();
   let lastSpokenText = "";
 
@@ -324,6 +325,7 @@
 
   async function ask(message, modelOverride, onSentence) {
     pendingSpeech = "";
+    finalSummary = "";
     controller = new AbortController();
     const model = modelOverride || document.getElementById("model-select")?.value || "";
     // Hosted turns can run tool rounds (live lookups) before they answer, so a
@@ -376,6 +378,7 @@
         try {
           const event = JSON.parse(payload);
           if (event.error) throw new Error(event.error);
+          if (event.summary) finalSummary = event.summary;
           const choice = (event.choices || [])[0] || {};
           const rawDelta = event.content || (choice.delta?.content || "") || "";
           const delta = rawDelta.replace(/<think>[\s\S]*?<\/think>/gi, "")
@@ -402,7 +405,7 @@
     clearTimeout(timeout);
     askTimeout = null;
     controller = null;
-    return answer;
+    return { answer, final: finalSummary || answer };
   }
 
   async function speak(text) {
@@ -513,6 +516,7 @@
       voiceLog("turn_start", { answer_chars: userText.length, preview: userText,
                                stt_source: sttSource });
       let raw = "";
+      let finalAnswer = "";
       discardQueuedSpeech();
       const selected = document.getElementById("model-select")?.value || "";
       // Stay on the model the user chose. Give it up to two attempts with a
@@ -525,7 +529,9 @@
             voiceLog("retry", { elapsed_ms: Math.round(performance.now() - turnStarted),
                                 preview: userText });
           }
-          raw = await ask(userText, selected, queueSpeak);
+          const asked = await ask(userText, selected, queueSpeak);
+          raw = asked.answer;
+          finalAnswer = asked.final;
           if (cleanText(raw)) break;
         } catch (err) {
           voiceLog("ask_error", { elapsed_ms: Math.round(performance.now() - turnStarted),
@@ -533,7 +539,8 @@
           raw = "";
         }
       }
-      const text = cleanText(raw);
+      const spoken = cleanText(raw);
+      const text = cleanText(finalAnswer || raw);
       voiceLog("answer_ready", { elapsed_ms: Math.round(performance.now() - turnStarted),
                                  answer_chars: text.length, preview: text });
       setCaption(shortCaption(text) || "(no reply)");
@@ -551,7 +558,7 @@
         // the final answer that was not actually spoken. Chunks can be lost when
         // a retry resets the queue, so this is what guarantees the full reply.
         await speechChain;
-        const full = cleanText(text);
+        const full = spoken;
         const said = spokenText.trim();
         let remainder = full.trim();
         if (said && remainder.toLowerCase().startsWith(said.toLowerCase())) {
