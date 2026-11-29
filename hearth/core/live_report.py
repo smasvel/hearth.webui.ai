@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import requests
 import urllib3
+from pathlib import Path
 
-# The main app serves its own self-signed cert (app.py's CERT_FILE/KEY_FILE) - verify=False
-# below is expected for this localhost-only call, not a real security concern, so silence the
-# warning urllib3 would otherwise log on every single request.
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+# The main app serves its own self-signed cert (app.py's CERT_FILE/KEY_FILE). Verify
+# against that exact certificate instead of disabling TLS checks: these localhost-only
+# calls carry request content and usage fields, so MITM protection still matters.
+_CERT = Path(__file__).resolve().parents[2] / "certs" / "cert.pem"
+_VERIFY = str(_CERT) if _CERT.is_file() else True
 
 # Must match app.py's APP_PORT (the PORT env var, default 5443) - hardcoded rather than
 # imported to keep these shims lightweight standalone processes, same reason FLM_BASE/
@@ -42,7 +44,7 @@ def start(
                 "max_tokens": max_tokens, "is_npu": is_npu,
                 "request_content": request_content,
             },
-            timeout=_TIMEOUT, verify=False,
+            timeout=_TIMEOUT, verify=_VERIFY,
         )
         resp.raise_for_status()
         return resp.json().get("id")
@@ -58,7 +60,7 @@ def update(req_id: int | None, *, delta_chars: int, delta_content: str | None = 
             f"{_APP_BASE}/api/internal/live/update",
             json={"id": req_id, "delta_chars": delta_chars, "delta_content": delta_content,
                   **({"prompt_progress": prompt_progress} if prompt_progress is not None else {})},
-            timeout=_TIMEOUT, verify=False,
+            timeout=_TIMEOUT, verify=_VERIFY,
         )
     except requests.RequestException:
         pass
@@ -77,7 +79,7 @@ def finish(
                 "id": req_id, "status": status, "total_tokens": total_tokens,
                 "status_code": status_code, "error_detail": error_detail,
             },
-            timeout=_TIMEOUT, verify=False,
+            timeout=_TIMEOUT, verify=_VERIFY,
         )
     except requests.RequestException:
         pass
@@ -89,7 +91,7 @@ def record_metric(**fields) -> None:
     try:
         requests.post(
             f"{_APP_BASE}/api/internal/metrics/record", json=fields,
-            timeout=_TIMEOUT, verify=False,
+            timeout=_TIMEOUT, verify=_VERIFY,
         )
     except requests.RequestException:
         pass

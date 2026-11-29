@@ -16,7 +16,7 @@ import time
 import uuid
 import io
 import zipfile
-import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as ET
 from collections import defaultdict, deque
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
@@ -5515,7 +5515,7 @@ def _test_caddy(port: int, token: str, path: str, host: str = "localhost") -> tu
                 f"https://{host}:{port}{path}",
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=8,
-                verify=False,
+                verify=False,  # nosec B501 - admin-chosen LAN/Tailscale host may use a self-signed Caddy cert
             )
         # 502/503 from Caddy means the proxy itself is fine (TLS + auth passed) but the
         # backend it forwards to isn't running — the common case being an on-demand

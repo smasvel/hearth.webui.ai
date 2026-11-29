@@ -12,3 +12,5 @@ tokenizers>=0.22,<0.23
 psycopg[binary]>=3.3,<4
 pypdf>=5.0
 faster-whisper>=1.0
+soupsieve>=4.0.0
+defusedxml>=0.7
