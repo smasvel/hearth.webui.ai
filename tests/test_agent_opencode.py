@@ -121,7 +121,7 @@ class ContainerRecoveryTests(unittest.TestCase):
         }}}}
         current = copy.deepcopy(old)
         current['provider']['opencode']['options'] = {
-            'baseURL': 'https://example.com/current/v1', 'apiKey': '{from_test_user}',
+            'baseURL': 'https://example.com/current/v1', 'apiKey': test_credentials.fixture("current_api_key"),
         }
         with patch('hearth.agents.agent_container.parse_jsonc', return_value=old), \
              patch('hearth.agents.agent_container._generated_model_config', return_value=current):
@@ -135,7 +135,7 @@ class ContainerRecoveryTests(unittest.TestCase):
         config = {'provider': {'kobold': {
             'models': {'kobold-model': {'limit': {'context': 8192},
                                         'capabilities': {'tools': False}}},
-            'options': {'baseURL': 'https://kobold.example/v1', 'apiKey': '{from_test_user}'},
+            'options': {'baseURL': 'https://kobold.example/v1', 'apiKey': test_credentials.fixture("test_api_key")},
         }}}
         with patch('hearth.agents.agent_container.parse_jsonc', return_value=config), \
              patch('hearth.agents.agent_container._generated_model_config', return_value=None):

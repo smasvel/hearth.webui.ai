@@ -42,7 +42,7 @@ class AdminAccountIsolationTests(unittest.TestCase):
         self.assertEqual(app.users_store.get_caddy_token(self.owner_id), token)
         self.assertIsNotNone(app.users_store.verify_login("owner", test_credentials.fixture("fixture_password")))
         created = self.admin.post("/api/users", headers=self.csrf, json={
-            "username": "new-account", "password": "{from_test_user}",
+            "username": "new-account", "password": test_credentials.fixture("initial_password"),
         })
         self.assertEqual(created.status_code, 201)
         self.assertNotIn("caddy_token", created.json["user"])
