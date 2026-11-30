@@ -2,6 +2,7 @@ import re
 import unittest
 
 from hearth.core.session_cookie import session_cookie_name
+from tools import test_credentials
 
 
 class SessionCookieIsolationTests(unittest.TestCase):
@@ -27,7 +28,7 @@ class SessionCookieIsolationTests(unittest.TestCase):
 
         def client_for(port):
             application = Flask(f"hearth-{port}")
-            application.secret_key = "{from_test_user}"
+            application.secret_key = test_credentials.fixture("test_api_key")
             application.config["SESSION_COOKIE_NAME"] = session_cookie_name(port)
             client = application.test_client()
             with client.session_transaction() as session:

@@ -23,6 +23,10 @@ class PushSecretCheckTests(unittest.TestCase):
         self.assertEqual(scanner.scan_content(data, 'settings.txt'),
                          ['settings.txt:1: private-ip'])
 
+    def test_fixture_style_password_is_rejected(self):
+        findings = scanner.scan_content(b'password = "test-' + b'password"\n', 'tests/fixture.py')
+        self.assertTrue(any('credential-assignment' in item for item in findings))
+
     def test_placeholder_in_variable_name_does_not_exempt_credential(self):
         data = b'api_key_example = "' + b'actual-private-' + b'value-123456"\n'
         self.assertEqual(scanner.scan_content(data, 'settings.py'),

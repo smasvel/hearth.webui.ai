@@ -26,7 +26,9 @@ PATTERNS = {
     'private-hostname': re.compile(rb'(?i)https?://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|lan|internal)\b'),
     'private-ip': re.compile(rb'\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.(?:\d{1,3}\.)\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.(?:\d{1,3}\.)\d{1,3})\b'),
 }
-PLACEHOLDER = re.compile(rb'(?i)(?:example|placeholder|your[-_ ]|changeme|dummy|fake|test[-_ ]|{from_test_user}|%s|hostname\.ts\.net|homeassistant\.local|localhost|127\.0\.0\.1|0\.0\.0\.0|\$\{|\{[a-z_]+\}|<[^>]+>)')
+# Only structural placeholders are allowed. Words like "test", "fake", or
+# "example" must NOT turn a real-looking credential literal into a permitted push.
+PLACEHOLDER = re.compile(rb'(?i)(?:%s|machine\.example\.ts\.net|hostname\.ts\.net|example\.local|\.invalid|homeassistant\.local|localhost|127\.0\.0\.1|0\.0\.0\.0|\$\{|\{[a-z_]+\}|<[^>]+>)')
 SENSITIVE_NAME = re.compile(r'(?i)(?:^|/)(?:\.env(?:\..+)?|id_(?:rsa|ed25519)|[^/]*\.(?:pem|p12|pfx|key)|[^/]*credentials?)$')
 # Location-bearing datasets and diagnostics should stay out of credential review
 # output and should not be considered push candidates by this scanner.
