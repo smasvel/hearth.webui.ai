@@ -124,6 +124,28 @@ def _saved_opencode_auth_key(plan='payg'):
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         # Settings' encrypted API key remains a compatibility fallback below.
         key = None
+    # The CLI auth database can keep a credential that the hosted API no longer
+    # accepts (the desktop client still lists models from config). Validate it
+    # before letting it shadow a working Settings key, otherwise agent tasks fail
+    # with provider.auth / "Invalid credential" while chat works normally.
+    if key:
+        try:
+            from hearth.backends import opencode_client as zen
+            from hearth.storage import settings_store
+            override = (settings_store.get('opencode_api_base_url') or '').rstrip('/')
+            if override:
+                marker = '/inference'
+                position = override.find(marker)
+                root = override if position < 0 else override[:position + len(marker)]
+                url = root + '/v1/models'
+            else:
+                url = zen._DEFAULT_ROOT_URL + ('/go/v1/models' if plan == 'go' else '/v1/models')
+            probe = requests.get(url, headers={'Authorization': f'Bearer {key}',
+                                               'User-Agent': zen._USER_AGENT}, timeout=8)
+            if probe.status_code >= 400:
+                key = None
+        except Exception:
+            key = None
     with _opencode_auth_lock:
         _opencode_auth_cache.update(plan=plan, loaded_at=time.monotonic(), key=key)
     return key
