@@ -232,6 +232,9 @@ It refreshes alongside the chat model list; unknown tool-call support means no e
 capability was reported. The Help snapshot re-derives these configs automatically within
 about 12 seconds after a load or unload, so the displayed context follows the runtime;
 re-copy a generated client config only when you want that client file updated.
+Load models from Hearth's **Models** page, not directly in LM Studio: Hearth applies the
+saved ctx-size (for example 65,536 tokens), while a direct LM Studio load defaults to
+8,192 and fails on larger OpenCode prompts with `exceed_context_size_error`.
 Loaded models show a separate **loaded ctx-size** line with the runtime's active context;
 unloaded models do not show this line.
 Under **Models → Local models**, the **Loaded models** section lists every loaded local
