@@ -82,8 +82,8 @@
     tbody.replaceChildren();
     for (const [index, result] of job.results.entries()) {
       const row = document.createElement("tr");
-      cell(row, "Model", `${result.backend}/${result.model}`, "test-model");
       cell(row, "Check", result.name, "test-check");
+      cell(row, "Test description", result.description || "Model validation check.", "test-description");
       cell(row, "Mode", result.stream ? "Streaming" : "Normal", "test-mode");
       cell(row, "Attempt", result.attempt, "test-number test-attempt");
       const status = result.skipped ? "blocked" : result.passed ? "passed" : "failed";

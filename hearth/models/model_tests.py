@@ -377,5 +377,6 @@ class Registry:
     def _setup_error(self, job, target, exc):
         with self.lock:
             job['results'].append({'backend': target['backend'], 'model': target['id'],
-                                  'name': 'model-setup', 'passed': False, 'error': str(exc)[:1500], 'attempt': 1})
+                                  'name': 'model-setup', 'description': 'Backend could not be prepared for this model before checks ran.',
+                                  'passed': False, 'error': str(exc)[:1500], 'attempt': 1})
             self.save(job)
