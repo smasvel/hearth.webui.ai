@@ -814,7 +814,10 @@ shows the generated OpenCode config in Help for manual copy/save and no longer
 rewrites `~/.config/opencode/opencode.jsonc` automatically. Run
 `python3 tools/sync_opencode_config.py` to print the current generated config;
 save it manually when you want OpenCode to use the updated model limits and
-compaction budgets.
+compaction budgets. To update the live desktop config in place instead, run
+`python3 tools/update_local_opencode_config.py`; it merges only model names/limits
+from Hearth's inventory, preserves local credentials and custom settings, writes a
+timestamped backup, and then reload OpenCode.
 This prevents the agent repeatedly re-reading the same large file after compaction.
 Completion markers attached to future plans or implementation placeholders are
 ignored; Hearth keeps the assignment running until the agent reports actual work.
