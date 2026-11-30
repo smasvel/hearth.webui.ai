@@ -75,7 +75,8 @@ def _describe_check(name):
     text = str(name).strip()
     lower = text.lower()
     if lower.startswith('custom:'):
-        return 'Saved scenario vs expected answer'
+        label = text[7:].split('[')[0].strip() or 'scenario'
+        return f'Custom: {label}'
     if any(word in lower for word in ('plan', 'build', 'workflow', 'opencode')):
         return 'Coding workflow step: ' + text.replace('-', ' ')[:48]
     if 'question' in lower:
