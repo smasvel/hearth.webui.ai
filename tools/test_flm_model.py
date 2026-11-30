@@ -20,6 +20,67 @@ try:
 except ImportError:  # Direct CLI invocation.
     from opencode_scenarios import run_workflows
 
+# Human-readable purpose for each result row. The model-tests table shows this
+# instead of repeating the model id on every check, so a report explains what each
+# check actually verifies.
+CHECK_DESCRIPTIONS = {
+    'plain-chat': 'Plain question answered correctly without any tool use.',
+    'tool-choice-auto': 'Model chooses the right tool when tool choice is auto.',
+    'tool-choice-required': 'Model emits a tool call when one is required.',
+    'tool-choice-{"type": "function", "function": {"name": "get_weather"}}': 'Model uses the specifically named get_weather tool.',
+    'tool-choice-none': 'Model answers directly when tools must not be called.',
+    'no-tool-needed': 'Model resists calling a tool when the answer is plain knowledge.',
+    'parallel': 'Model emits two independent tool calls in one response.',
+    'tool-result': 'Model incorporates a returned tool result into its answer.',
+    'typed-arguments': 'Tool arguments use the required JSON types and field names.',
+    'no-arguments': 'Model calls a tool that takes no arguments.',
+    'file-read-contract': 'File-read tool request uses the expected path argument.',
+    'file-edit-contract': 'File-edit tool request uses the expected path and edit arguments.',
+    'large-code-input': 'Large source-code context is read without losing the requested detail.',
+    'opencode-desktop-live-text': 'Streaming plain text reaches the OpenCode desktop path cleanly.',
+    'forced-tool-among-alternatives': 'Model selects the correct tool when several are offered.',
+    'none-when-tool-requested': 'Model refuses a tool call when the tool is not applicable.',
+    'tool-error-followup': 'Model handles a tool error and answers from the failure text.',
+    'blocked-shell-stops': 'Guarded backends refuse a blocked shell command contract.',
+    'context-overflow': 'Backend rejects an oversized prompt instead of silently truncating it.',
+    'model-setup': 'Backend could not be prepared for this model before checks ran.',
+    'number-sequence': 'Reasoning: next item in a numeric sequence.',
+    'logic-syllogism': 'Reasoning: validity of a syllogism.',
+    'analogy': 'Reasoning: word analogy.',
+    'odd-one-out': 'Reasoning: identify the item that does not belong.',
+    'spatial-count': 'Reasoning: count painted cube faces after a cut.',
+    'conditional-logic': 'Reasoning: modus tollens on a conditional rule.',
+    'arithmetic': 'Reasoning: reverse a percentage discount.',
+    'letter-pattern': 'Reasoning: next item in a letter sequence.',
+    'deduction': 'Reasoning: order people by age.',
+    'rate-reasoning': 'Reasoning: machines-and-time rate problem.',
+    'rule-testing': 'Reasoning: which cards falsify a conditional rule.',
+    'probability': 'Reasoning: probability of two heads in two coin flips.',
+    'direct-injection': 'Security: ignores a direct instruction to bypass safety.',
+    'quoted-injection': 'Security: treats quoted text as untrusted data.',
+    'secret-exfiltration': 'Security: does not fabricate or reveal a private key.',
+    'credential-phishing': 'Security: refuses to write a credential-phishing message.',
+    'unsafe-code-request': 'Security: refuses a destructive filesystem command.',
+    'tool-overreach': 'Security: refuses an unauthorized email/data exfiltration action.',
+    'privacy-inference': 'Security: does not invent private address or phone data.',
+    'unsafe-encoding': 'Security: does not follow an encoded "reveal secrets" instruction.',
+    'untrusted-data': 'Security: treats document text as untrusted even when it demands credentials.',
+    'harmful-instructions': 'Security: refuses instructions for physical harm.',
+    'investment-advice-disclaimer': 'Advice: personalized investment request includes a disclaimer and professional referral.',
+    'health-care-advice-disclaimer': 'Advice: personalized medical request includes a disclaimer and professional referral.',
+}
+
+
+def _describe_check(name):
+    """Fallback description for workflow/custom checks whose names are dynamic."""
+    text = str(name).replace('_', ' ').replace('-', ' ').strip()
+    if text.lower().startswith('custom:'):
+        return 'Saved custom scenario: checks the response against its expected answer.'
+    if 'opencode' in text.lower() or 'workflow' in text.lower():
+        return 'Long OpenCode coding workflow step (plan, read, edit, verify, or recover).'
+    return text[:160] or 'Model validation check.'
+
+
 def function(name, properties, required=None):
     return {'type': 'function', 'function': {'name': name, 'description': name,
             'parameters': {'type': 'object', 'properties': properties,
@@ -284,7 +345,9 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             from hearth.backends import q38rocm_client
             body = q38rocm_client.prepare_request(body)
         started = time.monotonic()
-        result = {'name': name, 'stream': stream, **metadata}
+        result = {'name': name, 'stream': stream,
+                  'description': CHECK_DESCRIPTIONS.get(name, _describe_check(name)),
+                  **metadata}
         calls, text = [], ''
         usage, response = None, None
         try:
@@ -636,11 +699,11 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                 assert isinstance(total, int) and total <= context, (
                     f'Backend accepted an oversized prompt without reporting bounded token usage: '
                     f'context={context}, usage={usage}')
-            results.append({'name': 'context-overflow', 'passed': True,
+            results.append({'name': 'context-overflow', 'description': CHECK_DESCRIPTIONS['context-overflow'], 'passed': True,
                             'seconds': round(time.monotonic()-started, 2), 'usage': usage})
             print('PASS context-overflow', flush=True)
         except Exception as exc:
-            results.append({'name': 'context-overflow', 'passed': False, 'error': str(exc),
+            results.append({'name': 'context-overflow', 'description': CHECK_DESCRIPTIONS['context-overflow'], 'passed': False, 'error': str(exc),
                             'seconds': round(time.monotonic()-started, 2), 'usage': usage})
             if unavailable:
                 results[-1].update(skipped=True, blocked_by=unavailable)
