@@ -228,9 +228,11 @@ class Registry:
         job = copy.deepcopy(job)
         for result in job.get('results') or []:
             name = result.get('name')
+            if not name:
+                continue
             current = result.get('description')
             expected = CHECK_DESCRIPTIONS.get(name) or _describe_check(name)
-            if current != expected:
+            if expected and expected.lower() != 'none' and current != expected:
                 result['description'] = expected
         return job
 

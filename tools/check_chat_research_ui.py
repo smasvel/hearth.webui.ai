@@ -12,6 +12,7 @@ from werkzeug.serving import make_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
+from tools import test_credentials
 
 
 release_browser = threading.Event()
@@ -33,7 +34,8 @@ def answer(*args, **kwargs):
 
 
 with contextlib.ExitStack() as stack:
-    user = app.users_store.create_user("research-browser-test", "{from_test_user}")
+    user = app.users_store.create_user("research-browser-test", test_credentials.fixture("test_password"))
+    stack.callback(app.users_store.delete_user, user["id"])
     stack.enter_context(patch.dict(app.app.config, {"SESSION_COOKIE_SECURE": False}))
     stack.enter_context(patch.object(app.page_scraper, "available", return_value=True))
     stack.enter_context(patch.object(app.page_scraper, "fetch_pages", side_effect=read_pages))

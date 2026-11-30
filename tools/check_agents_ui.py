@@ -13,6 +13,7 @@ import app
 from hearth.agents.agent_tasks import Manager, MARKER
 from playwright.sync_api import sync_playwright, expect
 from werkzeug.serving import make_server
+from tools import test_credentials
 
 with contextlib.ExitStack() as stack:
  directory=stack.enter_context(tempfile.TemporaryDirectory(prefix='hearth-agent-browser-'))
@@ -25,7 +26,7 @@ with contextlib.ExitStack() as stack:
  stack.enter_context(patch.object(app,'_agent_tasks',manager))
  stack.enter_context(patch.object(app._model_test_registry,'list',return_value=[]))
  stack.enter_context(patch.object(app.api_list_models,'__wrapped__',return_value=Mock(get_json=lambda:{'models':[{'id':model['id'],'backend':model['providerID'],'state':'loaded'}]})))
- owner=app.users_store.create_user('browser-agent-'+uuid.uuid4().hex,'{from_test_user}','admin')['id']
+ owner=app.users_store.create_user('browser-agent-'+uuid.uuid4().hex,test_credentials.fixture("agent_password_1"),'admin')['id']
  stack.callback(app.users_store.delete_user,owner)
  stack.enter_context(patch.dict(app.app.config,{'SESSION_COOKIE_SECURE':False}))
  server=make_server('127.0.0.1',0,app.app,threaded=True)

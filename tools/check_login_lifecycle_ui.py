@@ -8,6 +8,7 @@ import threading
 from playwright.sync_api import expect, sync_playwright
 from unittest.mock import patch
 from werkzeug.serving import make_server
+from tools import test_credentials
 
 
 def main():
@@ -16,8 +17,10 @@ def main():
     import app
 
     with contextlib.ExitStack() as stack:
-        app.users_store.create_user("browser-admin-fixture", "{from_test_user}", "admin")
-        app.users_store.create_user("browser-chat-fixture", "{from_test_user}", "user")
+        admin_fixture = app.users_store.create_user("browser-admin-fixture", test_credentials.fixture("fixture_password"), "admin")
+        chat_fixture = app.users_store.create_user("browser-chat-fixture", test_credentials.fixture("fixture_password"), "user")
+        stack.callback(app.users_store.delete_user, admin_fixture["id"])
+        stack.callback(app.users_store.delete_user, chat_fixture["id"])
         stack.enter_context(patch.dict(app.app.config, {"SESSION_COOKIE_SECURE": False}))
         stack.enter_context(patch.object(app.help_data, "build", return_value={"ports": {}, "ca_trust_commands": {}}))
         server = make_server("127.0.0.1", 0, app.app, threaded=True)
@@ -38,13 +41,13 @@ def main():
 
         page.goto(base + "/login")
         page.locator('[name="username"]').fill("browser-chat-fixture")
-        page.locator('[name="password"]').fill("wrong-{from_test_user}")
+        page.locator('[name="password"]').fill(test_credentials.fixture("wrong_fixture_password"))
         page.get_by_role("button", name="Sign in securely").click()
         expect(page.get_by_text("Invalid username or password")).to_be_visible()
         print("CASE PASS invalid password displays sign-in error")
 
         page.locator('[name="username"]').fill("browser-chat-fixture")
-        page.locator('[name="password"]').fill("{from_test_user}")
+        page.locator('[name="password"]').fill(test_credentials.fixture("fixture_password"))
         page.get_by_role("button", name="Sign in securely").click()
         expect(page).to_have_url(base + "/")
         expect(page.locator("#model-select")).to_be_visible()

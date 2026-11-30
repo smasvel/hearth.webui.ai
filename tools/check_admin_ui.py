@@ -12,9 +12,10 @@ import app
 from hearth.storage import database
 from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
+from tools import test_credentials
 
 with contextlib.ExitStack() as stack:
-    admin = app.users_store.create_user('browser-admin-' + uuid.uuid4().hex, '{from_test_user}', 'admin')
+    admin = app.users_store.create_user('browser-admin-' + uuid.uuid4().hex, test_credentials.fixture("admin_password_1"), 'admin')
     stack.callback(app.users_store.delete_user, admin['id'])
     stack.enter_context(patch.dict(app.app.config, {'SESSION_COOKIE_SECURE': False}))
     stack.enter_context(patch.object(app, '_test_model_inventory', return_value=[]))
