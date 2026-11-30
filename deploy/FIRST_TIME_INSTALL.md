@@ -898,7 +898,10 @@ and credentials under Settings. LM Studio's default endpoint is
 and load it from Models. The first-time Ubuntu installer offers a confirmed
 download when Lemonade is available; other models remain available in Downloads.
 Hearth does not start or load KoboldCPP by default. Start it and load a model explicitly
-from Models when needed, so it does not consume memory during normal startup.
+from Models when needed, so it does not consume memory during normal startup. Chat models
+on every backend remain unloaded after a restart; only essential support models are
+auto-loaded (embeddings, Whisper speech-to-text, kokoro text-to-speech, and Anima-Turbo
+image generation). Load a chat model from Models when you want to use it.
 
 ### Optional q38rocm backend
 
