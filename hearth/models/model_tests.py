@@ -13,7 +13,7 @@ from hearth.storage import database
 from hearth.storage import model_metadata_store
 from hearth.models import model_test_profiles as profiles
 from hearth.backends import kobold_client
-from tools.test_flm_model import Cancelled, run_suite
+from tools.test_flm_model import Cancelled, run_suite, CHECK_DESCRIPTIONS, _describe_check
 
 ACTIVE = {'loading', 'running', 'repairing', 'cancelling'}
 # Suites accepted by the API and offered by the Model tests page tabs. 'core'/'extra'
@@ -220,15 +220,30 @@ class Registry:
             if job_id not in present:
                 self.jobs.pop(job_id, None)
 
+    @staticmethod
+    def _with_descriptions(job):
+        """Fill descriptions on read so old reports gain the current wording too."""
+        if not job:
+            return job
+        job = copy.deepcopy(job)
+        for result in job.get('results') or []:
+            name = result.get('name')
+            current = result.get('description')
+            expected = CHECK_DESCRIPTIONS.get(name) or _describe_check(name)
+            if current != expected:
+                result['description'] = expected
+        return job
+
     def list(self):
         with self.lock:
             self._refresh_from_disk()
-            return copy.deepcopy(sorted(self.jobs.values(), key=lambda j: j['started_at'], reverse=True)[:30])
+            jobs = sorted(self.jobs.values(), key=lambda j: j['started_at'], reverse=True)[:30]
+            return [self._with_descriptions(job) for job in jobs]
 
     def get(self, job_id):
         with self.lock:
             self._refresh_from_disk()
-            return copy.deepcopy(self.jobs.get(job_id))
+            return self._with_descriptions(self.jobs.get(job_id))
 
     def cancel(self, job_id, *, owner_id=None):
         with self.lock:
