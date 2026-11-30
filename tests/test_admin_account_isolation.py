@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import app
 from hearth.storage import database
+from tools import test_credentials
 
 
 class AdminAccountIsolationTests(unittest.TestCase):
@@ -22,7 +23,7 @@ class AdminAccountIsolationTests(unittest.TestCase):
 
     @staticmethod
     def create_admin(username):
-        user_id = app.users_store.create_user(username, "{from_test_user}", "admin")["id"]
+        user_id = app.users_store.create_user(username, test_credentials.fixture("fixture_password"), "admin")["id"]
         client = app.app.test_client()
         with client.session_transaction() as session:
             session.update(logged_in=True, user_id=user_id, last_activity=time.time(),
@@ -37,9 +38,9 @@ class AdminAccountIsolationTests(unittest.TestCase):
             self.assertEqual(self.admin.post(path + "/regenerate-caddy-token",
                                              headers=self.csrf).status_code, 404)
             self.assertEqual(self.admin.post(path + "/reset-password", headers=self.csrf,
-                                             json={"new_password": "{from_test_user}"}).status_code, 404)
+                                             json={"new_password": test_credentials.fixture("different_password")}).status_code, 404)
         self.assertEqual(app.users_store.get_caddy_token(self.owner_id), token)
-        self.assertIsNotNone(app.users_store.verify_login("owner", "{from_test_user}"))
+        self.assertIsNotNone(app.users_store.verify_login("owner", test_credentials.fixture("fixture_password")))
         created = self.admin.post("/api/users", headers=self.csrf, json={
             "username": "new-account", "password": "{from_test_user}",
         })
@@ -128,7 +129,7 @@ class AdminAccountIsolationTests(unittest.TestCase):
         owner_rows = self.owner.get("/api/metrics/live").json["rows"]
         self.assertTrue(next(row for row in owner_rows if row["id"] == request_id)["can_cancel"])
         self.assertEqual(self.admin.get(path + "/trace").json["request_content"], "private trace")
-        account = app.users_store.create_user("regular", "{from_test_user}")
+        account = app.users_store.create_user("regular", test_credentials.fixture("fixture_password"))
         regular = app.app.test_client()
         with regular.session_transaction() as session:
             session.update(logged_in=True, user_id=account["id"], last_activity=time.time())

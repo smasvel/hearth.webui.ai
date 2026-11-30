@@ -11,6 +11,7 @@ from hearth.storage import quiz_store
 from hearth.storage import settings_store
 from hearth.storage import secret_store
 from hearth.storage import users_store
+from tools import test_credentials
 
 
 class PostgreSQLStoreTests(unittest.TestCase):
@@ -30,8 +31,8 @@ class PostgreSQLStoreTests(unittest.TestCase):
         self.assertFalse(os.path.exists(isolated_runtime))
 
     def test_users_authenticate_and_unique_conflicts_rollback(self):
-        user = users_store.create_user('test-owner', 'password', 'admin')
-        self.assertEqual(users_store.verify_login('test-owner', 'password')['id'], user['id'])
+        user = users_store.create_user('test-owner', test_credentials.fixture("test_password"), 'admin')
+        self.assertEqual(users_store.verify_login('test-owner', test_credentials.fixture("test_password"))['id'], user['id'])
         self.assertIsNone(users_store.verify_login('test-owner', 'wrong'))
         with database.connect() as conn:
             stored = conn.execute(
@@ -39,7 +40,7 @@ class PostgreSQLStoreTests(unittest.TestCase):
                 'FROM users WHERE id = %s', (user['id'],)
             ).fetchone()
         self.assertEqual(stored['username'], 'test-owner')
-        self.assertNotEqual(stored['password_hash'], 'password')
+        self.assertNotEqual(stored['password_hash'], test_credentials.fixture("test_password"))
         self.assertTrue(stored['password_hash'].startswith('scrypt:'))
         self.assertEqual(stored['role'], 'admin')
         self.assertIsInstance(stored['created_at'], float)
@@ -55,7 +56,7 @@ class PostgreSQLStoreTests(unittest.TestCase):
         self.assertEqual(users_store.count_admins(), 1)
 
     def test_caddy_token_is_encrypted_at_rest_and_readable_through_store(self):
-        user = users_store.create_user('token-owner', 'password', 'admin')
+        user = users_store.create_user('token-owner', test_credentials.fixture("test_password"), 'admin')
         with database.connect() as conn:
             stored = conn.execute(
                 'SELECT caddy_token FROM users WHERE id = %s', (user['id'],)

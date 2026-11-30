@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from hearth.agents.agent_tasks import Manager, MARKER, FIRST_TOKEN_TIMEOUT, PROGRESS_TIMEOUT, HANDOFF_TIMEOUT
 import app
+from tools import test_credentials
 
 MODEL = {'providerID': 'fastflowlm', 'id': 'flm/qwen3-it:4b'}
 
@@ -26,7 +27,7 @@ class AgentTaskTests(unittest.TestCase):
         self.client.create.return_value = 'ses_fixture'
         self.snap = {'active':False,'forms':[],'permissions':[],'inbox':[],'messages':[]}
         self.client.snapshot.side_effect = lambda _: copy.deepcopy(self.snap)
-        self.owner = app.users_store.create_user('agent-test-' + uuid.uuid4().hex, '{from_test_user}', 'admin')['id']
+        self.owner = app.users_store.create_user('agent-test-' + uuid.uuid4().hex, test_credentials.fixture("test_password"), 'admin')['id']
         self.addCleanup(app.users_store.delete_user, self.owner)
         from hearth.agents import agent_store
         list_tasks = agent_store.list_tasks
@@ -136,7 +137,7 @@ class AgentTaskTests(unittest.TestCase):
         self.assertFalse(agent_store.has_workspace_checkpoint(other, workspace))
 
     def create_other_account(self):
-        user = app.users_store.create_user('agent-test-' + uuid.uuid4().hex, '{from_test_user}', 'admin')
+        user = app.users_store.create_user('agent-test-' + uuid.uuid4().hex, test_credentials.fixture("test_password"), 'admin')
         self.addCleanup(app.users_store.delete_user, user['id'])
         return user['id']
 

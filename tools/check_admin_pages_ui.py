@@ -12,10 +12,11 @@ import app
 from hearth.storage import browse_history_store
 from playwright.sync_api import expect, sync_playwright
 from werkzeug.serving import make_server
+from tools import test_credentials
 
 
 with contextlib.ExitStack() as stack:
-    admin = app.users_store.create_user('browser-pages-' + uuid.uuid4().hex, '{from_test_user}', 'admin')
+    admin = app.users_store.create_user('browser-pages-' + uuid.uuid4().hex, test_credentials.fixture("admin_password_1"), 'admin')
     stack.callback(app.users_store.delete_user, admin['id'])
     stack.enter_context(patch.dict(app.app.config, {'SESSION_COOKIE_SECURE': False}))
     stack.enter_context(patch.object(app, '_test_model_inventory', return_value=[]))
@@ -277,7 +278,7 @@ with contextlib.ExitStack() as stack:
         expect(page.locator('#dmv-options button')).not_to_have_count(0)
 
         # Admin screens and admin-only APIs must redirect/reject a normal user.
-        normal = app.users_store.create_user('browser-regular-' + uuid.uuid4().hex, '{from_test_user}', 'user')
+        normal = app.users_store.create_user('browser-regular-' + uuid.uuid4().hex, test_credentials.fixture("user_password_1"), 'user')
         stack.callback(app.users_store.delete_user, normal['id'])
         with client.session_transaction() as session:
             session.update(user_id=normal['id'], username=normal['username'], role='user', last_activity=time.time())

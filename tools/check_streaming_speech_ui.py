@@ -15,6 +15,7 @@ from werkzeug.serving import make_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
+from tools import test_credentials
 
 
 FIRST_PHRASE = "The first words are ready now"
@@ -53,7 +54,8 @@ def synthesize(text, **kwargs):
 
 
 with contextlib.ExitStack() as stack:
-    user = app.users_store.create_user("speech-browser-test", "{from_test_user}", "user")
+    user = app.users_store.create_user("speech-browser-test", test_credentials.fixture("fixture_password"), "user")
+    stack.callback(app.users_store.delete_user, user["id"])
     stack.enter_context(patch.dict(app.app.config, {"SESSION_COOKIE_SECURE": False}))
     stack.enter_context(patch.object(app.lms, "chat_stream", side_effect=stream_chat))
     stack.enter_context(patch.object(app.lemonade, "synthesize_speech", side_effect=synthesize))

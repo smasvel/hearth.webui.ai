@@ -9,6 +9,7 @@ from hearth.agents import agent_container
 from hearth.agents.agent_container import ContainerOpenCode, _ModelProxy, _system_ca_bundle
 import tempfile
 from pathlib import Path
+from tools import test_credentials
 
 
 class OpenCodeAdapterTests(unittest.TestCase):
@@ -346,7 +347,7 @@ class ContainerRecoveryTests(unittest.TestCase):
             task_id = 'a'*32
             from hearth.agents import agent_store
             from hearth.storage import users_store
-            user = users_store.create_user('runtime-test-' + task_id, '{from_test_user}', 'admin')
+            user = users_store.create_user('runtime-test-' + task_id, test_credentials.fixture("test_password"), 'admin')
             self.addCleanup(users_store.delete_user, user['id'])
             agent_store.save_task({'id':task_id,'owner':user['id'],'updated_at':0})
             client._write_runtime(name, {'task_id':task_id,'container':name,'model_proxy':{'verify_tls':True}})

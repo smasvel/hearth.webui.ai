@@ -10,11 +10,8 @@ def creds():
     user = os.environ.get("HEARTH_USER")
     pw = os.environ.get("HEARTH_PASSWORD")
     if not pw:
-        p = os.path.join(os.path.dirname(__file__), "..", "test-user")
-        if os.path.isfile(p):
-            lines = [x.strip() for x in open(p) if x.strip()]
-            if len(lines) >= 2:
-                return user or lines[0], lines[1]
+        from tools.test_credentials import login
+        return login()
     return user, pw
 
 

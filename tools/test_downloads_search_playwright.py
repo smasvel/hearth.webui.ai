@@ -11,12 +11,9 @@ BASE_URL = os.environ.get("HEARTH_URL", "https://localhost:5443")
 USERNAME = os.environ.get("HEARTH_USER")
 PASSWORD = os.environ.get("HEARTH_PASSWORD")
 if not PASSWORD:
-    creds_path = os.path.join(os.path.dirname(__file__), "..", "test-user")
-    if os.path.isfile(creds_path):
-        lines = [line.strip() for line in open(creds_path) if line.strip()]
-        if len(lines) >= 2:
-            USERNAME = USERNAME or lines[0]
-            PASSWORD = lines[1]
+    from tools.test_credentials import login
+    USERNAME, PASSWORD = login()
+    USERNAME = os.environ.get("HEARTH_USER") or USERNAME
 if not USERNAME or not PASSWORD:
     raise SystemExit("Set HEARTH_USER and HEARTH_PASSWORD (or create robotest-credentials).")
 
