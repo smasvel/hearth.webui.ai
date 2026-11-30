@@ -2,6 +2,7 @@
 import unittest
 import os
 import tempfile
+import time
 from hearth.storage import database
 from hearth.storage import browse_history_store
 from hearth.storage import chat_store
@@ -190,3 +191,29 @@ class PostgreSQLStoreTests(unittest.TestCase):
             })
         self.assertEqual(len(model_metadata_store.list_test_runs()), 35)
         self.assertEqual(len(model_metadata_store.list_test_runs(limit=30)), 30)
+
+
+class UserCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.db = database.temporary_schema()
+        self.db.__enter__()
+        metrics_store.init_db()
+
+    def tearDown(self):
+        self.db.__exit__(None, None, None)
+
+    def test_delete_user_removes_owned_data_without_user_foreign_keys(self):
+        from hearth.storage import chat_store, users_store
+        user = users_store.create_user('cleanup-owner', test_credentials.fixture("test_password"), 'user')
+        chat_store.ensure_conversation('cleanup-chat', user['id'], 'model', 'first')
+        metrics_store.record(source='webui-chat', backend='lmstudio', model='model',
+                             user_id=user['id'], status=200)
+        with database.connect() as conn:
+            conn.execute("INSERT INTO browse_history(owner_id,url,visited_at) VALUES(%s,%s,%s)",
+                         (user['id'], 'https://example.invalid/', time.time()))
+        users_store.delete_user(user['id'])
+        with database.connect() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM users WHERE id=%s", (user['id'],)).fetchone())
+            self.assertIsNone(conn.execute("SELECT 1 FROM conversations WHERE id='cleanup-chat'").fetchone())
+            self.assertEqual(conn.execute("SELECT COUNT(*) n FROM request_metrics WHERE user_id=%s", (user['id'],)).fetchone()['n'], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) n FROM browse_history WHERE owner_id=%s", (user['id'],)).fetchone()['n'], 0)
