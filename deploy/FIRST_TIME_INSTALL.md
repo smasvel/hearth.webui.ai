@@ -1,5 +1,10 @@
 # First-time installation
 
+Before pushing from a new clone, run `bash tools/install_push_checks.sh` once. This
+installs a hard pre-push hook that rejects credentials, tokens, private keys, private
+IPs, Tailnet DNS names, and test/demo password literals — even fixture-style values.
+Fixture passwords belong only in the git-ignored local `test-user` mapping file.
+
 ## Features
 
 Hearth provides streaming chat with saved conversations and attachments, local and
