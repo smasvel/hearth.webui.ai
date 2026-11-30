@@ -224,7 +224,9 @@ active runtime context, while unloaded models use their saved setting, reported 
 maximum, or backend default where available. The Help panel also auto-populates a live model inventory with
 loaded state, context information, and tool-call capability when the backend reports it.
 It refreshes alongside the chat model list; unknown tool-call support means no explicit
-capability was reported. Re-copy generated client configs after changing models or context.
+capability was reported. The Help snapshot re-derives these configs automatically within
+about 12 seconds after a load or unload, so the displayed context follows the runtime;
+re-copy a generated client config only when you want that client file updated.
 Loaded models show a separate **loaded ctx-size** line with the runtime's active context;
 unloaded models do not show this line.
 Under **Models → Local models**, the **Loaded models** section lists every loaded local
