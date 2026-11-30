@@ -4683,7 +4683,11 @@ def api_load_model():
             # immediate load attempt can fail transiently even though the model is
             # perfectly loadable. Retry a couple of times with a short backoff
             # rather than surfacing a spurious error (and leaving nothing loaded).
-            attempts = 3 if unloaded else 1
+            # Large models can fail the first `lms load` even with memory available
+            # (engine still releasing GPU buffers from a previous model). Retry every
+            # load, not only when another model was unloaded, so a transient failure
+            # does not require the user to click Load again.
+            attempts = 3
             last_exc: lms.LMStudioError | None = None
             for attempt in range(attempts):
                 try:
@@ -4706,7 +4710,7 @@ def api_load_model():
                 except lms.LMStudioError as exc:
                     last_exc = exc
                     if attempt < attempts - 1:
-                        time.sleep(2)
+                        time.sleep(2 + attempt)
             if last_exc is not None:
                 if unloaded:
                     raise lms.LMStudioError(
