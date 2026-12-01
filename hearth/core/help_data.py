@@ -62,6 +62,11 @@ _LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", 
 # runtime padding. Lemonade uses its own context configuration.
 _CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192}
 _OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096}
+# OpenCode waits 5 minutes for response headers by default. A cold local load (evict +
+# load of a large model) can outlast that, surfacing as "Timed out waiting for response
+# headers" while the backend is still working. Match the shim's own 900s upstream budget
+# so a slow-but-progressing load is not cut off. Remote Console traffic keeps the default.
+_LOCAL_HEADER_TIMEOUT_MS = 900000
 _BACKENDS = ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm")
 _NON_CHAT = ("embedding", "embeddings", "transcription", "tts", "image", "video")
 
@@ -173,6 +178,26 @@ def _configured_or_loaded_context(model: dict) -> int | None:
     except Exception:
         return None
     return context if type(context) is int and context > 0 else None
+
+
+def _resolved_model_context(model: dict) -> int | None:
+    """Context to advertise for one model, or None to use the backend default.
+
+    A loaded model's active window is authoritative. A saved larger value only takes
+    effect on the next Load; advertising it early makes OpenCode send oversized turns.
+    An unloaded model can use its reported native maximum when no saved context exists
+    — except on LM Studio: its own just-in-time load ignores the native maximum and
+    uses the stock 8192 window, so advertising the maximum (up to 1M tokens) produced
+    requests the server rejected with exceed_context_size_error. Hearth's shim now
+    preloads unloaded models with the saved-or-default context instead, so an unloaded
+    LM Studio model with no saved value falls through to the same default the load uses.
+    """
+    context = _configured_or_loaded_context(model)
+    if not context and model.get("state") != "loaded" and model.get("backend") != "lmstudio":
+        reported_max = model.get("max_context_length")
+        if type(reported_max) is int and reported_max > 0:
+            context = reported_max
+    return context
 
 
 def _advertised_output(be: str, context: int, model_id: str | None = None) -> int:
@@ -493,6 +518,9 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
         options = {
             "baseURL": f"https://{ip}:{ports[be]}/v1", "apiKey": token,
             "headers": {"X-Hearth-Client": "opencode"},
+            # Read by OpenCode's request timeout layer (legacy provider format); the
+            # desktop sync maps it to settings.headerTimeout in the encoded format.
+            "timeout": {"headers": _LOCAL_HEADER_TIMEOUT_MS},
         }
         if be == "lemonade":
             # Admin-controlled via Settings ("lemonade_enable_thinking", default on) rather
@@ -684,18 +712,9 @@ def _build_uncached(app_port: int = 5443) -> dict:
              and m.get("loadable") is not False and m.get("state") == "loaded"]
         for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm")
     }
-    # A loaded model's active window is authoritative. A saved larger value only takes
-    # effect on the next Load; advertising it early makes OpenCode send oversized turns.
     ctx_by_model = {}
     for m in models:
-        context = _configured_or_loaded_context(m)
-        # An unloaded model can safely use its reported native maximum when no saved
-        # context exists. For a loaded model, never advertise the maximum in place of its
-        # active runtime window: doing so can make clients send requests the server rejects.
-        if not context and m.get("state") != "loaded":
-            reported_max = m.get("max_context_length")
-            if type(reported_max) is int and reported_max > 0:
-                context = reported_max
+        context = _resolved_model_context(m)
         if context:
             ctx_by_model[(m.get("backend"), m["id"])] = context
     embed_models = [

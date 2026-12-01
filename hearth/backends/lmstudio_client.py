@@ -17,9 +17,15 @@ from pathlib import Path
 import requests
 from hearth.models import model_test_profiles
 
+from hearth.storage import model_metadata_store
 from hearth.storage import settings_store
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)")
+
+# Context a hearth-controlled load uses when the admin saved no per-model value.
+# Matches app.py's Load action and the advertised-context default in help_data
+# (_CTX["lmstudio"]), so what a client is told always matches what gets loaded.
+DEFAULT_LOAD_CONTEXT = 32768
 
 _DEFAULT_BASE_URL = "http://localhost:1234"
 LMS_CLI = shutil.which("lms") or os.path.expanduser("~/.lmstudio/bin/lms")
@@ -41,6 +47,18 @@ def api_key() -> str | None:
 def _auth_headers() -> dict:
     key = api_key()
     return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def load_context_for(model_id: str) -> int:
+    """Context the next hearth-controlled load of this model will use: the admin's
+    saved per-model value, else DEFAULT_LOAD_CONTEXT. The shim's preload and the
+    advertised-context resolution must agree on this, or clients get told a window
+    the loaded model doesn't actually have."""
+    try:
+        saved = model_metadata_store.get_model_configured_context("lmstudio", model_id)
+    except Exception:
+        saved = None
+    return saved if isinstance(saved, int) and saved > 0 else DEFAULT_LOAD_CONTEXT
 
 
 class LMStudioError(RuntimeError):

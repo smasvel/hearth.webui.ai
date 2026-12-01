@@ -23,10 +23,13 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 
 import requests
+from hearth.backends import lmstudio_client as lms
 from hearth.core import model_stream_cancel
+from hearth.core import resource_guard
 from hearth.models import model_test_profiles
 from hearth.backends import lmstudio_thinking
 from hearth.agents import agent_request_policy
@@ -47,6 +50,60 @@ LMSTUDIO_BASE = "http://127.0.0.1:1234"
 LISTEN_PORT = 13307
 
 app = Flask(__name__)
+
+_load_lock = threading.Lock()
+
+
+def _ensure_model_loaded(model: str) -> None:
+    """Load an unloaded chat model with hearth's saved context before forwarding.
+
+    LM Studio's own just-in-time load uses its stock 8192 window, ignoring both the
+    model's native maximum and the context Hearth advertises to OpenCode. After an
+    idle-TTL unload, that silently turned a advertised-65536 model into an 8192 one:
+    every larger request failed with exceed_context_size_error and compaction could
+    not dig the session out (live incident 2026-11-30). Loading here keeps the load
+    under hearth's control, so the advertised window is the window actually served.
+    Mirrors app.py's Load action: one reasoning model at a time, memory guard, and
+    retries for transient engine failures. Fail-soft when LM Studio is unreachable —
+    the forwarded request then surfaces the real upstream error with its detail.
+    """
+    try:
+        models = lms.list_models()
+    except lms.LMStudioError:
+        return
+    entry = next((m for m in models if m.get("id") == model), None)
+    if entry is None or entry.get("state") == "loaded":
+        return
+    with _load_lock:
+        # Re-check under the lock: a concurrent request may have loaded it already.
+        try:
+            models = lms.list_models()
+        except lms.LMStudioError:
+            return
+        entry = next((m for m in models if m.get("id") == model), None)
+        if entry is None or entry.get("state") == "loaded":
+            return
+        for other in models:
+            if (other.get("id") != model and other.get("state") == "loaded"
+                    and other.get("type") not in ("embedding", "embeddings")):
+                try:
+                    lms.unload_model(other["id"])
+                except lms.LMStudioError:
+                    pass  # LM Studio evicts on its own if the unload races a load
+        refusal = resource_guard.check_available_memory(lms.model_size_gb(model))
+        if refusal:
+            raise lms.LMStudioError(refusal)
+        context = lms.load_context_for(model)
+        last_exc: lms.LMStudioError | None = None
+        for attempt in range(3):
+            try:
+                lms.load_model(model, context_length=context)
+                return
+            except lms.LMStudioError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(2 + attempt)
+        raise last_exc
 
 
 @app.post('/_hearth/cancel/<stream_id>')
@@ -183,14 +240,28 @@ def chat_completions():
         request_content=_request_trace(body),
     )
     try:
+        _ensure_model_loaded(model)
+    except lms.LMStudioError as exc:
+        model_stream_cancel.streams.finish(stream_id)
+        detail = str(exc)[:300]
+        live_report.finish(live_id, status="error", error_detail=detail)
+        _record_chat_metric(started=started, source=source, model=model,
+                            status=502, usage={}, client_ip=client_ip)
+        return {"error": {"message": detail, "type": "server_error"}}, 502
+    try:
         upstream = requests.post(
             f"{LMSTUDIO_BASE}/v1/chat/completions", json=body,
             headers=_forward_headers(request.headers), stream=streamed, timeout=(10, 900),
         )
-    except requests.RequestException:
+    except requests.RequestException as exc:
         model_stream_cancel.streams.finish(stream_id)
-        live_report.finish(live_id, status="error")
-        raise
+        detail = f"{type(exc).__name__}: {exc}"[:300]
+        live_report.finish(live_id, status="error", error_detail=detail)
+        status = 504 if isinstance(exc, requests.Timeout) else 502
+        _record_chat_metric(started=started, source=source, model=model,
+                            status=status, usage={}, client_ip=client_ip)
+        return {"error": {"message": f"LM Studio upstream request failed: {exc}",
+                          "type": "server_error"}}, status
     model_stream_cancel.streams.attach(stream_id, upstream)
 
     if streamed:
@@ -201,6 +272,7 @@ def chat_completions():
             live_text = ""
             held_text = ""
             reported_finish = False
+            stream_error = None
             pending_tools = [] if body.get('tools') and body.get('tool_choice') != 'none' else None
             try:
                 for raw_line in upstream.iter_lines(chunk_size=1):
@@ -297,12 +369,21 @@ def chat_completions():
                 live_report.finish(
                     live_id, status="done" if upstream.ok else "error",
                     total_tokens=usage.get("completion_tokens"), status_code=upstream.status_code,
+                    error_detail=_upstream_error_detail(upstream),
                 )
                 _record_chat_metric(
                     started=started, source=source, model=model,
                     status=upstream.status_code, usage=usage, client_ip=client_ip,
                 )
                 reported_finish = True
+            except requests.RequestException as exc:
+                stream_error = f"{type(exc).__name__}: {exc}"[:300]
+                _record_chat_metric(
+                    started=started, source=source, model=model,
+                    status=504 if isinstance(exc, requests.Timeout) else 502,
+                    usage=usage, client_ip=client_ip,
+                )
+                raise
             finally:
                 model_stream_cancel.streams.finish(stream_id)
                 if not reported_finish:
@@ -310,7 +391,9 @@ def chat_completions():
                         upstream.close()
                     except Exception:
                         pass
-                    live_report.finish(live_id, status="error", total_tokens=usage.get("completion_tokens"))
+                    live_report.finish(live_id, status="error",
+                                       total_tokens=usage.get("completion_tokens"),
+                                       error_detail=stream_error)
         response = Response(
             tee(),
             status=upstream.status_code,

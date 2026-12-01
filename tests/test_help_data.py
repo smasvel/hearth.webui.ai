@@ -207,5 +207,76 @@ class OpenCodeConsoleConfigTests(unittest.TestCase):
         self.assertLessEqual(entry["limit"]["output"], 65536 // 4)
 
 
+class ResolvedModelContextTests(unittest.TestCase):
+    @patch.object(help_data.model_metadata_store, "get_model_configured_context",
+                  return_value=None)
+    def test_unloaded_lmstudio_never_advertises_its_native_maximum(self, _saved):
+        # LM Studio's own just-in-time load uses the stock 8192 window, not the
+        # native maximum; advertising the maximum produced oversized requests.
+        model = {"backend": "lmstudio", "id": "big", "state": "not-loaded",
+                 "max_context_length": 1048576}
+        self.assertIsNone(help_data._resolved_model_context(model))
+
+    @patch.object(help_data.model_metadata_store, "get_model_configured_context",
+                  return_value=65536)
+    def test_unloaded_lmstudio_uses_the_saved_load_context(self, _saved):
+        model = {"backend": "lmstudio", "id": "big", "state": "not-loaded",
+                 "max_context_length": 1048576}
+        self.assertEqual(help_data._resolved_model_context(model), 65536)
+
+    def test_loaded_lmstudio_active_window_stays_authoritative(self):
+        model = {"backend": "lmstudio", "id": "big", "state": "loaded",
+                 "loaded_context_length": 8192, "max_context_length": 1048576}
+        self.assertEqual(help_data._resolved_model_context(model), 8192)
+
+    @patch.object(help_data.model_metadata_store, "get_model_configured_context",
+                  return_value=None)
+    def test_other_backends_keep_the_native_maximum_fallback(self, _saved):
+        model = {"backend": "lemonade", "id": "m", "state": "not-loaded",
+                 "max_context_length": 131072}
+        self.assertEqual(help_data._resolved_model_context(model), 131072)
+
+    @patch.object(help_data.model_metadata_store, "get_model_configured_context",
+                  return_value=None)
+    @patch.object(help_data, "_all_models", return_value=[
+        {"backend": "lmstudio", "id": "big", "state": "not-loaded", "type": "llm",
+         "max_context_length": 1048576}])
+    @patch.object(help_data, "lan_ip", return_value="203.0.113.10")
+    @patch.object(help_data, "parse_caddyfile", return_value={"tokens": {}, "ports": {}})
+    @patch.object(help_data, "ca_certificate", return_value=None)
+    @patch.object(help_data.zen, "list_models", return_value=[])
+    @patch.object(help_data.zen, "api_key", return_value=None)
+    @patch.object(help_data.settings_store, "get", side_effect=lambda key, default=None:
+                  "false" if key == "tailscale_enabled" else default)
+    def test_build_advertises_the_load_default_for_unloaded_lmstudio(
+            self, _get, _key, _models, _cert, _caddy, _ip, _all, _saved):
+        data = help_data._build_uncached()
+        cfg = json.loads(data["opencode_config"])
+        entry = cfg["provider"]["lmstudio"]["models"]["big"]
+        self.assertEqual(entry["limit"]["context"], help_data._CTX["lmstudio"])
+
+
+class LocalHeaderTimeoutTests(unittest.TestCase):
+    @patch.object(help_data.settings_store, "get", return_value=None)
+    def test_local_backends_get_a_cold_load_header_budget(self, _get):
+        cfg = json.loads(help_data.build_opencode_config(
+            "203.0.113.10", "{from_test_user}", help_data._DEFAULT_PORTS,
+            {"lmstudio": ["a"], "lemonade": ["b"], "vllm": ["c"],
+             "kobold": ["d"], "fastflowlm": []}, {}))
+        for be in ("lmstudio", "lemonade", "vllm", "kobold"):
+            with self.subTest(backend=be):
+                self.assertEqual(cfg["provider"][be]["options"]["timeout"],
+                                 {"headers": help_data._LOCAL_HEADER_TIMEOUT_MS})
+
+    @patch.object(help_data.settings_store, "get", return_value=None)
+    @patch.object(help_data.zen, "list_models",
+                  return_value=[{"id": "opencode/x", "configured_context_length": 65536}])
+    @patch.object(help_data.zen, "api_key", return_value="{from_test_user}")
+    def test_remote_console_keeps_the_client_default_timeout(self, _key, _models, _get):
+        cfg = json.loads(help_data.build_opencode_config(
+            "203.0.113.10", "{from_test_user}", help_data._DEFAULT_PORTS, {}, {}))
+        self.assertNotIn("timeout", cfg["provider"]["opencode"]["options"])
+
+
 if __name__ == "__main__":
     unittest.main()

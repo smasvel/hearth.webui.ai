@@ -34,17 +34,21 @@ class CompactionForWindowTests(unittest.TestCase):
 
 
 class SyncConfigTests(unittest.TestCase):
-    def _run(self, existing, generated):
+    def _run(self, existing, generated, raw_text=None):
+        """Run the sync against a temp config; return (stdout, written dict or None,
+        list of backup file names)."""
         import io
         import sys as _sys
-        tempfile = __import__('tempfile')
+        import tempfile
         from pathlib import Path
         _sys.path.insert(0, str(Path(help_data.__file__).parents[1]))
         from tools import sync_opencode_config as sync
         _sys.path.pop(0)
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / 'opencode.jsonc'
-            if existing is not None:
+            if raw_text is not None:
+                config_path.write_text(raw_text)
+            elif existing is not None:
                 config_path.write_text(json.dumps(existing, indent=2))
             with patch.object(sync, 'CONFIG_PATH', config_path), \
                  patch.object(sync.help_data, 'build',
@@ -58,29 +62,139 @@ class SyncConfigTests(unittest.TestCase):
                     output = _sys.stdout.getvalue()
                 finally:
                     _sys.stdout = old_stdout
-            return output
+            written = None
+            if config_path.exists():
+                written = json.loads(config_path.read_text())
+            backups = sorted(p.name for p in Path(directory).glob('opencode.jsonc.bak-*'))
+            return output, written, backups
+
+    def _generated(self, context=65536):
+        return {'model': f'{BE}/{MODEL}',
+                'provider': {BE: {'npm': '@ai-sdk/openai-compatible',
+                                  'options': {'baseURL': 'https://203.0.113.10:8444/v1',
+                                              'apiKey': '{from_test_user}',
+                                              'timeout': {'headers': 900000}},
+                                  'models': {MODEL: {
+                                      'name': f'{MODEL} (Ryzen AI NPU, LAN)',
+                                      'limit': {'context': context, 'output': 8192}}}}},
+                'compaction': {'auto': True}}
 
     def test_selected_model_and_compaction_are_derived_and_preserved(self):
         existing = {'model': f'{BE}/{MODEL}',
                     'agents': {'custom': {'mode': 'primary'}}}
-        generated = {'model': 'lmstudio/other-model',
-                     'provider': {BE: {'models': {MODEL: {
-                         'limit': {'context': 65536, 'output': 8192}}}}},
-                     'compaction': {'auto': True, 'keep': {'tokens': 1024}, 'buffer': 1024}}
-        result = json.loads(self._run(existing, generated))
+        generated = self._generated()
+        generated['model'] = 'lmstudio/other-model'
+        _, result, _ = self._run(existing, generated)
         self.assertEqual(result['model'], f'{BE}/{MODEL}')
         self.assertIn('custom', result.get('agents', {}))
         self.assertEqual(result['compaction'],
                          {'auto': True, 'keep': {'tokens': 59051}, 'buffer': 5461})
 
     def test_idempotent_when_config_matches_generation(self):
-        first = self._run(
-            {'model': f'{BE}/{MODEL}'},
-            {'model': f'{BE}/{MODEL}',
-             'provider': {BE: {'models': {MODEL: {
-                 'limit': {'context': 65536, 'output': 8192}}}}}})
-        second = self._run(json.loads(first), json.loads(first))
-        self.assertEqual(json.loads(second), json.loads(first))
+        _, first, _ = self._run({'model': f'{BE}/{MODEL}'}, self._generated())
+        output, second, backups = self._run(first, first)
+        self.assertEqual(second, first)
+        self.assertEqual(backups, [])
+        self.assertIn('up-to-date', output)
+
+    def test_changed_config_is_written_with_a_backup(self):
+        existing = {'model': f'{BE}/{MODEL}',
+                    'compaction': {'auto': True, 'keep': {'tokens': 525000}, 'buffer': '25%'}}
+        output, result, backups = self._run(existing, self._generated())
+        self.assertEqual(len(backups), 1)
+        self.assertIn('wrote', output)
+        self.assertEqual(result['compaction'],
+                         {'auto': True, 'keep': {'tokens': 59051}, 'buffer': 5461})
+
+    def test_unparseable_hand_edit_is_replaced_after_backup(self):
+        _, result, backups = self._run(None, self._generated(), raw_text='{not json')
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(result['model'], f'{BE}/{MODEL}')
+
+    def test_generation_failure_leaves_file_untouched(self):
+        import io
+        import sys as _sys
+        import tempfile
+        from pathlib import Path
+        _sys.path.insert(0, str(Path(help_data.__file__).parents[1]))
+        from tools import sync_opencode_config as sync
+        _sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / 'opencode.jsonc'
+            config_path.write_text('{"model": "keep/me"}')
+            with patch.object(sync, 'CONFIG_PATH', config_path), \
+                 patch.object(sync.help_data, 'build', side_effect=RuntimeError('backend down')):
+                old_stderr = _sys.stderr
+                _sys.stderr = io.StringIO()
+                try:
+                    self.assertEqual(sync.main(), 0)
+                finally:
+                    _sys.stderr = old_stderr
+            self.assertEqual(config_path.read_text(), '{"model": "keep/me"}')
+
+    def test_stdout_never_contains_api_keys(self):
+        output, _, _ = self._run({'model': f'{BE}/{MODEL}'}, self._generated())
+        self.assertNotIn('{from_test_user}', output)
+        self.assertNotIn('baseURL', output)
+
+    def test_encoded_desktop_format_is_preserved_and_refreshed(self):
+        existing = {
+            '$schema': 'https://opencode.ai/config.json',
+            'model': f'{BE}/{MODEL}',
+            'compaction': {'auto': True, 'keep': {'tokens': 525000}, 'buffer': '25%'},
+            'providers': {BE: {
+                'package': 'aisdk:@ai-sdk/openai-compatible',
+                'name': 'Ryzen AI NPU (Tailscale via Caddy)',
+                'settings': {'baseURL': 'https://100.x.y.z:8444/v1', 'apiKey': '{from_test_user}'},
+                'headers': {'X-Hearth-Client': 'opencode'},
+                'models': {MODEL: {'name': 'hand-edited display name',
+                                   'limit': {'context': 4096, 'output': 2048}}},
+            }},
+            'permissions': {'bash': 'ask'},
+            'agents': {'custom': {'mode': 'primary'}},
+        }
+        _, result, backups = self._run(existing, self._generated())
+        self.assertEqual(len(backups), 1)
+        provider = result['providers'][BE]
+        # Encoded shape and hand-added pieces survive.
+        self.assertEqual(provider['package'], 'aisdk:@ai-sdk/openai-compatible')
+        self.assertEqual(provider['name'], 'Ryzen AI NPU (Tailscale via Caddy)')
+        self.assertEqual(result['permissions'], {'bash': 'ask'})
+        self.assertIn('custom', result['agents'])
+        self.assertNotIn('provider', result)
+        # Drifting backend state is refreshed.
+        self.assertEqual(provider['models'][MODEL]['limit'], {'context': 65536, 'output': 8192})
+        self.assertEqual(provider['settings']['baseURL'], 'https://203.0.113.10:8444/v1')
+        self.assertEqual(provider['settings']['headerTimeout'], 900000)
+        self.assertEqual(result['model'], f'{BE}/{MODEL}')
+        self.assertEqual(result['compaction'],
+                         {'auto': True, 'keep': {'tokens': 59051}, 'buffer': 5461})
+
+    def test_encoded_merge_is_idempotent(self):
+        existing = {
+            'model': f'{BE}/{MODEL}',
+            'providers': {BE: {
+                'package': 'aisdk:@ai-sdk/openai-compatible',
+                'settings': {'baseURL': 'https://203.0.113.10:8444/v1',
+                             'apiKey': '{from_test_user}', 'headerTimeout': 900000},
+                'models': {MODEL: {'name': f'{MODEL} (Ryzen AI NPU, LAN)',
+                                   'limit': {'context': 65536, 'output': 8192}}},
+            }},
+        }
+        _, first, _ = self._run(existing, self._generated())
+        output, second, backups = self._run(first, first)
+        self.assertEqual(second, first)
+        self.assertEqual(backups, [])
+        self.assertIn('up-to-date', output)
+
+    def test_encoded_merge_adds_missing_provider_in_encoded_shape(self):
+        existing = {'model': f'{BE}/{MODEL}', 'providers': {}}
+        _, result, _ = self._run(existing, self._generated())
+        provider = result['providers'][BE]
+        self.assertEqual(provider['package'], 'aisdk:@ai-sdk/openai-compatible')
+        self.assertEqual(provider['settings']['apiKey'], '{from_test_user}')
+        self.assertEqual(provider['settings']['headerTimeout'], 900000)
+        self.assertEqual(provider['models'][MODEL]['limit']['context'], 65536)
 
 
 if __name__ == '__main__':
