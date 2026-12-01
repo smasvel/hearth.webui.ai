@@ -4689,6 +4689,10 @@ def api_load_model():
             # does not require the user to click Load again.
             attempts = 3
             last_exc: lms.LMStudioError | None = None
+            try:
+                parallel_override = int(str(body.get("parallel")).strip())
+            except (TypeError, ValueError):
+                parallel_override = 0
             for attempt in range(attempts):
                 try:
                     lms.load_model(
@@ -4704,6 +4708,10 @@ def api_load_model():
                         # Prefer full offload, reserving runtime headroom when the
                         # model approaches the shared GPU memory budget.
                         gpu=body.get("gpu") or None,
+                        # Serialize predictions by default (see load_parallel): concurrent
+                        # slots multiplied KV/compute memory and stalled the engine under
+                        # swap thrash. An explicit positive `parallel` still overrides.
+                        parallel=parallel_override if parallel_override > 0 else lms.load_parallel(),
                     )
                     last_exc = None
                     break
@@ -5709,6 +5717,8 @@ def _settings_snapshot() -> dict:
         # both for Hearth's own chat (see the webui-chat worker in api_chat_stream) and for
         # OpenCode's direct-to-Lemonade traffic (see build_opencode_config's extraBody).
         "lemonade_enable_thinking": (settings_store.get("lemonade_enable_thinking") or "true") == "true",
+        # Parallel prediction slots for hearth-controlled LM Studio loads (default 1).
+        "lmstudio_load_parallel": lms.load_parallel(),
     }
 
 
@@ -5757,6 +5767,15 @@ def api_update_settings():
         settings_store.set("tailscale_enabled", "true" if body.get("tailscale_enabled") else "false")
     if "lemonade_enable_thinking" in body:
         settings_store.set("lemonade_enable_thinking", "true" if body.get("lemonade_enable_thinking") else "false")
+    if "lmstudio_load_parallel" in body:
+        raw = str(body.get("lmstudio_load_parallel") or "").strip()
+        if raw:
+            try:
+                if int(raw) < 1:
+                    raise ValueError
+            except ValueError:
+                return jsonify({"error": "lmstudio_load_parallel must be a positive integer"}), 400
+        settings_store.set("lmstudio_load_parallel", raw)
 
     for key in (
         "web_search_enabled", "web_search_direct_urls", "web_search_browser_enabled",

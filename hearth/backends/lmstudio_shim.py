@@ -97,7 +97,7 @@ def _ensure_model_loaded(model: str) -> None:
         last_exc: lms.LMStudioError | None = None
         for attempt in range(3):
             try:
-                lms.load_model(model, context_length=context)
+                lms.load_model(model, context_length=context, parallel=lms.load_parallel())
                 return
             except lms.LMStudioError as exc:
                 last_exc = exc
