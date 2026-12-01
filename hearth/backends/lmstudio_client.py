@@ -27,6 +27,14 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)")
 # (_CTX["lmstudio"]), so what a client is told always matches what gets loaded.
 DEFAULT_LOAD_CONTEXT = 32768
 
+# Predictions a hearth-controlled load runs at once. Agent turns are sequential, and
+# each extra slot multiplies KV/compute memory: a live incident (2026-12-01) had two
+# concurrent large prompts on a 4-slot load drive the host into swap thrash and stall
+# the engine past the client's read budget. One slot serializes predictions instead of
+# letting them fight over RAM. Admins with headroom can raise it via Settings
+# ("lmstudio_load_parallel"); LM Studio's own saved per-model parallel is not inherited.
+DEFAULT_LOAD_PARALLEL = 1
+
 _DEFAULT_BASE_URL = "http://localhost:1234"
 LMS_CLI = shutil.which("lms") or os.path.expanduser("~/.lmstudio/bin/lms")
 EMBEDDING_MODEL_ID = os.environ.get("LMSTUDIO_EMBEDDING_MODEL_ID", "text-embedding-nomic-embed-text-v1.5")
@@ -59,6 +67,19 @@ def load_context_for(model_id: str) -> int:
     except Exception:
         saved = None
     return saved if isinstance(saved, int) and saved > 0 else DEFAULT_LOAD_CONTEXT
+
+
+def load_parallel() -> int:
+    """Parallel prediction slots a hearth-controlled load uses: the admin's Settings
+    value ("lmstudio_load_parallel") when it is a positive integer, else
+    DEFAULT_LOAD_PARALLEL. Read on every load so a Settings change applies without a
+    restart, and fail-soft to the safe default if the store is unavailable."""
+    try:
+        raw = settings_store.get("lmstudio_load_parallel")
+        value = int(str(raw).strip()) if raw not in (None, "") else 0
+    except Exception:
+        value = 0
+    return value if value > 0 else DEFAULT_LOAD_PARALLEL
 
 
 class LMStudioError(RuntimeError):
@@ -170,6 +191,7 @@ def load_model(
     context_length: int | None = None,
     ttl: int | None = None,
     gpu: str | None = None,
+    parallel: int | None = None,
 ) -> None:
     args = ["load", model_key, "-y"]
     if identifier:
@@ -178,6 +200,8 @@ def load_model(
         args += ["-c", str(context_length)]
     if ttl:
         args += ["--ttl", str(ttl)]
+    if isinstance(parallel, int) and parallel > 0:
+        args += ["--parallel", str(parallel)]
     offload = gpu if gpu is not None else default_gpu_offload(model_key)
     if offload != "auto":
         args += ["--gpu", str(offload)]

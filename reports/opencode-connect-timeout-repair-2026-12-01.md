@@ -81,3 +81,24 @@ vLLM's Caddy upstream (loopback :8000) is down and logs 502 health noise.
 - If a saved ctx-size is too large for available memory, the preload now refuses
   loudly (Live Logs shows the reason) instead of silently serving 8192; lower the
   model's saved ctx-size on the Models page.
+
+## Addendum: parallel-slot stall (req#21861, 08:32)
+
+After the repair deployed, a later request still failed with
+`ConnectionError: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out`
+(2 output tokens, TTFT 387s, 1435s total). This was a different cause: the preload
+and diagnostics worked (model loaded at the advertised 65,536; the failure recorded
+its cause), but two concurrent large prompts (~4.8k and ~35.6k tokens) hit a load
+running `--parallel 4` with `mmap+mlock` on a host whose 8 GB swap was already full.
+The engine thrashed and froze (~08:17 last timing log; 96% I/O wait); the shim's 900s
+read budget expired at 08:32:05, and retries died with LM Studio's internal
+`Engine protocol predict request failed: fetch failed`. The engine recovered once the
+concurrent load subsided.
+
+Fix: hearth-controlled loads (shim preload and the Models-page Load action) now pass
+`--parallel`, defaulting to a single prediction slot (`DEFAULT_LOAD_PARALLEL = 1`)
+instead of inheriting LM Studio's saved per-model slot count. One slot serializes
+predictions rather than letting concurrent prompts multiply KV/compute memory.
+Admins can raise it under Settings → LM Studio (`lmstudio_load_parallel`, validated
+positive integer; applies to the next load). Covered by
+`tests/test_lmstudio_load_parallel.py` and the updated shim preload tests.

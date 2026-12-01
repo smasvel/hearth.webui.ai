@@ -143,6 +143,7 @@
   restartHearthBtn?.addEventListener("click", () => adminAction("/api/admin/restart-hearth", "Restart Hearth"));
   const settingsLmstudioUrlEl = document.getElementById("settings-lmstudio-url");
   const settingsLmstudioKeyEl = document.getElementById("settings-lmstudio-key");
+  const settingsLmstudioLoadParallelEl = document.getElementById("settings-lmstudio-load-parallel");
   const settingsLemonadeUrlEl = document.getElementById("settings-lemonade-url");
   const settingsLemonadeKeyEl = document.getElementById("settings-lemonade-key");
   const settingsVllmUrlEl = document.getElementById("settings-vllm-url");
@@ -297,6 +298,7 @@
   function applySettings(data) {
     settingsLmstudioUrlEl.value = data.lmstudio_base_url || "";
     settingsLmstudioKeyEl.value = data.lmstudio_api_key || "";
+    settingsLmstudioLoadParallelEl.value = data.lmstudio_load_parallel || "";
     settingsLemonadeUrlEl.value = data.lemonade_base_url || "";
     settingsLemonadeKeyEl.value = data.lemonade_api_key || "";
     settingsVllmUrlEl.value = data.vllm_base_url || "";
@@ -394,6 +396,7 @@
         body: JSON.stringify({
           lmstudio_base_url: settingsLmstudioUrlEl.value.trim(),
           lmstudio_api_key: settingsLmstudioKeyEl.value.trim(),
+          lmstudio_load_parallel: settingsLmstudioLoadParallelEl.value.trim(),
           lemonade_base_url: settingsLemonadeUrlEl.value.trim(),
           lemonade_api_key: settingsLemonadeKeyEl.value.trim(),
           vllm_base_url: settingsVllmUrlEl.value.trim(),

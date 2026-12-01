@@ -24,13 +24,25 @@ class EnsureModelLoadedTests(unittest.TestCase):
                   _model(lms.EMBEDDING_MODEL_ID, "loaded", "embeddings")]
         with patch.object(shim.lms, "list_models", return_value=models), \
              patch.object(shim.lms, "load_context_for", return_value=65536), \
+             patch.object(shim.lms, "load_parallel", return_value=1), \
              patch.object(shim.lms, "model_size_gb", return_value=10.0), \
              patch.object(shim.resource_guard, "check_available_memory", return_value=None), \
              patch.object(shim.lms, "unload_model") as unload, \
              patch.object(shim.lms, "load_model") as load:
             shim._ensure_model_loaded("wanted")
         unload.assert_called_once_with("other-chat")
-        load.assert_called_once_with("wanted", context_length=65536)
+        load.assert_called_once_with("wanted", context_length=65536, parallel=1)
+
+    def test_preload_forwards_the_configured_parallel_slots(self):
+        with patch.object(shim.lms, "list_models", return_value=[_model("wanted")]), \
+             patch.object(shim.lms, "load_context_for", return_value=32768), \
+             patch.object(shim.lms, "load_parallel", return_value=3), \
+             patch.object(shim.lms, "model_size_gb", return_value=None), \
+             patch.object(shim.resource_guard, "check_available_memory", return_value=None), \
+             patch.object(shim.lms, "unload_model"), \
+             patch.object(shim.lms, "load_model") as load:
+            shim._ensure_model_loaded("wanted")
+        load.assert_called_once_with("wanted", context_length=32768, parallel=3)
 
     def test_loaded_model_is_forwarded_without_touching_the_cli(self):
         with patch.object(shim.lms, "list_models",
@@ -58,6 +70,7 @@ class EnsureModelLoadedTests(unittest.TestCase):
         models = [_model("wanted")]
         with patch.object(shim.lms, "list_models", return_value=models), \
              patch.object(shim.lms, "load_context_for", return_value=32768), \
+             patch.object(shim.lms, "load_parallel", return_value=1), \
              patch.object(shim.lms, "model_size_gb", return_value=None), \
              patch.object(shim.resource_guard, "check_available_memory", return_value=None), \
              patch.object(shim.lms, "unload_model"), \

@@ -212,6 +212,11 @@ with its saved Models-page ctx-size, and reapply that size if the model is alrea
 with a smaller context. The LM Studio gateway likewise preloads an unloaded chat model with
 its saved Models-page ctx-size (default 32,768) before forwarding, so LM Studio's own
 just-in-time load cannot serve its smaller stock window in place of the advertised one.
+Hearth-controlled loads run one prediction at a time by default: each extra parallel slot
+multiplies KV/compute memory, and concurrent large prompts on a multi-slot load can drive a
+memory-constrained host into swap thrash and stall the engine. Administrators with RAM
+headroom can raise this under Settings → LM Studio ("Parallel predictions per load"); the
+value applies to the next load, not to an already-loaded model.
 Generated OpenCode configs give the local backends a 15-minute response-header budget so a
 cold load is not cut off by the client's 5-minute default. Failed gateway requests record
 their cause in Live Logs. Every client remains subject to the model's actual loaded limit.
