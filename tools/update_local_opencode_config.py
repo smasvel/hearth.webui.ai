@@ -1,9 +1,10 @@
 """Merge Hearth's live model limits into the desktop OpenCode config.
 
-Unlike sync_opencode_config.py (display-only), this writes ~/.config/opencode/opencode.jsonc.
-It updates model names/limits/capabilities from the current Hearth inventory while
-preserving local credentials, settings, headers, agents, permissions, and custom
-providers. A timestamped backup is written next to the config before any change.
+A conservative manual alternative to sync_opencode_config.py (the timer-driven full
+refresh): this writes ~/.config/opencode/opencode.jsonc but updates only model
+names/limits/capabilities from the current Hearth inventory, preserving local
+credentials, settings, headers, agents, permissions, and custom providers. A
+timestamped backup is written next to the config before any change.
 """
 from __future__ import annotations
 

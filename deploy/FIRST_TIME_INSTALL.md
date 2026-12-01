@@ -209,7 +209,12 @@ for a loaded model; a saved larger maximum applies only after the model is reloa
 for VS Code receives each model's advertised loaded context, while its own settings control
 compaction. OpenCode requests routed through Hearth's Lemonade relay load an unloaded model
 with its saved Models-page ctx-size, and reapply that size if the model is already loaded
-with a smaller context. Every client remains subject to the model's actual loaded limit.
+with a smaller context. The LM Studio gateway likewise preloads an unloaded chat model with
+its saved Models-page ctx-size (default 32,768) before forwarding, so LM Studio's own
+just-in-time load cannot serve its smaller stock window in place of the advertised one.
+Generated OpenCode configs give the local backends a 15-minute response-header budget so a
+cold load is not cut off by the client's 5-minute default. Failed gateway requests record
+their cause in Live Logs. Every client remains subject to the model's actual loaded limit.
 Administrators start model downloads individually. Hearth rejects batch download
 requests and new downloads while another model download is active. Chat and
 agent prompts can suggest models for an administrator to download.
@@ -809,15 +814,21 @@ settings use these formula values. A Keep override can lower formula keep, and a
 override can raise formula buffer up to one quarter of the loaded context. Keep plus
 buffer plus the prompt reserve fits within the window, so a smaller sibling in the shared
 config cannot shrink the selected model's budgets.
-This formula lives in one place (`help_data.compaction_for_window`). Hearth now
-shows the generated OpenCode config in Help for manual copy/save and no longer
-rewrites `~/.config/opencode/opencode.jsonc` automatically. Run
-`python3 tools/sync_opencode_config.py` to print the current generated config;
-save it manually when you want OpenCode to use the updated model limits and
-compaction budgets. To update the live desktop config in place instead, run
-`python3 tools/update_local_opencode_config.py`; it merges only model names/limits
-from Hearth's inventory, preserves local credentials and custom settings, writes a
-timestamped backup, and then reload OpenCode.
+This formula lives in one place (`help_data.compaction_for_window`). The
+`opencode-config-sync.timer` systemd user unit refreshes
+`~/.config/opencode/opencode.jsonc` from live backend state every two minutes:
+model limits, compaction budgets, endpoints, and the response-header budget. The
+run is idempotent, keeps the desktop's encoded provider format along with the
+selected model, agents, permissions, and custom providers, and leaves a
+timestamped `.bak` beside the config on real changes. Install it by copying
+`deploy/systemd/opencode-config-sync.service` and `deploy/opencode-config-sync.timer`
+into `~/.config/systemd/user/`, then run
+`systemctl --user enable --now opencode-config-sync.timer`. Run
+`python3 tools/sync_opencode_config.py` to apply the same refresh manually; it
+prints only a short status line, never the config itself, which carries API keys.
+`python3 tools/update_local_opencode_config.py` remains available for a
+conservative manual merge of model names/limits only; it writes a timestamped
+backup before changing the file.
 This prevents the agent repeatedly re-reading the same large file after compaction.
 Completion markers attached to future plans or implementation placeholders are
 ignored; Hearth keeps the assignment running until the agent reports actual work.
