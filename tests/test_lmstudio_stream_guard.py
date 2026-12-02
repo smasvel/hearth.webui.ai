@@ -49,6 +49,32 @@ class UpstreamKeepaliveTests(unittest.TestCase):
         self.assertTrue(shim._KEEPALIVE.endswith(b"\n\n"))
 
 
+class NoopToolDetailTests(unittest.TestCase):
+    def _call(self, command, name="shell"):
+        import json as _json
+        return (name, _json.dumps({"command": command}))
+
+    def test_placeholder_shell_commands_are_flagged(self):
+        for command in ("mkdir -p /tmp/opencode/gc_run && echo ok", "echo ok", "true", ":"):
+            with self.subTest(command=command):
+                detail = shim._noop_tool_detail([self._call(command)])
+                self.assertIsNotNone(detail)
+                self.assertIn("no-op tool call", detail)
+
+    def test_real_work_is_not_flagged(self):
+        for command in ("python3 build.py", "mkdir -p out && cp a.txt out/", "echo ok > result.txt"):
+            with self.subTest(command=command):
+                self.assertIsNone(shim._noop_tool_detail([self._call(command)]))
+
+    def test_non_shell_or_mixed_turns_are_not_flagged(self):
+        self.assertIsNone(shim._noop_tool_detail([("read", '{"path":"a.txt"}')]))
+        self.assertIsNone(shim._noop_tool_detail([self._call("echo ok"), self._call("ls")]))
+
+    def test_malformed_arguments_are_not_flagged(self):
+        self.assertIsNone(shim._noop_tool_detail([("shell", '{"command": "echo ok"')]))
+        self.assertIsNone(shim._noop_tool_detail([]))
+
+
 class OutputCapTests(unittest.TestCase):
     def _forwarded_body(self, body):
         post = Mock(return_value=Mock(ok=True, status_code=200, headers={},
