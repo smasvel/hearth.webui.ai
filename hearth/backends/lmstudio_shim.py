@@ -22,6 +22,7 @@ unaffected either way — same relationship fastflowlm_client.py has with flm_to
 from __future__ import annotations
 
 import json
+import queue
 import re
 import threading
 import time
@@ -52,6 +53,40 @@ LISTEN_PORT = 13307
 app = Flask(__name__)
 
 _load_lock = threading.Lock()
+
+# Tool-call streams are buffered until repair finishes, so clients would otherwise see
+# no bytes for the whole generation. An SSE comment keeps their idle timer from firing.
+SSE_KEEPALIVE_SECONDS = 15
+_KEEPALIVE = b": keepalive\n\n"
+_UPSTREAM_DONE = object()
+
+
+def _upstream_lines_with_keepalive(upstream, interval=None):
+    """Yield upstream SSE lines, or None whenever `interval` seconds pass without one."""
+    interval = SSE_KEEPALIVE_SECONDS if interval is None else interval
+    pending = queue.Queue()
+
+    def pump():
+        try:
+            for raw in upstream.iter_lines(chunk_size=1):
+                pending.put(raw)
+        except BaseException as exc:
+            pending.put(exc)
+        finally:
+            pending.put(_UPSTREAM_DONE)
+
+    threading.Thread(target=pump, daemon=True).start()
+    while True:
+        try:
+            item = pending.get(timeout=interval)
+        except queue.Empty:
+            yield None
+            continue
+        if item is _UPSTREAM_DONE:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield item
 
 
 def _ensure_model_loaded(model: str) -> None:
@@ -230,6 +265,8 @@ def chat_completions():
         body = normalize_tool_choice(body)
     except ValueError as exc:
         return {"error": {"message": str(exc), "type": "invalid_request_error", "param": "tool_choice"}}, 400
+    if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
+        body["max_tokens"] = lms.DEFAULT_OUTPUT_TOKENS
     source = _source_from_headers(request.headers)
     model = body.get("model") or "unknown"
     client_ip = _client_ip(request.headers, request.remote_addr)
@@ -275,8 +312,12 @@ def chat_completions():
             stream_error = None
             pending_tools = [] if body.get('tools') and body.get('tool_choice') != 'none' else None
             try:
-                for raw_line in upstream.iter_lines(chunk_size=1):
+                # Only buffered tool-call streams go idle for long; text streams stay lazy.
+                lines = (_upstream_lines_with_keepalive(upstream) if pending_tools is not None
+                         else upstream.iter_lines(chunk_size=1))
+                for raw_line in lines:
                     if raw_line is None:
+                        yield _KEEPALIVE
                         continue
                     wire_line = raw_line + b"\n" if raw_line else b"\n"
                     # Hold tool fragments until complete arguments can be repaired.
