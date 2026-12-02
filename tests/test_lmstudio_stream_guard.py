@@ -1,0 +1,82 @@
+"""LM Studio shim stream guards.
+
+Live incident (2026-12-01, req#21871): an agent turn with no max_tokens generated for
+minutes while its tool-call stream was buffered, so the client saw no bytes and timed
+out. The shim now caps omitted output and emits SSE keepalives while upstream is quiet.
+"""
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from hearth.backends import lmstudio_client as lms
+from hearth.backends import lmstudio_shim as shim
+
+
+class _SlowUpstream:
+    def __init__(self, lines, delay=0.0, error=None):
+        self._lines = lines
+        self._delay = delay
+        self._error = error
+
+    def iter_lines(self, chunk_size=1):
+        for line in self._lines:
+            time.sleep(self._delay)
+            yield line
+        if self._error is not None:
+            raise self._error
+
+
+class UpstreamKeepaliveTests(unittest.TestCase):
+    def test_idle_upstream_yields_keepalive_ticks(self):
+        upstream = _SlowUpstream([b"data: a"], delay=0.3)
+        items = list(shim._upstream_lines_with_keepalive(upstream, interval=0.05))
+        self.assertIn(None, items)
+        self.assertEqual([i for i in items if i is not None], [b"data: a"])
+
+    def test_fast_upstream_yields_no_keepalive(self):
+        upstream = _SlowUpstream([b"data: a", b"", b"data: b"])
+        items = list(shim._upstream_lines_with_keepalive(upstream, interval=5))
+        self.assertEqual(items, [b"data: a", b"", b"data: b"])
+
+    def test_upstream_error_is_raised_to_the_consumer(self):
+        upstream = _SlowUpstream([b"data: a"], error=ConnectionError("gone"))
+        with self.assertRaises(ConnectionError):
+            list(shim._upstream_lines_with_keepalive(upstream, interval=5))
+
+    def test_keepalive_is_a_valid_sse_comment(self):
+        self.assertTrue(shim._KEEPALIVE.startswith(b":"))
+        self.assertTrue(shim._KEEPALIVE.endswith(b"\n\n"))
+
+
+class OutputCapTests(unittest.TestCase):
+    def _forwarded_body(self, body):
+        post = Mock(return_value=Mock(ok=True, status_code=200, headers={},
+                                      iter_content=lambda **kw: iter([b"{}"]),
+                                      content=b"{}", json=lambda: {}))
+        with patch.object(shim.lms, "list_models", return_value=[]), \
+             patch.object(shim.live_report, "start", return_value=1), \
+             patch.object(shim.live_report, "finish"), \
+             patch.object(shim.live_report, "record_metric"), \
+             patch.object(shim.requests, "post", post):
+            shim.app.test_client().post("/v1/chat/completions", json=body)
+        return post.call_args.kwargs["json"]
+
+    def test_omitted_max_tokens_gets_the_advertised_cap(self):
+        forwarded = self._forwarded_body({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(forwarded["max_tokens"], lms.DEFAULT_OUTPUT_TOKENS)
+
+    def test_client_max_tokens_is_preserved(self):
+        forwarded = self._forwarded_body({"model": "m", "max_tokens": 256,
+                                          "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(forwarded["max_tokens"], 256)
+
+    def test_max_completion_tokens_counts_as_explicit(self):
+        forwarded = self._forwarded_body({"model": "m", "max_completion_tokens": 512,
+                                          "messages": [{"role": "user", "content": "hi"}]})
+        self.assertNotIn("max_tokens", forwarded)
+        self.assertEqual(forwarded["max_completion_tokens"], 512)
+
+
+if __name__ == "__main__":
+    unittest.main()

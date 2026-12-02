@@ -35,6 +35,11 @@ DEFAULT_LOAD_CONTEXT = 32768
 # ("lmstudio_load_parallel"); LM Studio's own saved per-model parallel is not inherited.
 DEFAULT_LOAD_PARALLEL = 1
 
+# Output cap applied when a client sends no max_tokens. Matches the output limit Hearth
+# advertises for LM Studio (help_data._OUT). Without it, an agent turn that starts
+# looping generates until the context fills, minutes past any client read budget.
+DEFAULT_OUTPUT_TOKENS = 8192
+
 _DEFAULT_BASE_URL = "http://localhost:1234"
 LMS_CLI = shutil.which("lms") or os.path.expanduser("~/.lmstudio/bin/lms")
 EMBEDDING_MODEL_ID = os.environ.get("LMSTUDIO_EMBEDDING_MODEL_ID", "text-embedding-nomic-embed-text-v1.5")
