@@ -209,6 +209,32 @@ def _request_trace(body: dict) -> str:
     return "\n".join(rows)[-4000:]
 
 
+_NOOP_SHELL_COMMAND = re.compile(
+    r'^\s*(?:(?:mkdir\s+-p\s+\S+|cd\s+\S+)\s*&&\s*)*(?:echo\s+\S+|true|:)\s*$')
+
+
+def _noop_tool_detail(calls) -> str | None:
+    """Describe a turn whose only tool calls are placeholder shell commands, else None.
+
+    Live incident (req#21870): the model planned a script, then called
+    `mkdir -p ... && echo ok` instead of doing the work, and the next turn failed.
+    """
+    commands = []
+    for name, arguments in calls:
+        if name != 'shell':
+            return None
+        try:
+            command = json.loads(arguments or '{}').get('command')
+        except (ValueError, AttributeError):
+            return None
+        if not isinstance(command, str) or not _NOOP_SHELL_COMMAND.match(command):
+            return None
+        commands.append(command)
+    if not commands:
+        return None
+    return f'no-op tool call: shell command did no work ({commands[0][:200]})'
+
+
 def _upstream_error_detail(resp) -> str | None:
     if resp.ok:
         return None
@@ -310,6 +336,7 @@ def chat_completions():
             held_text = ""
             reported_finish = False
             stream_error = None
+            tool_calls_seen = {}
             pending_tools = [] if body.get('tools') and body.get('tool_choice') != 'none' else None
             try:
                 # Only buffered tool-call streams go idle for long; text streams stay lazy.
@@ -377,7 +404,11 @@ def chat_completions():
                         pending_chars += len(content_piece)
                         pending_content.append(content_piece)
                     for tc in delta.get("tool_calls") or []:
-                        args = (tc.get("function") or {}).get("arguments")
+                        fn = tc.get("function") or {}
+                        slot = tool_calls_seen.setdefault(tc.get("index", 0), {"name": "", "arguments": ""})
+                        slot["name"] = fn.get("name") or slot["name"]
+                        slot["arguments"] += fn.get("arguments") or ""
+                        args = fn.get("arguments")
                         if args:
                             pending_chars += len(args)
                             pending_content.append(f"[tool arguments] {args}")
@@ -407,10 +438,12 @@ def chat_completions():
                     if live_text:
                         repaired = _remove_streamed_content_prefix(repaired, live_text)
                     yield from repaired
+                noop = _noop_tool_detail(
+                    [(s["name"], s["arguments"]) for s in tool_calls_seen.values()])
                 live_report.finish(
                     live_id, status="done" if upstream.ok else "error",
                     total_tokens=usage.get("completion_tokens"), status_code=upstream.status_code,
-                    error_detail=_upstream_error_detail(upstream),
+                    error_detail=_upstream_error_detail(upstream) or noop,
                 )
                 _record_chat_metric(
                     started=started, source=source, model=model,
@@ -445,6 +478,7 @@ def chat_completions():
 
     usage = {}
     repaired_completion = False
+    upstream_json = None
     try:
         upstream_json = upstream.json()
         for choice in upstream_json.get('choices') or []:
@@ -474,9 +508,15 @@ def chat_completions():
             live_report.update(live_id, delta_chars=len(response_text), delta_content=response_text)
     except (ValueError, AttributeError):
         pass
+    final_calls = [
+        ((call.get("function") or {}).get("name") or "", (call.get("function") or {}).get("arguments") or "")
+        for choice in (upstream_json.get("choices") or []) if isinstance(upstream_json, dict)
+        for call in ((choice.get("message") or {}).get("tool_calls") or [])
+    ] if isinstance(upstream_json, dict) else []
     live_report.finish(
         live_id, status="done" if upstream.ok else "error", total_tokens=usage.get("completion_tokens"),
-        status_code=upstream.status_code, error_detail=_upstream_error_detail(upstream),
+        status_code=upstream.status_code,
+        error_detail=_upstream_error_detail(upstream) or _noop_tool_detail(final_calls),
     )
     _record_chat_metric(
         started=started, source=source, model=model,
