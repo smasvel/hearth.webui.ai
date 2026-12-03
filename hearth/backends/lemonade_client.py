@@ -568,12 +568,39 @@ def list_models() -> list[dict]:
 def catalog_ids_or_raise() -> set[str]:
     """Ids in Lemonade's full catalog. Raises LemonadeError when Lemonade can't answer,
     unlike list_models(), which returns [] and cannot tell "down" from "empty"."""
+    return {m["id"] for m in catalog_ids_or_raise_entries()}
+
+
+def canonical_model_id(query: str) -> str:
+    """Lemonade's own id for a model named by its Hugging Face repo (or by its id).
+
+    A search download is requested by repo ("owner/Repo-GGUF:variant"), but Lemonade
+    registers it under its slug ("owner-Repo-GGUF"). Metadata and loads must use the
+    id Lemonade reports, or the saved context and downloaded state never match the
+    load. Returns the query unchanged when Lemonade can't be asked.
+    """
+    repo = str(query or "").split(":", 1)[0].strip().lower()
+    try:
+        catalog = catalog_ids_or_raise_entries()
+    except LemonadeError:
+        return query
+    for entry in catalog:
+        if str(entry.get("id") or "").lower() == str(query or "").strip().lower():
+            return entry["id"]
+    for entry in catalog:
+        main = str((entry.get("checkpoints") or {}).get("main") or entry.get("checkpoint") or "")
+        if repo and main.split(":", 1)[0].strip().lower() == repo:
+            return entry["id"]
+    return query
+
+
+def catalog_ids_or_raise_entries() -> list[dict]:
     try:
         resp = requests.get(
             f"{base_url()}/v1/models", params={"show_all": "true"}, headers=_auth_headers(), timeout=5
         )
         resp.raise_for_status()
-        return {m.get("id") for m in resp.json().get("data", []) if m.get("id")}
+        return [m for m in resp.json().get("data", []) if isinstance(m, dict) and m.get("id")]
     except (requests.RequestException, ValueError) as exc:
         raise LemonadeError(f"Lemonade didn't answer: {exc}") from exc
 

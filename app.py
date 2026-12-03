@@ -569,7 +569,8 @@ def _download_worker_freeform(key: str, query: str, backend: str) -> None:
         if not cancelled:
             _set_download_progress(key, done=True)
             try:
-                model_metadata_store.mark_model_downloaded(backend, query)
+                recorded_id = lemonade.canonical_model_id(query) if backend == "lemonade" else query
+                model_metadata_store.mark_model_downloaded(backend, recorded_id)
             except Exception as exc:
                 print(f"[downloads] Could not record backend for {query}: {exc}", flush=True)
     except (lms.LMStudioError, lemonade.LemonadeError, vllm.VLLMError) as exc:
