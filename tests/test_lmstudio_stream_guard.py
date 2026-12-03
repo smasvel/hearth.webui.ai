@@ -75,6 +75,48 @@ class NoopToolDetailTests(unittest.TestCase):
         self.assertIsNone(shim._noop_tool_detail([]))
 
 
+class EngineCrashRetryTests(unittest.TestCase):
+    CRASH = b'{"error":"Engine protocol predict request failed: fetch failed"}'
+
+    def _response(self, status, body=b"{}"):
+        resp = Mock(status_code=status, ok=status < 400, headers={}, content=body)
+        resp.text = body.decode()
+        resp.iter_content = lambda **kw: iter([body])
+        resp.json = lambda: {}
+        return resp
+
+    def _post(self, responses):
+        post = Mock(side_effect=responses)
+        with patch.object(shim.lms, "list_models", return_value=[]), \
+             patch.object(shim.live_report, "start", return_value=1), \
+             patch.object(shim.live_report, "finish"), \
+             patch.object(shim.live_report, "record_metric"), \
+             patch.object(shim.time, "sleep"), \
+             patch.object(shim.requests, "post", post):
+            response = shim.app.test_client().post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        return response, post
+
+    def test_engine_crash_is_retried_and_the_reply_passes_through(self):
+        responses = [self._response(400, self.CRASH), self._response(200, b'{"ok":1}')]
+        response, post = self._post(responses)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(response.status_code, 200)
+
+    def test_persistent_engine_crash_becomes_503_not_400(self):
+        crash = [self._response(400, self.CRASH) for _ in range(3)]
+        response, post = self._post(crash)
+        self.assertEqual(post.call_count, 1 + shim.ENGINE_CRASH_RETRIES)
+        self.assertEqual(response.status_code, 503)
+
+    def test_ordinary_bad_request_is_not_retried(self):
+        bad = self._response(400, b'{"error":"invalid tool schema"}')
+        response, post = self._post([bad])
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(response.status_code, 400)
+
+
 class OutputCapTests(unittest.TestCase):
     def _forwarded_body(self, body):
         post = Mock(return_value=Mock(ok=True, status_code=200, headers={},
