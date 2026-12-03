@@ -94,5 +94,22 @@ class ContextFitTests(unittest.TestCase):
         self.assertIsNone(lemonade.context_memory_refusal('m', None))
 
 
+class ArchitectureTests(unittest.TestCase):
+    def test_architecture_is_read_from_the_header(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'm.gguf'
+            _write_gguf(path, [('general.architecture', 8, 'inkling2_loop')])
+            self.assertEqual(gguf_header.architecture(str(path)), 'inkling2_loop')
+
+    def test_startup_hint_names_the_architecture(self):
+        with patch.object(lemonade, '_get_checkpoint', return_value='org/repo:m.gguf'), \
+             patch.object(lemonade, '_local_gguf_path', return_value='/x/m.gguf'), \
+             patch.object(gguf_header, 'architecture', return_value='inkling2_loop'):
+            hint = lemonade._startup_failure_hint('m', 4096)
+        self.assertIn("'inkling2_loop'", hint)
+        self.assertIn('LM Studio can run this model', hint)
+        self.assertIn('unlikely to be the cause', hint)
+
+
 if __name__ == '__main__':
     unittest.main()
