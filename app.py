@@ -2323,6 +2323,34 @@ def _collect_completion(messages: list[dict], model: str, temperature: float = 0
     return "".join(parts)
 
 
+_WEB_DECISION_PROMPT = (
+    "Decide whether answering the user's message needs live online information "
+    "(current events, prices, schedules, weather, recent releases, or anything that may have "
+    "changed, or any request to look something up) or can be answered from stable knowledge "
+    "and the conversation alone. Reply with exactly one word: ONLINE or LOCAL."
+)
+
+
+def _model_decides_web(message: str, model: str) -> bool:
+    """Ask the selected chat model whether this message needs a live web lookup. Fails
+    closed to False (answer locally) when the decision call errors or is unclear."""
+    try:
+        reply = _collect_completion(
+            [
+                {"role": "system", "content": _WEB_DECISION_PROMPT},
+                {"role": "user", "content": message[:2000]},
+            ],
+            model,
+            temperature=0,
+            max_tokens=8,
+        )
+    except Exception:
+        app.logger.exception("Web routing decision failed; answering locally")
+        return False
+    word = re.sub(r"[^A-Z]", "", (reply or "").upper())
+    return word.startswith("ONLINE")
+
+
 @app.post("/api/quiz/generate")
 @login_required
 def api_quiz_generate():
@@ -6823,6 +6851,13 @@ def api_chat():
                 or (web_mode == "explicit" and explicit_search)
             )
         )
+        if (
+            not should_search
+            and web_enabled
+            and web_mode == "automatic"
+            and (last_user_message or "").strip()
+        ):
+            should_search = _model_decides_web(last_user_message, model)
         browser_requested = web_search.looks_like_browse_request(last_user_message)
         live_lookup_requested = (
             web_enabled
