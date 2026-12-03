@@ -235,6 +235,24 @@ def _noop_tool_detail(calls) -> str | None:
     return f'no-op tool call: shell command did no work ({commands[0][:200]})'
 
 
+ENGINE_CRASH_RETRIES = 2
+ENGINE_CRASH_BACKOFF_SECONDS = 5
+_ENGINE_CRASH_MARKERS = ("Engine protocol predict request failed", "ErrorDeviceLost")
+
+
+def _engine_crashed(resp) -> bool:
+    """LM Studio's engine process died mid-request (for example a Vulkan device loss)
+    and is being restarted. It surfaces as a 400 before any body streams, so the shim
+    can wait for the reload and retry instead of passing a bogus bad-request to clients."""
+    if resp.status_code < 400:
+        return False
+    try:
+        text = resp.text or ""
+    except Exception:
+        return False
+    return any(marker in text for marker in _ENGINE_CRASH_MARKERS)
+
+
 def _upstream_error_detail(resp) -> str | None:
     if resp.ok:
         return None
@@ -311,11 +329,31 @@ def chat_completions():
         _record_chat_metric(started=started, source=source, model=model,
                             status=502, usage={}, client_ip=client_ip)
         return {"error": {"message": detail, "type": "server_error"}}, 502
-    try:
-        upstream = requests.post(
+    def _post_upstream():
+        return requests.post(
             f"{LMSTUDIO_BASE}/v1/chat/completions", json=body,
             headers=_forward_headers(request.headers), stream=streamed, timeout=(10, 900),
         )
+    try:
+        upstream = _post_upstream()
+        for attempt in range(ENGINE_CRASH_RETRIES):
+            if not _engine_crashed(upstream):
+                break
+            upstream.close()
+            time.sleep(ENGINE_CRASH_BACKOFF_SECONDS * (attempt + 1))
+            try:
+                _ensure_model_loaded(model)
+            except lms.LMStudioError:
+                pass
+            upstream = _post_upstream()
+        if _engine_crashed(upstream):
+            upstream.close()
+            model_stream_cancel.streams.finish(stream_id)
+            detail = "LM Studio engine stopped during the request and did not recover; retry shortly."
+            live_report.finish(live_id, status="error", error_detail=detail)
+            _record_chat_metric(started=started, source=source, model=model,
+                                status=503, usage={}, client_ip=client_ip)
+            return {"error": {"message": detail, "type": "server_error"}}, 503
     except requests.RequestException as exc:
         model_stream_cancel.streams.finish(stream_id)
         detail = f"{type(exc).__name__}: {exc}"[:300]
