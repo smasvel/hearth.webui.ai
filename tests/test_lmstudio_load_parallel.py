@@ -35,6 +35,30 @@ class LoadModelParallelFlagTests(unittest.TestCase):
                 self.assertNotIn("--parallel", self._load(parallel=value))
 
 
+class LoadRequiresDownloadTests(unittest.TestCase):
+    def test_missing_model_fails_clearly_without_calling_the_cli(self):
+        with patch.object(lms, "downloaded_model_keys", return_value={"other"}), \
+             patch.object(lms, "_run_lms") as run:
+            with self.assertRaises(lms.LMStudioError) as ctx:
+                lms.load_model("synthetic-minds/Inkling-2-Mini-Astral-GGUF")
+        self.assertIn("isn't downloaded", str(ctx.exception))
+        run.assert_not_called()
+
+    def test_unreadable_catalog_does_not_block_the_load(self):
+        with patch.object(lms, "downloaded_model_keys", return_value=None), \
+             patch.object(lms, "default_gpu_offload", return_value="auto"), \
+             patch.object(lms, "_run_lms") as run:
+            lms.load_model("m")
+        run.assert_called_once()
+
+    def test_installed_model_loads(self):
+        with patch.object(lms, "downloaded_model_keys", return_value={"m"}), \
+             patch.object(lms, "default_gpu_offload", return_value="auto"), \
+             patch.object(lms, "_run_lms") as run:
+            lms.load_model("m")
+        run.assert_called_once()
+
+
 class LoadParallelResolverTests(unittest.TestCase):
     def test_absent_setting_falls_back_to_the_safe_default(self):
         with patch.object(lms.settings_store, "get", return_value=None):

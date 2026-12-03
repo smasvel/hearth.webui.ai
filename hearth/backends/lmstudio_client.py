@@ -190,6 +190,17 @@ def model_size_gb(model_key: str) -> float | None:
     return float(size) / 1e9 if isinstance(size, (int, float)) and size > 0 else None
 
 
+def downloaded_model_keys() -> set[str] | None:
+    """Model keys installed in LM Studio, or None when the catalog can't be read."""
+    try:
+        catalog = json.loads(_run_lms(["ls", "--json"], timeout=15))
+    except (LMStudioError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(catalog, list):
+        return None
+    return {entry.get("modelKey") for entry in catalog if isinstance(entry, dict) and entry.get("modelKey")}
+
+
 def load_model(
     model_key: str,
     identifier: str | None = None,
@@ -198,6 +209,12 @@ def load_model(
     gpu: str | None = None,
     parallel: int | None = None,
 ) -> None:
+    installed = downloaded_model_keys()
+    if installed is not None and model_key not in installed:
+        raise LMStudioError(
+            f"'{model_key}' isn't downloaded to LM Studio, so it can't be loaded. "
+            "Download it from the Models page first, then load it."
+        )
     args = ["load", model_key, "-y"]
     if identifier:
         args += ["--identifier", identifier]
