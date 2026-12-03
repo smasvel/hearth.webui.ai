@@ -38,6 +38,7 @@ import requests
 from hearth.models import model_test_profiles
 
 from hearth.storage import settings_store
+from hearth.backends import gguf_header
 from hearth.backends import q38rocm_client
 from hearth.backends import flm_context, lemonade_templates
 from hearth.backends import lemonade_thinking
@@ -756,6 +757,62 @@ def check_safe_to_load(model_id: str) -> str | None:
     )
 
 
+_CONTEXT_LOAD_OVERHEAD_BYTES = int(1.5e9)
+
+
+def _local_gguf_path(repo: str, filename: str) -> str | None:
+    """The cached file for one llamacpp checkpoint, or None when it isn't a single local file."""
+    if "/" not in repo or not filename:
+        return None
+    folder = "models--" + repo.replace("/", "--")
+    for root in _huggingface_cache_roots():
+        for candidate in (root / folder / "snapshots").glob(f"*/{filename}"):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def context_memory_refusal(model_key: str, context_length: int | None) -> str | None:
+    """Refuse a context window whose KV cache cannot fit in available RAM.
+
+    Lemonade starts llama-server with the requested --ctx-size, and the KV cache is
+    allocated for that whole window up front. Weights are memory-mapped (file-backed,
+    reclaimable), so they are left to the existing whole-model memory guard. For example,
+    Inkling 2 Mini at 65,536 tokens needs about 6.4 GB of KV plus overhead. Returns None
+    when the load fits or the size can't be determined; a lookup failure never blocks.
+    """
+    if not context_length or context_length <= 0:
+        return None
+    checkpoint = _get_checkpoint(model_key)
+    if not checkpoint or ":" not in checkpoint:
+        return None
+    repo, filename = checkpoint.split(":", 1)
+    path = _local_gguf_path(repo, filename)
+    if path is None:
+        return None
+    per_token = gguf_header.kv_bytes_per_token(path)
+    if not per_token:
+        return None
+    available = psutil.virtual_memory().available
+
+    def need(tokens):
+        return per_token * tokens + _CONTEXT_LOAD_OVERHEAD_BYTES
+
+    if need(context_length) <= available:
+        return None
+    fits = [tokens for tokens in (4096, 8192, 16384, 32768, 65536, 131072)
+            if tokens <= context_length and need(tokens) <= available]
+    largest = fits[-1] if fits else None
+    suggestion = (f"The largest window that fits now is {largest} tokens. "
+                  if largest else "Free memory first: even the smallest window will not fit now. ")
+    return (
+        f"Refusing to load '{model_key}' at {context_length} tokens: its KV cache needs about "
+        f"{need(context_length) / 1e9:.1f}GB but only "
+        f"{available / 1e9:.1f}GB of RAM is available. {suggestion}Lower the model's saved "
+        f"context on the Models page, or unload other models, then load again."
+    )
+
+
 def load_model(model_key: str, context_length: int | None = None, **_ignored) -> None:
     """Extra kwargs (identifier, ttl, gpu) accepted-and-ignored so app.py's existing
     LM-Studio-shaped call site can pass them through unchanged regardless of which
@@ -780,6 +837,9 @@ def load_model(model_key: str, context_length: int | None = None, **_ignored) ->
     if inventory_entry and inventory_entry.get("download_incomplete"):
         raise LemonadeError(inventory_entry.get("load_error") or
                             f"'{model_key}' has an incomplete download and cannot be loaded yet.")
+    refusal = context_memory_refusal(model_key, context_length)
+    if refusal:
+        raise LemonadeError(refusal)
     payload: dict = {"model_name": model_key}
     model_size = inventory_entry.get("size_gb") if inventory_entry else None
     recipe = (inventory_entry or {}).get("recipe")
