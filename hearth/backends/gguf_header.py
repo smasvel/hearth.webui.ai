@@ -71,3 +71,24 @@ def kv_bytes_per_token(path: str, bytes_per_element: int = 2) -> int | None:
         shape['embedding_length'] // max(1, int(head_count)))
     value_len = shape.get('attention.value_length') or key_len
     return sum(int(heads) for heads in kv_heads) * (int(key_len) + int(value_len)) * bytes_per_element
+
+
+def architecture(path: str) -> str | None:
+    """general.architecture from the GGUF header, or None if unreadable."""
+    shape = None
+    try:
+        with open(path, 'rb') as handle:
+            if handle.read(4) != b'GGUF':
+                return None
+            handle.read(4)
+            _tensors, count = struct.unpack('<QQ', handle.read(16))
+            for _ in range(count):
+                key = _read_string(handle)
+                (kind,) = struct.unpack('<I', handle.read(4))
+                value = _read_value(handle, kind)
+                if key == 'general.architecture':
+                    shape = value
+                    break
+    except (OSError, ValueError, struct.error):
+        return None
+    return shape if isinstance(shape, str) else None

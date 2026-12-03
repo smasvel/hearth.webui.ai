@@ -813,6 +813,29 @@ def context_memory_refusal(model_key: str, context_length: int | None) -> str | 
     )
 
 
+def _startup_failure_hint(model_key: str, context_length: int | None) -> str:
+    """Explain a llama-server startup failure without guessing at memory.
+
+    Lemonade reports only "failed to start". A small-window retry separates context or
+    memory causes from a model the runtime cannot start at all; the file's architecture
+    is named because LM Studio's llama.cpp build runs some architectures Lemonade's does not.
+    """
+    checkpoint = _get_checkpoint(model_key) or ""
+    repo, _, filename = checkpoint.partition(":")
+    path = _local_gguf_path(repo, filename) if filename else None
+    arch = gguf_header.architecture(path) if path else None
+    details = []
+    if arch:
+        details.append(f"The model's architecture is '{arch}'")
+    if context_length and context_length > 4096:
+        details.append("retry at a smaller context to tell memory from an unsupported model")
+    else:
+        details.append("it also failed at a 4096-token window, so memory is unlikely to be the cause")
+    return ("Check the model file integrity and the Lemonade logs. "
+            + "; ".join(details) + ". If Lemonade's llama.cpp build does not support this "
+            "architecture, LM Studio can run this model.")
+
+
 def load_model(model_key: str, context_length: int | None = None, **_ignored) -> None:
     """Extra kwargs (identifier, ttl, gpu) accepted-and-ignored so app.py's existing
     LM-Studio-shaped call site can pass them through unchanged regardless of which
@@ -920,7 +943,7 @@ def load_model(model_key: str, context_length: int | None = None, **_ignored) ->
         if "exited before becoming healthy" in last_error or "llama-server" in last_error:
             raise LemonadeError(
                 f"Failed to load '{model_key}' on Lemonade: llama-server crashed during loading. "
-                f"Free up RAM or check the model file integrity and retry."
+                + _startup_failure_hint(model_key, context_length)
             )
         raise LemonadeError(f"Failed to load '{model_key}' on Lemonade: {last_error}")
     try:
