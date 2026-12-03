@@ -37,6 +37,7 @@ from hearth.agents import agent_request_policy
 from hearth.compat import question_tool_compat
 from hearth.compat import exact_file_content
 from hearth.compat import tool_argument_json
+from hearth.compat import tool_name_contract
 from hearth.compat import exact_tool_contract
 from hearth.backends.flm_tool_shim import (
     _live_content_event, _remove_streamed_content_prefix, _repair_textual_tool_calls,
@@ -465,6 +466,7 @@ def chat_completions():
                 if pending_tools is not None:
                     textual = _repair_streamed_textual_tool_calls(pending_tools, body)
                     repaired = textual.splitlines(keepends=True) if textual else pending_tools
+                    repaired = tool_name_contract.repair_sse(repaired, body)
                     repaired = tool_argument_json.repair_sse(repaired)
                     repaired = exact_tool_contract.repair_sse(repaired, body)
                     repaired = question_tool_compat.repair_sse(repaired, body)
@@ -527,6 +529,7 @@ def chat_completions():
                     message.update(content=clean or None, tool_calls=calls)
                     choice['finish_reason'] = 'tool_calls'
                     repaired_completion = True
+        repaired_completion = tool_name_contract.repair_completion(upstream_json, body) or repaired_completion
         repaired_completion = tool_argument_json.repair_completion(upstream_json) or repaired_completion
         repaired_completion = exact_tool_contract.repair_completion(upstream_json, body) or repaired_completion
         # Same reasoning as the streamed branch: the client's named tool_choice is the
