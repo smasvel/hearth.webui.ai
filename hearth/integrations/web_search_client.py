@@ -950,7 +950,7 @@ _EXPLICIT_SEARCH_KEYWORDS = (
     # "online" are both unambiguous asks for a live lookup ("research the best NAS
     # drives", "find reviews online"). "online" is a plain substring like every entry
     # here, so it also catches "check online prices", "available online", etc.
-    "research", "online",
+    "research", "online", "search", "lookup", "look it up", "google", "the internet", "the web",
 )
 _RECENCY_KEYWORDS = (
     "today", "right now", "currently", "current price", "current status", "current version",

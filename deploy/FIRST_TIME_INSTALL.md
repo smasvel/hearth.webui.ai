@@ -1163,6 +1163,8 @@ Lemonade NPU chat uses the runtime context when no per-model context is configur
 Empty model replies appear as chat errors and in Live logs.
 For CPU models served by Lemonade, automatic web lookups use search snippets.
 Explicit web searches, direct URLs, and screenshot requests can still fetch full pages.
+Chat messages that say "search", "lookup", "google", "research", "online", "the web",
+or "the internet" always run a live web lookup rather than answering from memory.
 Hearth limits the web research text added to each chat prompt. Account-scoped
 browse history and captured screenshots are available.
 For a follow-up such as “Search online using Playwright,” Chat uses the preceding
