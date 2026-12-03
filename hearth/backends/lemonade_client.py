@@ -1717,7 +1717,7 @@ def embed(texts: list[str]) -> list[list[float]]:
 # ("transcription" and "tts", separate from "llm"/"embedding" per /v1/health's
 # max_models), so loading either one never evicts whatever chat model is currently
 # loaded - confirmed live, same coexistence guarantee embed() already relies on above.
-STT_MODEL_ID = os.environ.get("LEMONADE_STT_MODEL_ID", "Whisper-Small")
+STT_MODEL_ID = os.environ.get("LEMONADE_STT_MODEL_ID", "whisper-v3-turbo-FLM")
 TTS_MODEL_ID = os.environ.get("LEMONADE_TTS_MODEL_ID", "kokoro-v1")
 IMAGE_MODEL_ID = os.environ.get("LEMONADE_IMAGE_MODEL_ID", "Anima-Turbo")
 DEFAULT_TTS_VOICE = os.environ.get("LEMONADE_TTS_VOICE", "af_heart")
@@ -1738,7 +1738,8 @@ def _ensure_voice_model_loaded(model_id: str) -> None:
     if is_model_loaded(model_id):
         return
     payload: dict = {"model_name": model_id}
-    if model_id == STT_MODEL_ID:
+    if model_id == STT_MODEL_ID and model_id not in npu_model_ids():
+        # whisper.cpp models take a CPU/GPU backend choice; FLM (NPU) models do not.
         payload["whispercpp_backend"] = "cpu"
     try:
         resp = requests.post(f"{base_url()}/v1/load", json=payload, headers=_auth_headers(), timeout=120)

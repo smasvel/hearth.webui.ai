@@ -6181,7 +6181,7 @@ def api_voice_transcribe():
     if not audio_bytes:
         return jsonify({"error": "empty audio"}), 400
     # Prefer the local faster-whisper large-v3-turbo model: it is materially more
-    # accurate than Lemonade's Whisper-Small on accents and mixed-language speech.
+    # accurate than Lemonade's Whisper models on accents and mixed-language speech.
     # Lemonade remains a fallback for deployments without the voice dependencies.
     try:
         from hearth.voice import stt as local_stt
