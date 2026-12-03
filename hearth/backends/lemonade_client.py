@@ -565,6 +565,19 @@ def list_models() -> list[dict]:
     return models
 
 
+def catalog_ids_or_raise() -> set[str]:
+    """Ids in Lemonade's full catalog. Raises LemonadeError when Lemonade can't answer,
+    unlike list_models(), which returns [] and cannot tell "down" from "empty"."""
+    try:
+        resp = requests.get(
+            f"{base_url()}/v1/models", params={"show_all": "true"}, headers=_auth_headers(), timeout=5
+        )
+        resp.raise_for_status()
+        return {m.get("id") for m in resp.json().get("data", []) if m.get("id")}
+    except (requests.RequestException, ValueError) as exc:
+        raise LemonadeError(f"Lemonade didn't answer: {exc}") from exc
+
+
 def owns_model(model_id: str) -> bool:
     """Best-effort membership check so app.py can route /api/chat and load/unload
     to the right backend by model id alone, without hardcoding names — unlike
