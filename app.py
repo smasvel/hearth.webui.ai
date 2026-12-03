@@ -4645,11 +4645,15 @@ def api_load_model():
     # model were an LM Studio model. Probe Lemonade once more with a short timeout; if
     # it is genuinely down, surface a clear error instead of the misleading LM Studio one.
     try:
-        _lemonade_probe = lemonade.list_models()
+        _lemonade_catalog = lemonade.catalog_ids_or_raise()
         _lemonade_reachable = True
     except Exception:
-        _lemonade_probe = []
+        _lemonade_catalog = set()
         _lemonade_reachable = False
+    if _lemonade_reachable and model_key in _lemonade_catalog:
+        # Lemonade lists this model, so it must not fall through to LM Studio. A failed
+        # list_models() snapshot (Lemonade busy) is the usual cause of the miss.
+        return jsonify({"error": "Lemonade is busy and didn't return '{}' in its catalog. Try the load again in a moment.".format(model_key)}), 503
     if not _lemonade_reachable:
         recorded = None
         try:
