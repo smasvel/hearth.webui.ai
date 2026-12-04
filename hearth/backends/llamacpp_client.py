@@ -143,7 +143,7 @@ def list_models() -> list[dict]:
             "max_context_length": maximum,
             "context_editable": True,
             "compatibility_type": "gguf",
-            "deletable": False,
+            "deletable": True,
             "lan_compatible": False,
         })
     return models
