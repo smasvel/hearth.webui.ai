@@ -1,0 +1,12 @@
+[Unit]
+Description=Hearth llama.cpp server (llama-server)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/llamacpp/service.env
+ExecStart=/bin/sh -c 'exec "$LLAMACPP_BIN" -m "$LLAMACPP_MODEL" -c "$LLAMACPP_CTX" --host 127.0.0.1 --port "$LLAMACPP_PORT" -ngl 99'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

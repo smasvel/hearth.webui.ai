@@ -63,6 +63,7 @@ _OPENCODE_DEFAULT_BASE_URLS = {
 }
 from hearth.backends import kobold_client as kobold
 from hearth.backends import q38rocm_client as q38rocm
+from hearth.backends import llamacpp_client as llamacpp
 from hearth.backends import fastflowlm_client as fastflowlm
 from hearth.integrations import mcp_tools_client
 from hearth.storage import memory_store
@@ -2292,6 +2293,8 @@ def _collect_completion(messages: list[dict], model: str, temperature: float = 0
         backend = kobold
     elif q38rocm.owns_model(model):
         backend = q38rocm
+    elif llamacpp.owns_model(model):
+        backend = llamacpp
     elif fastflowlm.owns_model(model):
         backend = fastflowlm
     else:
@@ -2499,6 +2502,15 @@ def api_list_models():
         m["backend"] = "q38rocm"
         m["enable_thinking"] = _q38rocm_model_thinking_overrides().get(m.get("id"), False)
     models += q38_models
+    # llama.cpp llama-server on its own port; one GGUF at a time, like q38rocm.
+    try:
+        llamacpp_models = llamacpp.list_models()
+    except llamacpp.LlamaCppError:
+        llamacpp_models = []
+    for m in llamacpp_models:
+        m["backend"] = "llamacpp"
+        m["enable_thinking"] = False
+    models += llamacpp_models
     # Wan's sd.cpp CLI loads weights per generation rather than remaining resident
     # behind a Lemonade model slot. Expose it in inventory with its cache/readiness
     # status without reporting it as a chat model or falsely claiming it is loaded.
@@ -2558,7 +2570,7 @@ def api_list_models():
             if m.get("type") not in ("embeddings", "transcription", "tts", "image", "video")
         ]
     clients = {'lmstudio': lms, 'lemonade': lemonade, 'fastflowlm': fastflowlm,
-               'q38rocm': q38rocm,
+               'q38rocm': q38rocm, 'llamacpp': llamacpp,
                'vllm': vllm, 'kobold': kobold}
     local_backends = {name for name, client in clients.items()
                       if urlsplit(client.base_url()).hostname in ('localhost', '127.0.0.1', '::1')}
@@ -2886,6 +2898,8 @@ def _test_connection(target):
         model = fastflowlm.resolve_model(model)
     elif backend == 'q38rocm':
         model = q38rocm.request_model_id()
+    elif backend == 'llamacpp':
+        model = llamacpp.request_model_id()
     elif backend == 'kobold':
         # Exercise Hearth's Kobold tool-compatibility bridge during live model
         # checks so the report reflects the endpoint Hearth chat actually uses.
@@ -4548,6 +4562,16 @@ def api_load_model():
         except zen.OpenCodeError as exc:
             return jsonify({"error": str(exc)}), 502
         return jsonify({"ok": True, "unloaded": [], "externally_managed": True})
+    if llamacpp.owns_model(model_key):
+        try:
+            unloaded = _unload_reasoning_models_before_load(model_key)
+            refusal = resource_guard.check_available_memory(_model_load_size_gb(model_key))
+            if refusal:
+                return jsonify({"error": refusal}), 422
+            llamacpp.load_model(model_key, context_length=body.get("context_length"))
+        except (llamacpp.LlamaCppError, RuntimeError) as exc:
+            return jsonify({"error": str(exc)}), 502
+        return jsonify({"ok": True, "unloaded": unloaded})
     if q38rocm.owns_model(model_key):
         try:
             unloaded = _unload_reasoning_models_before_load(model_key)
@@ -4777,6 +4801,12 @@ def api_unload_model():
         return jsonify({"error": "'identifier' is required"}), 400
     if zen.owns_model(identifier):
         return jsonify({"error": "opencode.ai models are hosted remotely and cannot be unloaded from Hearth."}), 409
+    if llamacpp.owns_model(identifier):
+        try:
+            llamacpp.unload_model(identifier)
+        except llamacpp.LlamaCppError as exc:
+            return jsonify({"error": str(exc)}), 502
+        return jsonify({"ok": True})
     if q38rocm.owns_model(identifier):
         try:
             q38rocm.unload_model(identifier)
@@ -6390,6 +6420,8 @@ def api_voice_ask():
         backend = kobold
     elif q38rocm.owns_model(model):
         backend = q38rocm
+    elif llamacpp.owns_model(model):
+        backend = llamacpp
     elif fastflowlm.owns_model(model):
         backend = fastflowlm
     else:
@@ -7041,6 +7073,8 @@ def api_chat():
 
     if lemonade.owns_model(model):
         backend, backend_error, backend_name = lemonade, lemonade.LemonadeError, "lemonade"
+    elif llamacpp.owns_model(model):
+        backend, backend_error, backend_name = llamacpp, llamacpp.LlamaCppError, "llamacpp"
     elif q38rocm.owns_model(model):
         backend, backend_error, backend_name = q38rocm, q38rocm.Q38RocmError, "q38rocm"
     elif vllm.owns_model(model):
