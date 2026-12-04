@@ -943,6 +943,12 @@ Set the `llama-server` binary path with the `llamacpp_binary` setting if it is n
 from Models; Hearth rewrites `~/.config/llamacpp/service.env` and restarts
 `llamacpp.service` on each load.
 
+You can also download a GGUF from Hugging Face in Downloads with the id
+`<owner>/<repo>::<file>.gguf`, and delete a downloaded model from Models once it is
+unloaded. Deletion only removes files inside the configured model folders. The
+llama.cpp section of Settings has fields for the URL, binary, context, and model folders,
+plus Test and Restart buttons.
+
 ### Optional q38rocm backend
 
 For one-command installation of Hearth with the optional q38rocm Qwen 3.8

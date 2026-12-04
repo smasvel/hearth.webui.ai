@@ -130,6 +130,24 @@
             <p class="hint">Hearth starts and stops the local q38rocm service from Models. Restart it here after a backend issue; an unloaded service stays unloaded. The default loaded context is 131,072 tokens; the model maximum is 262,144. Models shows the runtime's current window.</p>
           </div>
 
+          <div class="console-card span-all">
+            <h2>llama.cpp (llama-server)</h2>
+            <div class="download-form">
+              <input id="settings-llamacpp-url" class="panel-input" type="text" placeholder="http://127.0.0.1:5016" autocomplete="off" />
+              <input id="settings-llamacpp-binary" class="panel-input" type="text" placeholder="llama-server (from PATH)" autocomplete="off" spellcheck="false" />
+              <input id="settings-llamacpp-context" class="panel-input" type="number" min="512" placeholder="8192" />
+              <input id="settings-llamacpp-dirs" class="panel-input" type="text" placeholder="Default: Hugging Face cache and ~/.lmstudio/models" autocomplete="off" spellcheck="false" />
+              <div class="download-row">
+                <button id="settings-test-llamacpp" class="panel-btn" type="button">Test connection</button>
+              </div>
+              <p id="settings-test-llamacpp-result" class="hint"></p>
+            </div>
+            <div class="download-row">
+              <button id="restart-llamacpp" class="panel-btn" type="button">Restart llama.cpp</button>
+            </div>
+            <p class="hint">Hearth loads and unloads GGUF models through llamacpp.service on port 5016 from Models. Model folders are separated by the OS path separator. Changes apply on the next load.</p>
+          </div>
+
 
           <div class="console-card span-all">
             <h2>vLLM</h2>
