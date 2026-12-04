@@ -92,3 +92,22 @@ def architecture(path: str) -> str | None:
     except (OSError, ValueError, struct.error):
         return None
     return shape if isinstance(shape, str) else None
+
+
+def trained_context_length(path: str) -> int | None:
+    """The model's trained context window (`<arch>.context_length`), or None if unreadable."""
+    try:
+        with open(path, 'rb') as handle:
+            if handle.read(4) != b'GGUF':
+                return None
+            (_version,) = struct.unpack('<I', handle.read(4))
+            _tensors, count = struct.unpack('<QQ', handle.read(16))
+            for _ in range(count):
+                key = _read_string(handle)
+                (kind,) = struct.unpack('<I', handle.read(4))
+                value = _read_value(handle, kind)
+                if key.endswith('.context_length') and isinstance(value, int) and not isinstance(value, bool):
+                    return value
+    except (OSError, ValueError, struct.error):
+        return None
+    return None

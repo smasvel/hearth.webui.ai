@@ -23,8 +23,8 @@ from pathlib import Path
 
 import requests
 
-from hearth.backends import backend_broker_client
-from hearth.storage import settings_store
+from hearth.backends import backend_broker_client, gguf_header
+from hearth.storage import model_metadata_store, settings_store
 
 SERVICE_NAME = "llamacpp.service"
 DEFAULT_PORT = 5016
@@ -114,21 +114,34 @@ def request_model_id() -> str:
     return _model_id(path) if path else _ID_PREFIX + "unknown"
 
 
+def _saved_context(model_id: str) -> int | None:
+    try:
+        value = model_metadata_store.get_model_configured_context("llamacpp", model_id)
+    except Exception:
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 def list_models() -> list[dict]:
     served = _server_model()
     loaded = _loaded_path()
+    loaded_context = (served or {}).get("meta", {}).get("n_ctx") if served else None
     models = []
     for path in _gguf_files():
+        model_id = _model_id(path)
         is_loaded = bool(served) and loaded == path
-        context = configured_context()
+        configured = _saved_context(model_id) or configured_context()
+        maximum = gguf_header.trained_context_length(str(path))
         models.append({
-            "id": _model_id(path),
+            "id": model_id,
             "type": "llm",
             "publisher": path.parent.name,
             "state": "loaded" if is_loaded else "not-loaded",
             "size_gb": round(path.stat().st_size / 1e9, 2),
-            "loaded_context_length": context if is_loaded else None,
-            "configured_context_length": context,
+            "loaded_context_length": loaded_context if is_loaded and isinstance(loaded_context, int) else None,
+            "configured_context_length": configured,
+            "max_context_length": maximum,
+            "context_editable": True,
             "compatibility_type": "gguf",
             "deletable": False,
             "lan_compatible": False,
@@ -189,7 +202,7 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
     path = _path_for_id(model_id) if owns_model(model_id) else None
     if path is None:
         raise LlamaCppError(f"Unknown llama.cpp model: {model_id}")
-    _write_env(path, int(context_length or configured_context()))
+    _write_env(path, int(context_length or _saved_context(model_id) or configured_context()))
     _systemctl("restart", timeout=60)
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:

@@ -2707,7 +2707,7 @@ def api_set_model_context():
     if not model_id or len(model_id) > 512:
         return jsonify({"error": "model is required"}), 400
     backend = body.get("backend", "lemonade")
-    clients = {"lemonade": lemonade, "lmstudio": lms, "vllm": vllm, "kobold": kobold, "q38rocm": q38rocm, "fastflowlm": fastflowlm}
+    clients = {"lemonade": lemonade, "lmstudio": lms, "vllm": vllm, "kobold": kobold, "q38rocm": q38rocm, "fastflowlm": fastflowlm, "llamacpp": llamacpp}
     if backend not in clients:
         return jsonify({"error": f"{backend} does not support changing its served context from Hearth."}), 400
     try:
@@ -4589,7 +4589,7 @@ def api_load_model():
             refusal = resource_guard.check_available_memory(_model_load_size_gb(model_key))
             if refusal:
                 return jsonify({"error": refusal}), 422
-            llamacpp.load_model(model_key, context_length=body.get("context_length"))
+            llamacpp.load_model(model_key, context_length=body.get("context_length") or _saved_model_context("llamacpp", model_key))
         except (llamacpp.LlamaCppError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
         return jsonify({"ok": True, "unloaded": unloaded})
