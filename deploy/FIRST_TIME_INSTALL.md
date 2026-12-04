@@ -938,7 +938,10 @@ systemctl --user daemon-reload
 ```
 
 Set the `llama-server` binary path with the `llamacpp_binary` setting if it is not on
-`PATH`. Optional settings: `llamacpp_context` (default 8192), `llamacpp_model_dirs`
+`PATH`. Use a recent llama.cpp release for newer architectures
+such as Inkling 2 Mini: the release tarball `llama-<tag>-bin-ubuntu-vulkan-x64.tar.gz`
+extracts to a folder whose shared libraries Hearth adds to the service's `LD_LIBRARY_PATH`
+automatically. Older LM Studio runtimes lack this support. Optional settings: `llamacpp_context` (default 8192), `llamacpp_model_dirs`
 (separated by the OS path separator), and `llamacpp_base_url`. Load and unload models
 from Models; Hearth rewrites `~/.config/llamacpp/service.env` and restarts
 `llamacpp.service` on each load.

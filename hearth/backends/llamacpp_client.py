@@ -148,7 +148,17 @@ def _write_env(path: Path, context: int) -> None:
         f"LLAMACPP_CTX={context}\n"
         f"LLAMACPP_PORT={DEFAULT_PORT}\n"
         f"LLAMACPP_NGL={_gpu_layers()}\n"
+        f"LD_LIBRARY_PATH={_library_dir()}\n"
     )
+
+
+def _library_dir() -> str:
+    """Release builds ship their shared libraries next to llama-server, so that folder
+    must be on the loader path. Empty for system-installed binaries."""
+    binary = Path(binary_path()).expanduser()
+    if not binary.is_absolute():
+        return ""
+    return str(binary.resolve().parent)
 
 
 def _gpu_layers() -> str:
