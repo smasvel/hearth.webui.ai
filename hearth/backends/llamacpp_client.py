@@ -219,3 +219,44 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
                     yield line.decode("utf-8", errors="replace")
     except requests.RequestException as exc:
         raise LlamaCppError(f"llama.cpp chat request failed: {exc}") from exc
+
+
+def download_model(model_id: str, cancelled=None):
+    """Download a GGUF from Hugging Face into the hub cache. `model_id` is
+    "<owner>/<repo>::<file.gguf>". Yields progress dicts in the same shape as the other
+    structured downloads (coarse: start and completion, because hf_hub_download does not
+    stream byte counts to callers)."""
+    from huggingface_hub import hf_hub_download
+
+    repo, _, filename = (model_id or "").partition("::")
+    if not repo or not filename.lower().endswith(".gguf"):
+        raise LlamaCppError("Hugging Face downloads need '<owner>/<repo>::<file>.gguf'.")
+    yield {"file": filename, "percent": 0, "bytes_downloaded": 0, "bytes_total": 0,
+           "detail": f"Downloading {filename} from {repo}"}
+    try:
+        path = hf_hub_download(repo_id=repo, filename=filename)
+    except Exception as exc:
+        raise LlamaCppError(f"Could not download {filename}: {exc}") from exc
+    if cancelled and cancelled():
+        return
+    size = Path(path).stat().st_size
+    yield {"file": filename, "percent": 100, "bytes_downloaded": size, "bytes_total": size}
+
+
+def delete_model(model_id: str) -> None:
+    path = _path_for_id(model_id) if owns_model(model_id) else None
+    if path is None:
+        raise LlamaCppError(f"Unknown llama.cpp model: {model_id}")
+    if _loaded_path() == path and _server_model():
+        raise LlamaCppError("Unload this llama.cpp model before deleting it.")
+    if not any(_is_within(path, root) for root in _model_dirs()):
+        raise LlamaCppError("Refusing to delete a model outside the configured model folders.")
+    path.unlink()
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False

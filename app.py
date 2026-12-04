@@ -598,6 +598,10 @@ def _download_worker_structured(key: str, model_id: str, backend: str, source: s
             puller = lambda mid: q38rocm.download_model(
                 mid, cancelled=lambda: _download_cancelled(key),
             )
+        elif backend == "llamacpp":
+            puller = lambda mid: llamacpp.download_model(
+                mid, cancelled=lambda: _download_cancelled(key),
+            )
         else:
             puller = lemonade.pull_huggingface_repo if source == "huggingface" else lemonade.pull_catalog_model
         for progress in puller(model_id):
@@ -615,7 +619,7 @@ def _download_worker_structured(key: str, model_id: str, backend: str, source: s
                 except Exception as exc:
                     print(f"[downloads] Could not clear deleted state for {model_id}: {exc}", flush=True)
     except (lemonade.LemonadeError, vllm.VLLMError, kobold.KoboldError,
-            fastflowlm.FastFlowLMError, q38rocm.Q38RocmError) as exc:
+            fastflowlm.FastFlowLMError, q38rocm.Q38RocmError, llamacpp.LlamaCppError) as exc:
         _set_download_progress(key, error=str(exc))
 
 
@@ -1747,6 +1751,18 @@ def api_restart_q38rocm():
         return jsonify({"q38rocm": {"ok": True, "message": "Restart requested."}})
     except Exception as exc:
         return jsonify({"q38rocm": {"ok": False, "message": str(exc)[:300]}}), 502
+
+
+@app.post("/api/admin/restart-llamacpp")
+@admin_required
+def api_restart_llamacpp():
+    try:
+        if llamacpp._systemctl("is-active").strip() != "active":
+            return jsonify({"llamacpp": {"ok": False, "message": "llama.cpp is stopped; load it from Models before restarting."}}), 409
+        llamacpp._systemctl("restart", timeout=120)
+        return jsonify({"llamacpp": {"ok": True, "message": "Restart requested."}})
+    except llamacpp.LlamaCppError as exc:
+        return jsonify({"llamacpp": {"ok": False, "message": str(exc)[:300]}}), 502
 
 
 @app.get("/api/admin/restart-status/<job_id>")
@@ -4881,6 +4897,12 @@ def api_delete_model():
         return jsonify({"error": "opencode.ai models cannot be deleted from Hearth; they are managed by the opencode.ai account."}), 409
     if backend == 'q38rocm':
         return jsonify({"error": "The q38rocm model file is managed in data/q38rocm/models and cannot be deleted from Hearth."}), 409
+    if backend == 'llamacpp':
+        try:
+            llamacpp.delete_model(identifier)
+        except llamacpp.LlamaCppError as exc:
+            return jsonify({"error": str(exc)}), 409
+        return jsonify({"ok": True})
     if backend == 'vllm':
         # vllm.delete_model() unloads first itself if this is the currently-served
         # model — no separate best-effort unload needed here, unlike the Lemonade
@@ -4933,11 +4955,11 @@ def api_download_model():
     if body is None:
         return jsonify({"error": "Choose one model per download request."}), 400
     backend = body.get("backend") or "lmstudio"
-    if backend not in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "q38rocm"):
-        return jsonify({"error": "'backend' must be 'lmstudio', 'lemonade', 'vllm', 'kobold', 'fastflowlm', or 'q38rocm'"}), 400
+    if backend not in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "q38rocm", "llamacpp"):
+        return jsonify({"error": "'backend' must be 'lmstudio', 'lemonade', 'vllm', 'kobold', 'fastflowlm', 'q38rocm', or 'llamacpp'"}), 400
 
     key = f"{backend}:{query}"
-    if backend in ("vllm", "kobold", "fastflowlm", "q38rocm"):
+    if backend in ("vllm", "kobold", "fastflowlm", "q38rocm", "llamacpp"):
         # Both yield structured byte-level progress dicts (kobold.download_model /
         # vllm.download_model) — routed through the same structured worker as Lemonade's
         # HF pulls, not the freeform text-line one.
@@ -5660,6 +5682,11 @@ def api_test_settings():
         ok, message = _test_kobold(
             (body.get("base_url") or "").strip() or kobold.base_url(),
             body.get("api_key") or kobold.api_key(),
+        )
+    elif target == "llamacpp":
+        ok, message = _test_q38rocm(
+            (body.get("base_url") or "").strip() or llamacpp.base_url(),
+            None,
         )
     elif target == "q38rocm":
         ok, message = _test_q38rocm(

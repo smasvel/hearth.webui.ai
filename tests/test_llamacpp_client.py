@@ -45,5 +45,15 @@ class LlamaCppClientTests(unittest.TestCase):
                 llamacpp.load_model("llamacpp/missing")
 
 
+    def test_delete_removes_model_inside_configured_folder(self):
+        with patch.object(llamacpp, "_server_model", return_value=None):
+            llamacpp.delete_model("llamacpp/Tiny-Q4")
+        self.assertFalse(self.model.exists())
+
+    def test_download_rejects_malformed_ids(self):
+        with self.assertRaises(llamacpp.LlamaCppError):
+            next(llamacpp.download_model("owner/repo"))
+
+
 if __name__ == "__main__":
     unittest.main()

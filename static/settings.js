@@ -5,6 +5,7 @@
   const settingsForm = document.getElementById("settings-form");
   const restartBackendsBtn = document.getElementById("restart-backends");
   const restartQ38rocmBtn = document.getElementById("restart-q38rocm");
+  const restartLlamacppBtn = document.getElementById("restart-llamacpp");
   const restartHearthBtn = document.getElementById("restart-hearth");
   const restartResults = document.getElementById("restart-results");
   const restartStatusEl = document.getElementById("restart-status");
@@ -140,6 +141,7 @@
   }
   restartBackendsBtn?.addEventListener("click", () => adminAction("/api/admin/restart-backends", "Restart selected backends"));
   restartQ38rocmBtn?.addEventListener("click", () => adminAction("/api/admin/restart-q38rocm", "Restart q38rocm"));
+  restartLlamacppBtn?.addEventListener("click", () => adminAction("/api/admin/restart-llamacpp", "Restart llama.cpp"));
   restartHearthBtn?.addEventListener("click", () => adminAction("/api/admin/restart-hearth", "Restart Hearth"));
   const settingsLmstudioUrlEl = document.getElementById("settings-lmstudio-url");
   const settingsLmstudioKeyEl = document.getElementById("settings-lmstudio-key");
@@ -160,6 +162,12 @@
 
   const settingsQ38rocmUrlEl = document.getElementById("settings-q38rocm-url");
   const settingsQ38rocmKeyEl = document.getElementById("settings-q38rocm-key");
+  const settingsLlamacppUrlEl = document.getElementById("settings-llamacpp-url");
+  const settingsLlamacppBinaryEl = document.getElementById("settings-llamacpp-binary");
+  const settingsLlamacppContextEl = document.getElementById("settings-llamacpp-context");
+  const settingsLlamacppDirsEl = document.getElementById("settings-llamacpp-dirs");
+  const settingsTestLlamacppBtn = document.getElementById("settings-test-llamacpp");
+  const settingsTestLlamacppResultEl = document.getElementById("settings-test-llamacpp-result");
   const settingsFastflowlmUrlEl = document.getElementById("settings-fastflowlm-url");
   const settingsFastflowlmKeyEl = document.getElementById("settings-fastflowlm-key");
   const settingsDefaultModelEl = document.getElementById("settings-default-model");
@@ -315,6 +323,10 @@
 
     settingsQ38rocmUrlEl.value = data.q38rocm_base_url || "";
     settingsQ38rocmKeyEl.value = data.q38rocm_api_key || "";
+    settingsLlamacppUrlEl.value = data.llamacpp_base_url || "";
+    settingsLlamacppBinaryEl.value = data.llamacpp_binary || "";
+    settingsLlamacppContextEl.value = data.llamacpp_context || "";
+    settingsLlamacppDirsEl.value = data.llamacpp_model_dirs || "";
     settingsFastflowlmUrlEl.value = data.fastflowlm_base_url || "";
     settingsFastflowlmKeyEl.value = data.fastflowlm_api_key || "";
     savedDefaultModel = data.lan_default_model || "";
@@ -414,6 +426,10 @@
 
           q38rocm_base_url: settingsQ38rocmUrlEl.value.trim(),
           q38rocm_api_key: settingsQ38rocmKeyEl.value.trim(),
+          llamacpp_base_url: settingsLlamacppUrlEl.value.trim(),
+          llamacpp_binary: settingsLlamacppBinaryEl.value.trim(),
+          llamacpp_context: settingsLlamacppContextEl.value.trim(),
+          llamacpp_model_dirs: settingsLlamacppDirsEl.value.trim(),
           fastflowlm_base_url: settingsFastflowlmUrlEl.value.trim(),
           fastflowlm_api_key: settingsFastflowlmKeyEl.value.trim(),
           lan_default_model: settingsDefaultModelEl.value,
@@ -485,6 +501,11 @@
     })
   );
 
+  settingsTestLlamacppBtn.addEventListener("click", () =>
+    runTest(settingsTestLlamacppBtn, settingsTestLlamacppResultEl, "llamacpp", {
+      base_url: settingsLlamacppUrlEl.value.trim(),
+    })
+  );
   settingsTestQ38rocmBtn.addEventListener("click", () =>
     runTest(settingsTestQ38rocmBtn, settingsTestQ38rocmResultEl, "q38rocm", {
       base_url: settingsQ38rocmUrlEl.value.trim(),
