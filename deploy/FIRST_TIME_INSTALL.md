@@ -922,6 +922,27 @@ on every backend remain unloaded after a restart; only essential support models 
 auto-loaded (embeddings, Whisper speech-to-text, kokoro text-to-speech, and Anima-Turbo
 image generation). Load a chat model from Models when you want to use it.
 
+### Optional llama.cpp backend
+
+Hearth can load GGUF models through a llama.cpp `llama-server` on port 5016. Models
+are found in the Hugging Face hub cache (`~/.cache/huggingface/hub`) and the LM Studio
+models folder (`~/.lmstudio/models`). Multimodal projector files (`mmproj-*.gguf`) are
+skipped.
+
+Install the user service once:
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.config/llamacpp
+cp deploy/systemd/llamacpp.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+```
+
+Set the `llama-server` binary path with the `llamacpp_binary` setting if it is not on
+`PATH`. Optional settings: `llamacpp_context` (default 8192), `llamacpp_model_dirs`
+(separated by the OS path separator), and `llamacpp_base_url`. Load and unload models
+from Models; Hearth rewrites `~/.config/llamacpp/service.env` and restarts
+`llamacpp.service` on each load.
+
 ### Optional q38rocm backend
 
 For one-command installation of Hearth with the optional q38rocm Qwen 3.8
