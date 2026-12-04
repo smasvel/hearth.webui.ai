@@ -111,6 +111,7 @@ try:
         "vLLM": lambda: vllm._systemctl("is-active").strip() == "active" if hasattr(vllm, "_systemctl") else False,
         "KoboldCPP": lambda: kobold._systemctl("is-active").strip() == "active" if hasattr(kobold, "_systemctl") else False,
         "q38rocm": lambda: q38rocm._systemctl("is-active").strip() == "active" if hasattr(q38rocm, "_systemctl") else False,
+        "llama.cpp": lambda: llamacpp._systemctl("is-active").strip() == "active",
         "FastFlowLM": lambda: fastflowlm._systemctl("is-active").strip() == "active" if hasattr(fastflowlm, "_systemctl") else False,
     }
     for svc, check in _backend_checks.items():
@@ -1696,6 +1697,7 @@ def api_start_backend():
         "vLLM": lambda: vllm._systemctl("start", timeout=120),
         "KoboldCPP": lambda: kobold._systemctl("start", timeout=120),
         "q38rocm": lambda: q38rocm._systemctl("start", timeout=120),
+        "llama.cpp": lambda: llamacpp._systemctl("start", timeout=120),
         "FastFlowLM": lambda: fastflowlm._systemctl("start", timeout=120),
     }
     if name not in _BACKEND_START:
@@ -1719,6 +1721,7 @@ def api_stop_backend():
         "vLLM": lambda: vllm._systemctl("stop", timeout=120),
         "KoboldCPP": lambda: kobold._systemctl("stop", timeout=120),
         "q38rocm": lambda: q38rocm._systemctl("stop", timeout=120),
+        "llama.cpp": lambda: llamacpp._systemctl("stop", timeout=120),
         "FastFlowLM": lambda: fastflowlm._systemctl("stop", timeout=120),
         "Lemonade": lambda: subprocess.run(["systemctl", "--user", "stop", "lemonade-guard-shim.service"], check=True, capture_output=True, text=True, timeout=120),
     }
@@ -2926,7 +2929,8 @@ def _test_context(target):
     if target['backend'] == 'fastflowlm':
         return flm_context.context_limit(target['id'])
     client = {'lmstudio': lms, 'lemonade': lemonade, 'vllm': vllm,
-              'kobold': kobold, 'opencode': zen, 'q38rocm': q38rocm}[target['backend']]
+              'kobold': kobold, 'opencode': zen, 'q38rocm': q38rocm,
+              'llamacpp': llamacpp}[target['backend']]
     for model in client.list_models():
         if model.get('id') == target['id']:
             window = model.get('loaded_context_length')
@@ -2957,7 +2961,7 @@ def _prepare_agent_model(job):
         # target. For an agent continuing with a healthy model, that eviction is
         # unnecessary and can strand the task if a backend's unload call stalls.
         client = {'lemonade': lemonade, 'lmstudio': lms, 'vllm': vllm,
-                  'kobold': kobold, 'q38rocm': q38rocm}.get(model['providerID'])
+                  'kobold': kobold, 'q38rocm': q38rocm, 'llamacpp': llamacpp}.get(model['providerID'])
         if client:
             try:
                 loaded = next((entry for entry in client.list_models()
@@ -4112,7 +4116,7 @@ def api_model_test_scenario_assistant():
         return jsonify({'error': 'Wait for model tests and assigned agents to finish before chatting with the scenario assistant.'}), 409
     body = request.get_json(silent=True) or {}
     backend, model_id = body.get('backend'), body.get('model')
-    if backend not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'opencode') or not isinstance(model_id, str):
+    if backend not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp', 'opencode') or not isinstance(model_id, str):
         return jsonify({'error': 'Choose a supported installed chat model for the scenario assistant.'}), 400
     messages = body.get('messages')
     if not isinstance(messages, list) or not 1 <= len(messages) <= 16:
@@ -4219,7 +4223,7 @@ def api_model_tests_start():
         model = inventory.get(pair)
         if (not model or pair in seen or model.get('type') in _SUPPORT_MODEL_TYPES
                 or model.get('loadable') is False
-                or pair[0] not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm')):
+                or pair[0] not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp')):
             return jsonify({'error': 'Choose unique, installed, loadable chat models.'}), 400
         seen.add(pair)
         targets.append({'backend': pair[0], 'id': pair[1]})
@@ -4334,6 +4338,7 @@ def _unload_reasoning_models_before_load(requested: str, *, npu_lock_held: bool 
         ("vLLM", vllm.list_models, vllm.unload_model),
         ("KoboldCPP", kobold.list_models, kobold.unload_model),
         ("q38rocm", q38rocm.list_models, q38rocm.unload_model),
+        ("llama.cpp", llamacpp.list_models, llamacpp.unload_model),
         ("FastFlowLM", fastflowlm.list_models, fastflowlm.unload_model),
     )
     inventories = []
@@ -4854,6 +4859,7 @@ def api_delete_model():
     backend = next((name for name, client in (
         ('opencode', zen), ('vllm', vllm), ('kobold', kobold),
         ('fastflowlm', fastflowlm), ('lemonade', lemonade), ('q38rocm', q38rocm),
+        ('llamacpp', llamacpp),
     ) if client.owns_model(identifier)), 'lmstudio')
     if not getattr(_model_test_context, 'active', False):
         if any(
@@ -5731,6 +5737,10 @@ def _settings_snapshot() -> dict:
         "kobold_api_key": kobold.api_key() or "",
         "q38rocm_base_url": q38rocm.base_url(),
         "q38rocm_api_key": q38rocm.api_key() or "",
+        "llamacpp_base_url": llamacpp.base_url(),
+        "llamacpp_binary": settings_store.get("llamacpp_binary") or "",
+        "llamacpp_context": str(llamacpp.configured_context()),
+        "llamacpp_model_dirs": settings_store.get("llamacpp_model_dirs") or "",
         # GPU offload (Vulkan) + speculative decoding tuning (2026-07-27) - see
         # kobold_client._write_service_env()'s docstring for why these are global settings
         # rather than per-model options, and kobold.service's ExecStart for how an unset/
@@ -5799,6 +5809,7 @@ def api_update_settings():
         "opencode_api_key", "opencode_api_base_url", "opencode_api_plan",
         "kobold_base_url", "kobold_api_key",
         "q38rocm_base_url", "q38rocm_api_key",
+        "llamacpp_base_url", "llamacpp_binary", "llamacpp_context", "llamacpp_model_dirs",
         "fastflowlm_base_url", "fastflowlm_api_key",
         "lan_default_model", "tailscale_ip_override",
         "kobold_gpu_layers", "kobold_draft_model", "kobold_draft_amount",
