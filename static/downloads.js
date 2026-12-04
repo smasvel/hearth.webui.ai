@@ -30,6 +30,9 @@
 
   const q38SearchForm = document.getElementById("q38-search-form");
   const q38SearchInput = document.getElementById("q38-search-input");
+  const llamacppForm = document.getElementById("llamacpp-download-form");
+  const llamacppInput = document.getElementById("llamacpp-download-input");
+  const llamacppBtn = document.getElementById("llamacpp-download-btn");
   const q38ResultsEl = document.getElementById("q38-results");
 
   const progressWrap = document.getElementById("download-progress");
@@ -265,6 +268,16 @@
       id, "q38rocm", btn, () => searchQ38(q38SearchInput.value.trim()), sizeGb,
     ),
     browseHint: "Browse q38rocm's supported local Vulkan GGUF.",
+  });
+
+  llamacppForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const query = llamacppInput.value.trim();
+    if (!/^[^/\s]+\/[^/\s]+::[^/\s]+\.gguf$/i.test(query)) {
+      window.alert("Use owner/repo::file.gguf, for example lmstudio-community/Qwen3.5-4B-GGUF::Qwen3.5-4B-Q4_K_M.gguf");
+      return;
+    }
+    downloadStructuredCard(query, "llamacpp", llamacppBtn, () => {}, null);
   });
 
   function formatDate(iso) {

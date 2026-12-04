@@ -222,25 +222,48 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
 
 
 def download_model(model_id: str, cancelled=None):
-    """Download a GGUF from Hugging Face into the hub cache. `model_id` is
-    "<owner>/<repo>::<file.gguf>". Yields progress dicts in the same shape as the other
-    structured downloads (coarse: start and completion, because hf_hub_download does not
-    stream byte counts to callers)."""
-    from huggingface_hub import hf_hub_download
-
+    """Download a GGUF from Hugging Face into the LM Studio models folder
+    (~/.lmstudio/models/<owner>/<repo>/<file>.gguf), which Hearth scans. `model_id` is
+    "<owner>/<repo>::<file.gguf>". Streams the file and yields byte-level progress dicts,
+    the same shape as the other structured downloads."""
     repo, _, filename = (model_id or "").partition("::")
-    if not repo or not filename.lower().endswith(".gguf"):
+    if not repo or "/" not in repo or not filename.lower().endswith(".gguf") or "/" in filename:
         raise LlamaCppError("Hugging Face downloads need '<owner>/<repo>::<file>.gguf'.")
-    yield {"file": filename, "percent": 0, "bytes_downloaded": 0, "bytes_total": 0,
-           "detail": f"Downloading {filename} from {repo}"}
-    try:
-        path = hf_hub_download(repo_id=repo, filename=filename)
-    except Exception as exc:
-        raise LlamaCppError(f"Could not download {filename}: {exc}") from exc
-    if cancelled and cancelled():
+    target_dir = Path.home() / ".lmstudio" / "models" / repo
+    target = target_dir / filename
+    if target.is_file():
+        size = target.stat().st_size
+        yield {"file": filename, "percent": 100, "bytes_downloaded": size, "bytes_total": size}
         return
-    size = Path(path).stat().st_size
-    yield {"file": filename, "percent": 100, "bytes_downloaded": size, "bytes_total": size}
+    target_dir.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(filename + ".part")
+    url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
+    try:
+        with requests.get(url, stream=True, timeout=(15, 120)) as response:
+            response.raise_for_status()
+            total = int(response.headers.get("Content-Length") or 0)
+            downloaded = 0
+            last_percent = -1.0
+            with part.open("wb") as output:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    if cancelled and cancelled():
+                        part.unlink(missing_ok=True)
+                        return
+                    if not chunk:
+                        continue
+                    output.write(chunk)
+                    downloaded += len(chunk)
+                    percent = round(downloaded * 100 / total, 1) if total else 0.0
+                    if percent != last_percent:
+                        last_percent = percent
+                        yield {"file": filename, "percent": percent,
+                               "bytes_downloaded": downloaded, "bytes_total": total}
+        part.replace(target)
+    except requests.RequestException as exc:
+        part.unlink(missing_ok=True)
+        raise LlamaCppError(f"Could not download {filename}: {exc}") from exc
+    yield {"file": filename, "percent": 100, "bytes_downloaded": downloaded,
+           "bytes_total": total or downloaded}
 
 
 def delete_model(model_id: str) -> None:
