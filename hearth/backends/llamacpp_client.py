@@ -147,7 +147,14 @@ def _write_env(path: Path, context: int) -> None:
         f"LLAMACPP_MODEL={path}\n"
         f"LLAMACPP_CTX={context}\n"
         f"LLAMACPP_PORT={DEFAULT_PORT}\n"
+        f"LLAMACPP_NGL={_gpu_layers()}\n"
     )
+
+
+def _gpu_layers() -> str:
+    """Empty (default) lets llama.cpp fit layers to free memory itself. Forcing a count
+    such as 99 aborts large models on shared-memory GPUs and can lose the Vulkan device."""
+    return (settings_store.get("llamacpp_gpu_layers") or "").strip()
 
 
 def _systemctl(*args: str, timeout: int = 120) -> str:
