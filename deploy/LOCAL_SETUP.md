@@ -69,6 +69,7 @@ Authenticated Caddy backend ports:
 | vLLM | 8445 |
 | KoboldCPP | 8446 |
 | FastFlowLM | 8447 |
+| llama.cpp | 8448 |
 
 The app's Help page provides credentials and client configuration. These
 backend ports use Caddy's local CA; the browser app's Tailscale URL uses a

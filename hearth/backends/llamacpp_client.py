@@ -382,7 +382,11 @@ def download_model(model_id: str, cancelled=None):
     repo, _, filename = model_id.partition("::")
     if not repo or "/" not in repo or not filename.lower().endswith(".gguf") or "/" in filename:
         raise LlamaCppError("Hugging Face downloads need '<owner>/<repo>::<file>.gguf'.")
-    target_dir = Path.home() / ".lmstudio" / "models" / repo
+    base_dir = _model_dirs()[0] if _model_dirs() else (Path.home() / ".lmstudio" / "models")
+    # If the default scan root is the HF hub cache, keep downloads in LM Studio layout.
+    if base_dir.name == "hub" and base_dir.parent.name == "huggingface":
+        base_dir = Path.home() / ".lmstudio" / "models"
+    target_dir = base_dir / repo
     filenames = [filename]
     m = _SHARD_RE.match(filename)
     if m:

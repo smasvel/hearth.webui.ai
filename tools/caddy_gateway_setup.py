@@ -32,6 +32,7 @@ BACKENDS = (
     ("vllm", 8445, 8000),
     ("kobold", 8446, 5001),
     ("fastflowlm", 8447, 52626),
+    ("llamacpp", 8448, 5016),
 )
 TOKEN_LABELS = ("opencode", "vscode", "lan")
 
@@ -85,6 +86,17 @@ def detect_addresses() -> list[str]:
             addresses += [line.strip() for line in out.splitlines() if line.strip()]
         except (OSError, subprocess.SubprocessError):
             pass
+        try:
+            out = subprocess.run(
+                ["tailscale", "status", "--json"], capture_output=True, text=True,
+                timeout=5, check=False,
+            ).stdout
+            import json as _json
+            dns = (((_json.loads(out) or {}).get("Self") or {}).get("DNSName") or "").rstrip(".")
+            if dns:
+                addresses.append(dns)
+        except Exception:
+            pass
     try:
         addresses += socket.gethostbyname_ex(socket.gethostname())[2]
     except OSError:
@@ -94,7 +106,7 @@ def detect_addresses() -> list[str]:
     for address in addresses:
         if address.startswith("127.") and address != "127.0.0.1":
             continue
-        if (re.fullmatch(r"\d+\.\d+\.\d+\.\d+", address) or address == "localhost") \
+        if (re.fullmatch(r"\d+\.\d+\.\d+\.\d+", address) or address == "localhost" or address.endswith(".ts.net")) \
                 and address not in unique:
             unique.append(address)
     return unique or ["localhost", "127.0.0.1"]
@@ -153,7 +165,7 @@ def add_gateway_addresses(text: str, addresses: list[str]) -> str:
     """Add newly detected IPs to legacy Caddy gateway blocks without rotating tokens."""
     lines = text.splitlines()
     candidates = [address for address in addresses
-                  if address == "localhost" or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", address)]
+                  if address == "localhost" or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", address) or address.endswith(".ts.net")]
     for index, line in enumerate(lines):
         before, brace, after = line.partition("{")
         if not brace:

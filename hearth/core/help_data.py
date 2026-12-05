@@ -32,6 +32,7 @@ from hearth.backends import lemonade_client as lemonade
 from hearth.backends import vllm_client as vllm
 from hearth.backends import kobold_client as kobold
 from hearth.backends import fastflowlm_client as fastflowlm
+from hearth.backends import llamacpp_client as llamacpp
 from hearth.backends import opencode_client as zen
 from hearth.storage import settings_store
 from hearth.storage import model_metadata_store
@@ -42,7 +43,7 @@ CADDY_ADMIN = "http://localhost:2019"
 CERT_FILENAME = "hearth-ca.crt"
 
 # Sensible fallbacks if a source is briefly unreachable, so the help still renders.
-_DEFAULT_PORTS = {"lmstudio": 8443, "lemonade": 8444, "vllm": 8445, "kobold": 8446, "fastflowlm": 8447}
+_DEFAULT_PORTS = {"lmstudio": 8443, "lemonade": 8444, "vllm": 8445, "kobold": 8446, "fastflowlm": 8447, "llamacpp": 8448}
 _UPSTREAM_BACKEND = {
     "1234": "lmstudio",
     "13307": "lmstudio",
@@ -51,23 +52,23 @@ _UPSTREAM_BACKEND = {
     # used to hit flm.service (see that module's docstring) — either upstream port means
     # "this Caddy block is the lemonade one."
     "13305": "lemonade", "13306": "lemonade",
-    "8000": "vllm", "5001": "kobold", "13308": "kobold",
+    "8000": "vllm", "5001": "kobold", "13308": "kobold", "5016": "llamacpp",
     # 52625 = FastFlowLM's own server; 52626 = flm_tool_shim.py, which Caddy's fastflowlm block
     # now proxies to instead so LAN clients get real tool_calls (see that module's docstring) —
     # either upstream port means "this Caddy block is the fastflowlm one."
     "52625": "fastflowlm", "52626": "fastflowlm",
 }
-_LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", "kobold": "KoboldCPP", "fastflowlm": "FastFlowLM"}
+_LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", "kobold": "KoboldCPP", "fastflowlm": "FastFlowLM", "llamacpp": "llama.cpp"}
 # FastFlowLM matches flm.service and stays below the NPU kernel limit, including
 # runtime padding. Lemonade uses its own context configuration.
-_CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192}
-_OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096}
+_CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192, "llamacpp": 16384}
+_OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096, "llamacpp": 4096}
 # OpenCode waits 5 minutes for response headers by default. A cold local load (evict +
 # load of a large model) can outlast that, surfacing as "Timed out waiting for response
 # headers" while the backend is still working. Match the shim's own 900s upstream budget
 # so a slow-but-progressing load is not cut off. Remote Console traffic keeps the default.
 _LOCAL_HEADER_TIMEOUT_MS = 900000
-_BACKENDS = ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm")
+_BACKENDS = ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp")
 _NON_CHAT = ("embedding", "embeddings", "transcription", "tts", "image", "video")
 
 def compaction_for_window(window: int) -> dict:
@@ -402,7 +403,7 @@ def _all_models() -> list[dict]:
     # Broad excepts on purpose: this feeds a page render, so a backend being down (or a
     # client raising something unexpected) must degrade to "that backend's models are
     # absent", never a 500 on the whole page.
-    for client, name in ((lms, "lmstudio"), (lemonade, "lemonade"), (vllm, "vllm"), (kobold, "kobold"), (fastflowlm, "fastflowlm"), (zen, "opencode")):
+    for client, name in ((lms, "lmstudio"), (lemonade, "lemonade"), (vllm, "vllm"), (kobold, "kobold"), (fastflowlm, "fastflowlm"), (llamacpp, "llamacpp"), (zen, "opencode")):
         try:
             for m in client.list_models():
 
@@ -502,7 +503,7 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
     if not context_settings["advertise_loaded"]:
         ctx_by_model = {}
     provider = {}
-    for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm"):
+    for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp"):
         models = {}
         for mid in chat_by_be.get(be, []):
             ctx = _advertised_context(be, mid, ctx_by_model, context_settings["fallback"])
@@ -702,7 +703,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
         be: [m["id"] for m in models
              if m.get("backend") == be and m.get("type") not in _NON_CHAT
              and m.get("loadable") is not False]
-        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm")
+        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp")
     }
     # Which chat models are already loaded, per backend — used to default a LAN tool to a
     # warm model so its first request doesn't pay the cold-load (evict+load) cost.
@@ -710,7 +711,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
         be: [m["id"] for m in models
              if m.get("backend") == be and m.get("type") not in _NON_CHAT
              and m.get("loadable") is not False and m.get("state") == "loaded"]
-        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm")
+        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp")
     }
     ctx_by_model = {}
     for m in models:
@@ -760,8 +761,9 @@ def _build_uncached(app_port: int = 5443) -> dict:
             ts_ip, vscode_token, ports, chat_by_be, embed_models, network_label="Tailscale",
             ctx_by_model=ctx_by_model,
         )
+        ts_host = ts_ip or ts_dns
         ts_opencode_config = build_opencode_config(
-            ts_ip, opencode_token, ports, chat_by_be, loaded_by_be, default_override,
+            ts_host, opencode_token, ports, chat_by_be, loaded_by_be, default_override,
             network_label="Tailscale", ctx_by_model=ctx_by_model,
         )
         # A device reachable only over Tailscale can't necessarily reach the LAN IP either —
@@ -804,7 +806,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
         "continue_yaml": build_continue_yaml(ip, vscode_token, ports, chat_by_be, embed_models,
                                              ctx_by_model=ctx_by_model),
         "opencode_config": build_opencode_config(
-            ip, opencode_token, ports, chat_by_be, loaded_by_be, default_override,
+            ts_ip or ip, opencode_token, ports, chat_by_be, loaded_by_be, default_override,
             ctx_by_model=ctx_by_model,
         ),
     }
