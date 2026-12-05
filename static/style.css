@@ -2119,25 +2119,6 @@ h6.msg-heading { font-size: 14px; color: var(--text-dim); text-transform: upperc
   flex-shrink: 0;
 }
 
-.converter-notice,
-.converter-validation {
-  margin: 14px 0;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--panel-2);
-  white-space: pre-wrap;
-}
-
-.converter-notice.ready,
-.converter-validation.ready { border-color: #397a55; }
-.converter-notice.blocked,
-.converter-validation.blocked { border-color: var(--danger); color: #ffb4b4; }
-.converter-ack { display: block; margin: 16px 0; line-height: 1.5; }
-.converter-ack input { margin-right: 8px; }
-.converter-kernel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin: 14px 0; }
-.converter-kernel-grid > div { padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); }
-
 .console-body .hint { font-size: 13px; line-height: 1.6; }
 .console-body .panel-input { font-size: 13.5px; padding: 8px 12px; border-radius: 8px; }
 .console-body .panel-btn { font-size: 13px; padding: 8px 16px; border-radius: 8px; }

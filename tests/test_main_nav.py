@@ -18,7 +18,6 @@ ADMIN_TAB_ROUTES = (
     ("/models", "Models"),
     ("/model-tests", "Model tests"),
     ("/downloads", "Downloads"),
-    ("/flm-converter", "Converter"),
     ("/browse-history", "History"),
     ("/metrics", "Metrics"),
     ("/live-logs", "Live logs"),
@@ -29,7 +28,7 @@ ADMIN_TAB_ROUTES = (
 )
 
 ALL_ADMIN_LABELS = (
-    "Chat", "Agents", "Models", "Model tests", "Downloads", "Converter",
+    "Chat", "Agents", "Models", "Model tests", "Downloads",
     "History", "Metrics", "Live logs", "Quizzes", "Users", "Settings", "DMV",
 )
 
@@ -110,6 +109,11 @@ class MainNavigationTabsTests(unittest.TestCase):
                     nav_match.group(1),
                 )
                 self.assertEqual(active_labels, [expected_active])
+
+    def test_flm_converter_routes_removed(self):
+        self._login("admin", "admin")
+        self.assertEqual(self.client.get("/flm-converter").status_code, 404)
+        self.assertEqual(self.client.get("/api/flm-converter").status_code, 404)
 
 
 if __name__ == "__main__":

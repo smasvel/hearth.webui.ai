@@ -17,7 +17,6 @@ ADMIN_PAGES = (
     "/models",
     "/model-tests",
     "/downloads",
-    "/flm-converter",
     "/browse-history",
     "/metrics",
     "/live-logs",

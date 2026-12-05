@@ -74,7 +74,7 @@ with contextlib.ExitStack() as stack:
         expect(card).to_contain_text('Disabled', timeout=5000)
 
         for route in ('/', '/models', '/downloads', '/metrics', '/agents', '/agents/new',
-                      '/agents/schedules', '/browse-history', '/quizzes', '/dmv', '/flm-converter'):
+                      '/agents/schedules', '/browse-history', '/quizzes', '/dmv'):
             response = context.request.get(f'http://127.0.0.1:{server.server_port}{route}')
             assert response.status == 200, f'{route} returned {response.status}'
         assert not errors, errors

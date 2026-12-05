@@ -52,7 +52,6 @@ from hearth.core import caddy_metrics
 from hearth.content import quiz_content
 from hearth.core import session_cookie
 from hearth.storage import quiz_store
-from hearth.backends import flm_conversion
 from hearth.backends import gguf_shards
 from hearth.backends import media_intent
 from hearth.backends import video_generation
@@ -2275,62 +2274,6 @@ def downloads_page():
         host_profile=host_profile.detect_host_profile().to_dict(),
         hf_auth=hf_auth.status_summary(),
     )
-
-
-@app.get("/flm-converter")
-@admin_required
-def flm_converter_page():
-    return render_template("flm_converter.html", username=session.get("username"))
-
-
-@app.get("/api/flm-converter")
-@admin_required
-def api_flm_converter():
-    return jsonify({
-        "converter": flm_conversion.availability(),
-        "backend": fastflowlm.backend_status(),
-        "models": flm_conversion.discover_models(),
-        "jobs": flm_conversion.list_jobs(owner_id=session["user_id"]),
-    })
-
-
-@app.post("/api/flm-converter/validate")
-@admin_required
-def api_flm_converter_validate():
-    try:
-        return jsonify(flm_conversion.validate_model((request.get_json(silent=True) or {}).get("path", "")))
-    except flm_conversion.ConversionError as exc:
-        return jsonify({"error": str(exc)}), 400
-
-
-@app.post("/api/flm-converter/jobs")
-@admin_required
-def api_flm_converter_start():
-    body = request.get_json(silent=True) or {}
-    try:
-        job = flm_conversion.start_job(
-            body.get("path", ""), body.get("name", ""),
-            body.get("acknowledge_unrunnable") is True, owner_id=session["user_id"],
-        )
-        return jsonify(job), 202
-    except flm_conversion.ConversionError as exc:
-        return jsonify({"error": str(exc)}), 400
-
-
-@app.get("/api/flm-converter/jobs/<job_id>")
-@admin_required
-def api_flm_converter_job(job_id):
-    job = flm_conversion.get_job(job_id, owner_id=session["user_id"])
-    return jsonify(job) if job else (jsonify({"error": "Conversion job not found."}), 404)
-
-
-@app.post("/api/flm-converter/jobs/<job_id>/cancel")
-@admin_required
-def api_flm_converter_cancel(job_id):
-    try:
-        return jsonify(flm_conversion.cancel_job(job_id, owner_id=session["user_id"]))
-    except flm_conversion.ConversionError as exc:
-        return jsonify({"error": str(exc)}), 404
 
 
 @app.get("/browse-history")

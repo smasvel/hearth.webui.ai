@@ -35,7 +35,7 @@ def main():
         paths = [
             "/", "/models", "/downloads", "/metrics", "/live-logs", "/agents",
             "/agents/new", "/agents/schedules", "/agents/skills", "/quizzes",
-            "/settings", "/users", "/browse-history", "/model-tests", "/flm-converter", "/dmv",
+            "/settings", "/users", "/browse-history", "/model-tests", "/dmv",
         ]
         for path in paths:
             try:

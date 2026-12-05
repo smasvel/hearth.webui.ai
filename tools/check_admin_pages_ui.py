@@ -23,12 +23,6 @@ with contextlib.ExitStack() as stack:
     for backend in (app.lms, app.lemonade, app.vllm, app.kobold, app.fastflowlm):
         stack.enter_context(patch.object(backend, 'list_models', return_value=[]))
     stack.enter_context(patch.object(app.help_data, 'tailscale_ip', return_value=None))
-    stack.enter_context(patch.object(app.flm_conversion, 'availability', return_value={
-        'available': False, 'missing': ['test fixture'], 'output_root': '/tmp',
-        'supported_profile': {}, 'backend_profile': {},
-    }))
-    stack.enter_context(patch.object(app.flm_conversion, 'discover_models', return_value=[]))
-    stack.enter_context(patch.object(app.flm_conversion, 'list_jobs', return_value=[]))
     server = make_server('127.0.0.1', 0, app.app, threaded=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
@@ -71,7 +65,6 @@ with contextlib.ExitStack() as stack:
             '/models': ('Models', '#model-groups'),
             '/downloads': ('Download Models', '#all-search-form'),
             '/model-tests': ('Model tests & repairs', '#tests-run'),
-            '/flm-converter': ('FLM NPU Converter', '#converter-form'),
             '/browse-history': ('AI Browser History', '#history-search'),
             '/quizzes': ('Build your own practice tests', '#save-deck'),
             '/metrics': ('Performance metrics', '#kpis'),
@@ -285,7 +278,7 @@ with contextlib.ExitStack() as stack:
         context.clear_cookies()
         context.add_cookies([{'name': app.app.config['SESSION_COOKIE_NAME'], 'value': client.get_cookie(app.app.config['SESSION_COOKIE_NAME']).value,
                               'domain': '127.0.0.1', 'path': '/'}])
-        for route in ('/users', '/settings', '/downloads', '/models', '/model-tests', '/flm-converter',
+        for route in ('/users', '/settings', '/downloads', '/models', '/model-tests',
                       '/browse-history', '/quizzes', '/metrics', '/live-logs'):
             response = context.request.get(base + route, max_redirects=0)
             assert response.status in (302, 303, 403), f'{route} was not admin protected: {response.status}'
