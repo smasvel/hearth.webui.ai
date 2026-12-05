@@ -203,14 +203,67 @@ def _persist_started(entry: dict) -> None:
         pass
 
 
+def _normalize_trace_text(text: str | None) -> str:
+    return " ".join((text or "").strip().split())
+
+
+def _is_duplicate_active(
+    existing: dict,
+    *,
+    source: str,
+    backend: str,
+    model: str,
+    request_content: str | None,
+    wall_now: float,
+) -> bool:
+    if existing.get("status") != "streaming":
+        return False
+    if (existing.get("backend") or "").lower() != (backend or "").lower():
+        return False
+    if (existing.get("model") or "").lower() != (model or "").lower():
+        return False
+    age = abs(wall_now - float(existing.get("started_at") or 0))
+    if age > 5.0:
+        return False
+    existing_src = (existing.get("source") or "").lower()
+    incoming_src = (source or "").lower()
+    # Caller-side + inline-shim double reporting for model tests or webui chat.
+    if existing_src in ("model-test", "model-tests") and incoming_src in ("model-test", "model-tests"):
+        return True
+    if existing_src == "webui-chat" and incoming_src in ("webui-chat", "lan"):
+        return True
+    existing_req = _normalize_trace_text(existing.get("request_content"))
+    incoming_req = _normalize_trace_text(request_content)
+    if existing_req and incoming_req:
+        if existing_req == incoming_req:
+            return True
+        shorter, longer = (existing_req, incoming_req) if len(existing_req) <= len(incoming_req) else (incoming_req, existing_req)
+        if len(shorter) >= 32 and shorter in longer:
+            return True
+    if existing_src == incoming_src and existing_req == incoming_req and age <= 1.5:
+        return True
+    return False
+
+
 def start(
     *, source: str, backend: str, model: str, max_tokens: int | None = None,
     is_npu: bool = False, request_content: str | None = None, task_id: str | None = None,
-    owner_id: str | None = None,
-) -> int:
+    owner_id: str | None = None, deduplicate: bool = False,
+) -> int | None:
     now = time.monotonic()
     wall_now = time.time()
     with _lock:
+        if deduplicate:
+            for existing in _active.values():
+                if _is_duplicate_active(
+                    existing,
+                    source=source,
+                    backend=backend,
+                    model=model,
+                    request_content=request_content,
+                    wall_now=wall_now,
+                ):
+                    return None
         req_id = next(_counter)
         entry = {
             "id": req_id,

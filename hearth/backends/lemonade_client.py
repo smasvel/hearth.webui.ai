@@ -1950,11 +1950,12 @@ def chat_stream(
     # model-native tool markup and named choices before the chat worker consumes it.
     url = ("http://127.0.0.1:13306/v1/chat/completions" if tools
            else f"{base_url()}/v1/chat/completions")
+    req_headers = {**_auth_headers(), "X-Hearth-Caller-Logged": "1"} if tools else _auth_headers()
     try:
         with requests.post(
             url,
             json=lemonade_thinking.apply(model_test_profiles.apply(payload, "lemonade")),
-            headers=_auth_headers(),
+            headers=req_headers,
             stream=True,
             timeout=(10, 600),
         ) as resp:

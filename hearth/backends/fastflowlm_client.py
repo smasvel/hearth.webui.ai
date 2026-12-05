@@ -557,7 +557,7 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
     if frequency_penalty:
         payload["frequency_penalty"] = frequency_penalty
     url = "http://127.0.0.1:52626/v1/chat/completions" if tools else f"{base_url()}/v1/chat/completions"
-    headers = {"X-Hearth-Client": "webui-chat"} if tools else _auth_headers()
+    headers = {"X-Hearth-Client": "webui-chat", "X-Hearth-Caller-Logged": "1"} if tools else _auth_headers()
     try:
         with requests.post(url, json=model_test_profiles.apply(payload, "fastflowlm"),
                            headers=headers, stream=True, timeout=(10, 900)) as resp:

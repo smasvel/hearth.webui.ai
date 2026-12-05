@@ -2540,6 +2540,63 @@ def _require_localhost():
     return None
 
 
+_recent_metrics_lock = threading.Lock()
+_recent_metrics: deque = deque(maxlen=256)
+
+
+def _is_duplicate_internal_metric(payload: dict) -> bool:
+    """Suppress duplicate metric rows reported within 2.5s for the same backend+model request."""
+    now = time.time()
+    source = (payload.get("source") or "").lower()
+    backend = (payload.get("backend") or "").lower()
+    model = (payload.get("model") or "").lower()
+    status = payload.get("status")
+    duration_ms = payload.get("duration_ms")
+    with _recent_metrics_lock:
+        while _recent_metrics and now - _recent_metrics[0]["ts"] > 3.0:
+            _recent_metrics.popleft()
+        for prev in _recent_metrics:
+            if prev["backend"] != backend or prev["model"] != model or prev["status"] != status:
+                continue
+            if abs(now - prev["ts"]) > 2.5:
+                continue
+            same_duration = (
+                isinstance(duration_ms, (int, float))
+                and isinstance(prev["duration_ms"], (int, float))
+                and abs(duration_ms - prev["duration_ms"]) <= 1500.0
+            )
+            if (
+                prev["source"] in ("model-test", "model-tests")
+                and source in ("model-test", "model-tests")
+                and same_duration
+            ):
+                return True
+            if (
+                prev["source"] in ("webui-chat", "lan")
+                and source in ("webui-chat", "lan")
+                and prev["source"] != source
+                and same_duration
+            ):
+                return True
+            if (
+                prev["source"] == source
+                and same_duration
+                and prev["completion_tokens"] == payload.get("completion_tokens")
+                and abs(now - prev["ts"]) <= 1.0
+            ):
+                return True
+        _recent_metrics.append({
+            "ts": now,
+            "source": source,
+            "backend": backend,
+            "model": model,
+            "status": status,
+            "duration_ms": duration_ms,
+            "completion_tokens": payload.get("completion_tokens"),
+        })
+    return False
+
+
 @app.post("/api/internal/live/start")
 def api_internal_live_start():
     forbidden = _require_localhost()
@@ -2553,6 +2610,7 @@ def api_internal_live_start():
         max_tokens=body.get("max_tokens"),
         is_npu=bool(body.get("is_npu")),
         request_content=body.get("request_content"),
+        deduplicate=True,
     )
     return jsonify({"id": req_id})
 
@@ -2597,14 +2655,16 @@ def api_internal_metrics_record():
     body = request.get_json(force=True, silent=True) or {}
     # Explicit allow-list: this localhost endpoint is only for the inline proxy shims and
     # must not become a way to write arbitrary database columns.
-    metrics_store.record(**{
+    record_kwargs = {
         key: body.get(key) for key in (
             "ts", "source", "backend", "model", "request_type", "ask_category",
             "duration_ms", "prompt_tokens", "completion_tokens", "total_tokens",
             "tokens_per_sec", "tops_used", "npu_percent", "status", "client_ip",
             "user_id", "is_npu",
         )
-    })
+    }
+    if not _is_duplicate_internal_metric(record_kwargs):
+        metrics_store.record(**record_kwargs)
     return jsonify({"ok": True})
 
 
@@ -3314,7 +3374,7 @@ def _test_connection(target):
         model = zen._served_id(model)
         base = zen.base_url().rstrip('/')
     key = client.api_key()
-    headers = {'X-Hearth-Client': 'model-tests'}
+    headers = {'X-Hearth-Client': 'model-tests', 'X-Hearth-Caller-Logged': '1'}
     if backend == 'opencode':
         # Go requires a stable per-session routing header even for test traffic.
         headers['x-opencode-session'] = 'hearth-model-tests'

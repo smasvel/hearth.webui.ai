@@ -175,7 +175,14 @@ def _forward_headers(headers) -> dict:
     # to the model server, which may reject or interpret unknown request headers.
     return {k: v for k, v in headers.items()
             if k.lower() not in _HOP_BY_HOP
-            and k.lower() not in {"host", "x-hearth-agent-name", "x-hearth-agent-relay"}}
+            and k.lower() not in {"host", "x-hearth-agent-name", "x-hearth-agent-relay", "x-hearth-caller-logged"}}
+
+
+def _caller_logged(headers) -> bool:
+    return (
+        headers.get("X-Hearth-Agent-Relay") == "1"
+        or headers.get("X-Hearth-Caller-Logged") == "1"
+    )
 
 
 def _source_from_headers(headers) -> str:
@@ -268,7 +275,10 @@ def _upstream_error_detail(resp) -> str | None:
 
 
 def _record_chat_metric(*, started: float, source: str, model: str,
-                        status: int, usage: dict | None, client_ip: str | None) -> None:
+                        status: int, usage: dict | None, client_ip: str | None,
+                        skip: bool = False) -> None:
+    if skip:
+        return
     usage = usage or {}
     duration_ms = round((time.monotonic() - started) * 1000, 1)
     completion = usage.get("completion_tokens")
@@ -316,7 +326,8 @@ def chat_completions():
     model = body.get("model") or "unknown"
     client_ip = _client_ip(request.headers, request.remote_addr)
     streamed = bool(body.get("stream"))
-    live_id = None if request.headers.get("X-Hearth-Agent-Relay") == "1" else live_report.start(
+    caller_logged = _caller_logged(request.headers)
+    live_id = None if caller_logged else live_report.start(
         source=source, backend="lmstudio",
         model=model, max_tokens=body.get("max_tokens"), is_npu=False,
         request_content=_request_trace(body),
@@ -328,8 +339,8 @@ def chat_completions():
         detail = str(exc)[:300]
         live_report.finish(live_id, status="error", error_detail=detail)
         _record_chat_metric(started=started, source=source, model=model,
-                            status=502, usage={}, client_ip=client_ip)
-        return {"error": {"message": detail, "type": "server_error"}}, 502
+                            status=502, usage={}, client_ip=client_ip, skip=caller_logged)
+        return {"error": {"message": detail, "type": "server_error"}}, 502, {"X-Hearth-Metrics-Recorded": "1"}
     def _post_upstream():
         return requests.post(
             f"{LMSTUDIO_BASE}/v1/chat/completions", json=body,
@@ -353,17 +364,17 @@ def chat_completions():
             detail = "LM Studio engine stopped during the request and did not recover; retry shortly."
             live_report.finish(live_id, status="error", error_detail=detail)
             _record_chat_metric(started=started, source=source, model=model,
-                                status=503, usage={}, client_ip=client_ip)
-            return {"error": {"message": detail, "type": "server_error"}}, 503
+                                status=503, usage={}, client_ip=client_ip, skip=caller_logged)
+            return {"error": {"message": detail, "type": "server_error"}}, 503, {"X-Hearth-Metrics-Recorded": "1"}
     except requests.RequestException as exc:
         model_stream_cancel.streams.finish(stream_id)
         detail = f"{type(exc).__name__}: {exc}"[:300]
         live_report.finish(live_id, status="error", error_detail=detail)
         status = 504 if isinstance(exc, requests.Timeout) else 502
         _record_chat_metric(started=started, source=source, model=model,
-                            status=status, usage={}, client_ip=client_ip)
+                            status=status, usage={}, client_ip=client_ip, skip=caller_logged)
         return {"error": {"message": f"LM Studio upstream request failed: {exc}",
-                          "type": "server_error"}}, status
+                          "type": "server_error"}}, status, {"X-Hearth-Metrics-Recorded": "1"}
     model_stream_cancel.streams.attach(stream_id, upstream)
 
     if streamed:
@@ -487,7 +498,7 @@ def chat_completions():
                 )
                 _record_chat_metric(
                     started=started, source=source, model=model,
-                    status=upstream.status_code, usage=usage, client_ip=client_ip,
+                    status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
                 )
                 reported_finish = True
             except requests.RequestException as exc:
@@ -495,7 +506,7 @@ def chat_completions():
                 _record_chat_metric(
                     started=started, source=source, model=model,
                     status=504 if isinstance(exc, requests.Timeout) else 502,
-                    usage=usage, client_ip=client_ip,
+                    usage=usage, client_ip=client_ip, skip=caller_logged,
                 )
                 raise
             finally:
@@ -561,7 +572,7 @@ def chat_completions():
     )
     _record_chat_metric(
         started=started, source=source, model=model,
-        status=upstream.status_code, usage=usage, client_ip=client_ip,
+        status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
     )
     response = Response(
         json.dumps(upstream_json).encode('utf-8') if repaired_completion else upstream.content, status=upstream.status_code,

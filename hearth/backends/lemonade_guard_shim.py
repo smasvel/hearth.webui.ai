@@ -123,7 +123,14 @@ def _forward_headers(headers) -> dict:
     # to the model server, which may reject or interpret unknown request headers.
     return {k: v for k, v in headers.items()
             if k.lower() not in _HOP_BY_HOP
-            and k.lower() not in {"host", "x-hearth-agent-name", "x-hearth-agent-relay"}}
+            and k.lower() not in {"host", "x-hearth-agent-name", "x-hearth-agent-relay", "x-hearth-caller-logged"}}
+
+
+def _caller_logged(headers) -> bool:
+    return (
+        headers.get("X-Hearth-Agent-Relay") == "1"
+        or headers.get("X-Hearth-Caller-Logged") == "1"
+    )
 
 
 def _source_from_headers(headers) -> str:
@@ -476,7 +483,10 @@ def _repair_tool_arguments(obj: dict, request_body: dict | None = None) -> bool:
 
 
 def _record_chat_metric(*, started: float, source: str, model: str, is_npu: bool,
-                        status: int, usage: dict | None, client_ip: str | None) -> None:
+                        status: int, usage: dict | None, client_ip: str | None,
+                        skip: bool = False) -> None:
+    if skip:
+        return
     usage = usage or {}
     duration_ms = round((time.monotonic() - started) * 1000, 1)
     completion = usage.get("completion_tokens")
@@ -746,7 +756,8 @@ def chat_completions():
     # Reports this request into the metrics page's live-activity feed (see live_report.py's
     # docstring) - this shim is the only thing inline for real OpenCode/Continue Lemonade
     # traffic, so it's the only place that can see it streaming in real time.
-    live_id = None if request.headers.get("X-Hearth-Agent-Relay") == "1" else live_report.start(
+    caller_logged = _caller_logged(request.headers)
+    live_id = None if caller_logged else live_report.start(
         source=source, backend="lemonade",
         model=model, max_tokens=body.get("max_tokens"), is_npu=is_npu,
         request_content=_request_trace(body),
@@ -771,7 +782,7 @@ def chat_completions():
                 _NPU_REQUEST_LOCK.release()
                 npu_request_lock.release(cross_npu_lock)
             _record_chat_metric(started=started, source=source, model=model, is_npu=is_npu,
-                                status=503, usage=None, client_ip=client_ip)
+                                status=503, usage=None, client_ip=client_ip, skip=caller_logged)
             return {"error": {"message": str(exc), "type": "model_unload_failed"}}, 503, {
                 "X-Hearth-Metrics-Recorded": "1"}
     streamed = bool(body.get("stream"))
@@ -789,7 +800,7 @@ def chat_completions():
             npu_request_lock.release(cross_npu_lock)
         status = 504 if isinstance(exc, requests.Timeout) else 502
         _record_chat_metric(started=started, source=source, model=model, is_npu=is_npu,
-                            status=status, usage=None, client_ip=client_ip)
+                            status=status, usage=None, client_ip=client_ip, skip=caller_logged)
         return {"error": {"message": "Lemonade upstream request failed.",
                           "type": "upstream_error"}}, status, {"X-Hearth-Metrics-Recorded": "1"}
     if streamed:
@@ -962,7 +973,7 @@ def chat_completions():
                 )
                 _record_chat_metric(
                     started=started, source=source, model=model, is_npu=is_npu,
-                    status=upstream.status_code, usage=usage, client_ip=client_ip,
+                    status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
                 )
                 metric_recorded = True
                 if buffer_tool_output:
@@ -998,7 +1009,7 @@ def chat_completions():
                 if not metric_recorded:
                     _record_chat_metric(
                         started=started, source=source, model=model, is_npu=is_npu,
-                        status=failure_status, usage=usage, client_ip=client_ip,
+                        status=failure_status, usage=usage, client_ip=client_ip, skip=caller_logged,
                     )
                 if npu_lock_held:
                     _NPU_REQUEST_LOCK.release()
@@ -1050,7 +1061,7 @@ def chat_completions():
     )
     _record_chat_metric(
         started=started, source=source, model=model, is_npu=is_npu,
-        status=upstream.status_code, usage=usage, client_ip=client_ip,
+        status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
     )
     response = Response(
         (json.dumps(upstream_json).encode("utf-8") if guarded_completion else upstream.content),

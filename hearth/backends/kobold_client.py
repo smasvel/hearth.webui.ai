@@ -434,15 +434,17 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
     if parallel_tool_calls is not None and tools:
         payload["parallel_tool_calls"] = parallel_tool_calls
     endpoint = f"{base_url()}/v1/chat/completions"
+    req_headers = _auth_headers()
     if tools:
         from hearth.backends import kobold_tool_shim
         if kobold_tool_shim.should_use_shim(base_url()):
             endpoint = f"{kobold_tool_shim.start_server()}/v1/chat/completions"
+            req_headers = {**req_headers, "X-Hearth-Caller-Logged": "1"}
     perf_before = performance_snapshot()
     try:
         with requests.post(
             endpoint,
-            json=model_test_profiles.apply(payload, "kobold"), headers=_auth_headers(), stream=True, timeout=(10, 900),
+            json=model_test_profiles.apply(payload, "kobold"), headers=req_headers, stream=True, timeout=(10, 900),
         ) as resp:
             if resp.status_code >= 400:
                 detail = ""

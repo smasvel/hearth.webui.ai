@@ -785,7 +785,10 @@ class SuiteTests(unittest.TestCase):
         self.assertEqual(cases[0]['name'], 'plain-chat')
         self.assertGreater(cases[0]['started_at'], 0)
         self.assertFalse(results[0]['passed'])
-        self.assertEqual(post.call_args.kwargs['headers'], {'Authorization':'Bearer test-only'})
+        self.assertEqual(
+            post.call_args.kwargs['headers'],
+            {'Authorization': 'Bearer test-only', 'X-Hearth-Caller-Logged': '1'},
+        )
 
     def test_decode_joins_tool_argument_fragments(self):
         response = Mock(text='data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\\"path\\":"}}]}}]}\n\ndata: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"README.md\\"}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n')

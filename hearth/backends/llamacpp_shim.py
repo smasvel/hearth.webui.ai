@@ -48,10 +48,19 @@ def _upstream_base() -> str:
 def _forward_headers(headers) -> dict[str, str]:
     out = {}
     for key, value in headers.items():
-        if key.lower() in _HOP_BY_HOP:
+        if key.lower() in _HOP_BY_HOP or key.lower() in {
+            "x-hearth-agent-name", "x-hearth-agent-relay", "x-hearth-caller-logged",
+        }:
             continue
         out[key] = value
     return out
+
+
+def _caller_logged(headers) -> bool:
+    return (
+        headers.get("X-Hearth-Agent-Relay") == "1"
+        or headers.get("X-Hearth-Caller-Logged") == "1"
+    )
 
 
 def _source_from_headers(headers) -> str:
@@ -153,7 +162,10 @@ def _extract_prompt_progress(obj: dict) -> dict | None:
 def _record_chat_metric(
     *, started: float, source: str, model: str,
     status: int, usage: dict | None, client_ip: str | None,
+    skip: bool = False,
 ) -> None:
+    if skip:
+        return
     usage = usage or {}
     duration_ms = round((time.monotonic() - started) * 1000, 1)
     completion = usage.get("completion_tokens")
@@ -203,7 +215,8 @@ def chat_completions():
     client_ip = _client_ip(request.headers, request.remote_addr)
     max_tokens = body.get("max_tokens") if body.get("max_tokens") is not None else body.get("max_completion_tokens")
 
-    live_id = None if request.headers.get("X-Hearth-Agent-Relay") == "1" else live_report.start(
+    caller_logged = _caller_logged(request.headers)
+    live_id = None if caller_logged else live_report.start(
         source=source, backend="llamacpp",
         model=model, max_tokens=max_tokens, is_npu=False,
         request_content=_request_trace(body),
@@ -224,10 +237,10 @@ def chat_completions():
         status = 504 if isinstance(exc, requests.Timeout) else 502
         _record_chat_metric(
             started=started, source=source, model=model,
-            status=status, usage={}, client_ip=client_ip,
+            status=status, usage={}, client_ip=client_ip, skip=caller_logged,
         )
         return {"error": {"message": f"llama.cpp upstream request failed: {exc}",
-                          "type": "server_error"}}, status
+                          "type": "server_error"}}, status, {"X-Hearth-Metrics-Recorded": "1"}
 
     model_stream_cancel.streams.attach(stream_id, upstream)
 
@@ -302,7 +315,7 @@ def chat_completions():
                 )
                 _record_chat_metric(
                     started=started, source=source, model=model,
-                    status=upstream.status_code, usage=usage, client_ip=client_ip,
+                    status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
                 )
                 reported_finish = True
             except GeneratorExit:
@@ -313,7 +326,7 @@ def chat_completions():
                 _record_chat_metric(
                     started=started, source=source, model=model,
                     status=504 if isinstance(exc, requests.Timeout) else 502,
-                    usage=usage, client_ip=client_ip,
+                    usage=usage, client_ip=client_ip, skip=caller_logged,
                 )
                 raise
             finally:
@@ -377,7 +390,7 @@ def chat_completions():
     )
     _record_chat_metric(
         started=started, source=source, model=model,
-        status=upstream.status_code, usage=usage, client_ip=client_ip,
+        status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
     )
     model_stream_cancel.streams.finish(stream_id)
     response = Response(

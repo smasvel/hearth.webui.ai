@@ -230,7 +230,11 @@ def chat_completions():
     model = body.get("model") or "unknown"
     client_ip = _client_ip(request.headers, request.remote_addr)
     started = time.monotonic()
-    live_id = None if request.headers.get("X-Hearth-Agent-Relay") == "1" else live_report.start(
+    caller_logged = (
+        request.headers.get("X-Hearth-Agent-Relay") == "1"
+        or request.headers.get("X-Hearth-Caller-Logged") == "1"
+    )
+    live_id = None if caller_logged else live_report.start(
         source=source, backend="kobold", model=model, max_tokens=body.get("max_tokens"),
         is_npu=False, request_content=_request_trace(body)
     )

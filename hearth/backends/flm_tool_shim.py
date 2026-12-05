@@ -1217,7 +1217,14 @@ def _forward_headers(headers) -> dict:
     # to the model server, which may reject or interpret unknown request headers.
     return {k: v for k, v in headers.items()
             if k.lower() not in _HOP_BY_HOP
-            and k.lower() not in {"host", "x-hearth-agent-name", "x-hearth-agent-relay"}}
+            and k.lower() not in {"host", "x-hearth-agent-name", "x-hearth-agent-relay", "x-hearth-caller-logged"}}
+
+
+def _caller_logged(headers) -> bool:
+    return (
+        headers.get("X-Hearth-Agent-Relay") == "1"
+        or headers.get("X-Hearth-Caller-Logged") == "1"
+    )
 
 
 def _source_from_headers(headers) -> str:
@@ -1232,7 +1239,10 @@ def _source_from_headers(headers) -> str:
 
 
 def _record_chat_metric(*, started: float, source: str, model: str, status: int,
-                        usage: dict | None, client_ip: str | None) -> None:
+                        usage: dict | None, client_ip: str | None,
+                        skip: bool = False) -> None:
+    if skip:
+        return
     usage = usage or {}
     duration_ms = round((time.monotonic() - started) * 1000, 1)
     completion = usage.get("completion_tokens")
@@ -1287,7 +1297,8 @@ def chat_completions():
     body = request.get_json(force=True, silent=True) or {}
     source = _source_from_headers(request.headers)
     model = _strip_prefix(body).get("model") or "unknown"
-    live_id = None if request.headers.get("X-Hearth-Agent-Relay") == "1" else live_report.start(
+    caller_logged = _caller_logged(request.headers)
+    live_id = None if caller_logged else live_report.start(
         source=source, backend="fastflowlm", model=model, max_tokens=body.get("max_tokens"),
         is_npu=True, request_content=_request_trace(body),
     )
@@ -1508,7 +1519,7 @@ def chat_completions():
                 )
                 _record_chat_metric(
                     started=started, source=source, model=model,
-                    status=upstream.status_code, usage=usage, client_ip=client_ip,
+                    status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
                 )
                 reported_finish = True
                 raw = b"".join(chunks)
@@ -1577,7 +1588,7 @@ def chat_completions():
     )
     _record_chat_metric(
         started=started, source=source, model=model,
-        status=upstream.status_code, usage=usage, client_ip=client_ip,
+        status=upstream.status_code, usage=usage, client_ip=client_ip, skip=caller_logged,
     )
     capture_cline = source == "vscode-cline" and bool(body.get("tools"))
     if b"tool_calls" in upstream.content or capture_cline:

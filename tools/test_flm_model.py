@@ -209,6 +209,9 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
               source='model-test', backend='model-tests', perf_url=None, large_input_context=None,
               skip_context_overflow=False, scenarios=None):
     args = argparse.Namespace(model=model, url=url, output=output, suite=suite)
+    # test_flm_model reports its own live trace and metric row per check; tell inline
+    # shims not to log a second duplicate request for the same HTTP call.
+    request_headers = {**(headers or {}), 'X-Hearth-Caller-Logged': '1'}
     completed_map = {
         (k[0], bool(k[1])): v for k, v in (skip_completed or {}).items()
     }
@@ -349,11 +352,11 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             perf_before = (kobold_client.performance_snapshot(perf_url)
                            if backend == 'kobold' else None)
             if name == 'opencode-desktop-live-text':
-                with requests.post(args.url, json=body, headers=headers, timeout=(10, read_timeout),
+                with requests.post(args.url, json=body, headers=request_headers, timeout=(10, read_timeout),
                                    stream=True) as response:
                     calls, text, finishes, usage = decode_events(desktop_stream_events(response))
             else:
-                response = requests.post(args.url, json=body, headers=headers, timeout=(10, read_timeout))
+                response = requests.post(args.url, json=body, headers=request_headers, timeout=(10, read_timeout))
                 calls, text, finishes, usage = decode(response, stream)
             if show_response:
                 result['detail'] = text.strip()[:1200]
@@ -674,7 +677,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                                    if backend == 'kobold' else None)
                     request_started = True
                     response = requests.post(args.url, json={'model': args.model, 'max_tokens': 8,
-                        'messages': [{'role': 'user', 'content': 'x ' * (context + 512)}]}, headers=headers, timeout=(10, 60))
+                        'messages': [{'role': 'user', 'content': 'x ' * (context + 512)}]}, headers=request_headers, timeout=(10, 60))
                     if response.status_code != 400:
                         assert response.status_code == 200, (response.status_code, response.text[:500])
                         usage = response.json().get('usage') or {}

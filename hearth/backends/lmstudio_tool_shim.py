@@ -298,7 +298,7 @@ def chat_completions():
         return Response(
             stream_with_context(generate()), status=upstream.status_code,
             content_type=upstream.headers.get("content-type", "text/event-stream"),
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-Hearth-Metrics-Recorded": "1"},
         )
 
     for attempt in range(_MAX_HALLUCINATION_RETRIES + 1):
