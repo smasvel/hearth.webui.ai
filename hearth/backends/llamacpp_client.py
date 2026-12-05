@@ -65,6 +65,16 @@ def _model_dirs() -> list[Path]:
     return list(_DEFAULT_MODEL_DIRS)
 
 
+import re as _re
+
+_SHARD_RE = _re.compile(r"^(.*)-\d{5}-of-(\d{5})\.gguf$", _re.I)
+
+
+def _is_secondary_shard(path: Path) -> bool:
+    m = _SHARD_RE.match(path.name)
+    return bool(m and not path.name.lower().endswith("-00001-of-" + m.group(2).lower() + ".gguf"))
+
+
 def _gguf_files() -> list[Path]:
     found: dict[str, Path] = {}
     for root in _model_dirs():
@@ -73,14 +83,45 @@ def _gguf_files() -> list[Path]:
         for path in root.rglob("*.gguf"):
             if "/blobs/" in path.as_posix() or path.name.lower().startswith("mmproj"):
                 continue
-            if not path.is_file():
+            if not path.is_file() or _is_secondary_shard(path):
                 continue
             found.setdefault(_model_id(path), path)
     return [found[key] for key in sorted(found)]
 
 
+
+def _shard_group(path: Path) -> list[Path]:
+    m = _SHARD_RE.match(path.name)
+    if not m:
+        return [path]
+    base, total = m.group(1), m.group(2)
+    shards = sorted(path.parent.glob(f"{base}-*-of-{total}.gguf"))
+    return shards or [path]
+
+
+def _total_size(path: Path) -> int:
+    m = _SHARD_RE.match(path.name)
+    if not m:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    base, total = m.group(1), m.group(2)
+    size = 0
+    for shard in sorted(path.parent.glob(f"{base}-*-of-{total}.gguf")):
+        try:
+            size += shard.stat().st_size
+        except OSError:
+            pass
+    return size or path.stat().st_size
+
+
 def _model_id(path: Path) -> str:
-    return _ID_PREFIX + path.stem
+    name = path.stem
+    m = _re.match(r"^(.*)-00001-of-\d{5}$", name, _re.I)
+    if m:
+        name = m.group(1)
+    return _ID_PREFIX + name
 
 
 def _path_for_id(model_id: str) -> Path | None:
@@ -137,7 +178,7 @@ def list_models() -> list[dict]:
             "type": "llm",
             "publisher": path.parent.name,
             "state": "loaded" if is_loaded else "not-loaded",
-            "size_gb": round(path.stat().st_size / 1e9, 2),
+            "size_gb": round(_total_size(path) / 1e9, 2),
             "loaded_context_length": loaded_context if is_loaded and isinstance(loaded_context, int) else None,
             "configured_context_length": configured,
             "max_context_length": maximum,
@@ -304,7 +345,8 @@ def delete_model(model_id: str) -> None:
         raise LlamaCppError("Unload this llama.cpp model before deleting it.")
     if not any(_is_within(path, root) for root in _model_dirs()):
         raise LlamaCppError("Refusing to delete a model outside the configured model folders.")
-    path.unlink()
+    for target in _shard_group(path):
+        target.unlink()
 
 
 def _is_within(path: Path, root: Path) -> bool:
