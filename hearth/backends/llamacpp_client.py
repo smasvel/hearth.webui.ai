@@ -163,6 +163,49 @@ def _saved_context(model_id: str) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def search_catalog(query: str = "") -> list[dict]:
+    """Curated GGUF models that fit this machine well."""
+    entries = [
+        {
+            "id": "ggml-org/Qwen4-35B-A3B-GGUF::Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+            "name": "Qwen4-35B-A3B (Q4_K_M)",
+            "checkpoint": "ggml-org/Qwen4-35B-A3B-GGUF::Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+            "filename": "Qwen4-35B-A3B-Q4_K_M (3 shards)",
+            "repo_id": "ggml-org/Qwen4-35B-A3B-GGUF",
+            "size_gb": 32.9,
+            "labels": ["chat", "vision", "gguf", "q4_k_m", "moe"],
+            "parameter_size": "35B-A3B",
+            "max_context_length": 1048576,
+            "supports_tool_calling": True,
+            "format": "GGUF (Q4_K_M, 3 shards)",
+            "description": "Qwen4 35B-A3B (3B active) MoE. Best balance for 32-48 GB RAM. Lazy-loads PLE n-gram table from disk.",
+            "downloaded": _catalog_downloaded("ggml-org/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"),
+            "suggested": True,
+            "source": "huggingface",
+        },
+    ]
+    terms = _re.findall(r"[a-z0-9]+", (query or "").lower())
+    if not terms:
+        return entries
+    out = []
+    for entry in entries:
+        hay = " ".join(str(entry.get(k, "")) for k in ("id", "checkpoint", "filename", "description", "format")).lower()
+        if all(t in hay for t in terms):
+            out.append(entry)
+    return out
+
+
+def _catalog_downloaded(repo: str, filename: str) -> bool:
+    base = Path.home() / ".lmstudio" / "models" / repo / filename
+    if base.is_file():
+        m = _SHARD_RE.match(filename)
+        if not m:
+            return True
+        group = _shard_group(base)
+        return all(p.is_file() for p in group)
+    return False
+
+
 def list_models() -> list[dict]:
     served = _server_model()
     loaded = _loaded_path()
@@ -292,23 +335,13 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
         raise LlamaCppError(f"llama.cpp chat request failed: {exc}") from exc
 
 
-def download_model(model_id: str, cancelled=None):
-    """Download a GGUF from Hugging Face into the LM Studio models folder
-    (~/.lmstudio/models/<owner>/<repo>/<file>.gguf), which Hearth scans. `model_id` is
-    "<owner>/<repo>::<file.gguf>". Streams the file and yields byte-level progress dicts,
-    the same shape as the other structured downloads."""
-    repo, _, filename = (model_id or "").partition("::")
-    if not repo or "/" not in repo or not filename.lower().endswith(".gguf") or "/" in filename:
-        raise LlamaCppError("Hugging Face downloads need '<owner>/<repo>::<file>.gguf'.")
-    target_dir = Path.home() / ".lmstudio" / "models" / repo
-    target = target_dir / filename
+def _download_one(url: str, target: Path, filename: str, cancelled=None):
     if target.is_file():
         size = target.stat().st_size
         yield {"file": filename, "percent": 100, "bytes_downloaded": size, "bytes_total": size}
         return
-    target_dir.mkdir(parents=True, exist_ok=True)
-    part = target.with_name(filename + ".part")
-    url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(target.name + ".part")
     try:
         with requests.get(url, stream=True, timeout=(15, 120)) as response:
             response.raise_for_status()
@@ -335,6 +368,31 @@ def download_model(model_id: str, cancelled=None):
         raise LlamaCppError(f"Could not download {filename}: {exc}") from exc
     yield {"file": filename, "percent": 100, "bytes_downloaded": downloaded,
            "bytes_total": total or downloaded}
+
+
+def download_model(model_id: str, cancelled=None):
+    """Download a GGUF from Hugging Face into the LM Studio models folder
+    (~/.lmstudio/models/<owner>/<repo>/<file>.gguf), which Hearth scans. `model_id` is
+    "<owner>/<repo>::<file>.gguf". If the file is a shard (00001-of-0000N), all shards in
+    the set are downloaded. Streams byte-level progress dicts."""
+    model_id = (model_id or "").strip()
+    # Allow catalog shorthand.
+    if model_id == "ggml-org/Qwen4-35B-A3B-GGUF":
+        model_id = "ggml-org/Qwen4-35B-A3B-GGUF::Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+    repo, _, filename = model_id.partition("::")
+    if not repo or "/" not in repo or not filename.lower().endswith(".gguf") or "/" in filename:
+        raise LlamaCppError("Hugging Face downloads need '<owner>/<repo>::<file>.gguf'.")
+    target_dir = Path.home() / ".lmstudio" / "models" / repo
+    filenames = [filename]
+    m = _SHARD_RE.match(filename)
+    if m:
+        base, total = m.group(1), int(m.group(2))
+        filenames = [f"{base}-{i:05d}-of-{m.group(2)}.gguf" for i in range(1, total + 1)]
+    for name in filenames:
+        url = f"https://huggingface.co/{repo}/resolve/main/{name}"
+        yield from _download_one(url, target_dir / name, name, cancelled=cancelled)
+        if cancelled and cancelled():
+            return
 
 
 def delete_model(model_id: str) -> None:

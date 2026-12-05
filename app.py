@@ -5090,6 +5090,8 @@ def _search_models_for_backend(backend: str, query: str) -> list[dict]:
         return _normalize_model_results(fastflowlm.search_catalog(query, limit=500 if not query else 80), backend)
     if backend == "q38rocm":
         return _normalize_model_results(q38rocm.search_catalog(query), backend)
+    if backend == "llamacpp":
+        return _normalize_model_results(llamacpp.search_catalog(query), backend)
     if backend == "lemonade":
         try:
             results = lemonade.search_catalog(query, limit=500 if not query else 40)
@@ -5434,6 +5436,8 @@ def _read_caddy_info() -> dict | None:
             ports["vllm"] = caddy_port
         elif target_port == "5001":
             ports["kobold"] = caddy_port
+        elif target_port == "5016":
+            ports["llamacpp"] = caddy_port
         elif target_port in ("52625", "52626"):
             # 52625 = FastFlowLM's own server directly; 52626 = flm_tool_shim.py, which Caddy's
             # :8447 block now proxies to instead (see its module docstring) so LAN clients like
@@ -5454,6 +5458,7 @@ def _read_caddy_info() -> dict | None:
 # module docstring.
 _CADDY_UPSTREAM = {
     "lmstudio": 1234, "lemonade": 13306, "vllm": 8000, "kobold": 5001, "fastflowlm": 52626,
+    "llamacpp": 5016,
 }
 
 
