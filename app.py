@@ -4692,6 +4692,51 @@ def api_model_test_report():
     return response
 
 
+@app.post('/api/model-tests/<job_id>/pause')
+@admin_required
+def api_model_tests_pause(job_id):
+    try:
+        return jsonify(_model_test_registry.pause(job_id, owner_id=session["user_id"]))
+    except KeyError:
+        return jsonify({'error': 'Test run not found.'}), 404
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 409
+
+
+@app.post('/api/model-tests/<job_id>/resume')
+@admin_required
+def api_model_tests_resume(job_id):
+    if _agent_tasks.busy():
+        return jsonify({'error': 'Pause or stop assigned agents before resuming model validation.'}), 409
+    existing = _model_test_registry.get(job_id)
+    if not existing or existing.get("owner_id") != session["user_id"]:
+        return jsonify({'error': 'Test run not found.'}), 404
+    targets = existing.get('targets') or []
+    inventory = {(m.get('backend'), m.get('id')): m for m in _test_model_inventory()}
+    for target in targets:
+        pair = (target.get('backend'), target.get('id'))
+        model = inventory.get(pair)
+        if (not model or model.get('type') in _SUPPORT_MODEL_TYPES
+                or model.get('loadable') is False
+                or pair[0] not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp')):
+            return jsonify({'error': f"Model '{pair[1]}' ({pair[0]}) is no longer installed or loadable."}), 400
+    fallback_scenarios = None
+    if existing.get('suite') == 'custom' and not existing.get('scenarios'):
+        fallback_scenarios = model_test_scenario_store.list_scenarios(enabled_only=True, owner_id=session["user_id"])
+        if not fallback_scenarios:
+            return jsonify({'error': 'Save and enable at least one custom scenario before resuming this suite.'}), 400
+    try:
+        job = _model_test_registry.resume(
+            job_id, _test_load_model, _test_connection, _test_context,
+            scenarios=fallback_scenarios, owner_id=session["user_id"],
+        )
+    except KeyError:
+        return jsonify({'error': 'Test run not found.'}), 404
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 409
+    return jsonify(job), 202
+
+
 @app.post('/api/model-tests/<job_id>/cancel')
 @admin_required
 def api_model_tests_cancel(job_id):

@@ -2,7 +2,7 @@
 
 Covers five dedicated real-world knowledge and professional domains:
 1. `insurance`          — Policies, deductibles, coinsurance, ACV/RCV, claims, subrogation, underwriting
-2. `brokerage`          — Real-estate, freight/logistics, customs/trade, and insurance brokerage operations
+2. `realestate`         — Real-estate, property transactions, freight/logistics, customs/trade, and insurance intermediary operations
 3. `auto`               — OBD-II diagnostics, EV/hybrid engineering, powertrain/braking/HVAC, VIN & ADAS
 4. `general_knowledge`  — Geography, periodic table, astronomy, physics, biology, arts, literature & civics
 5. `history`            — Dated world-history milestones, global civilizations, treaties & discoveries
@@ -200,10 +200,10 @@ def _build_insurance_cases(label: str) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# 2. Brokerage Domain (75 strictly unique, zero-clone scenarios)
+# 2. Real Estate Domain (75 strictly unique, zero-clone scenarios)
 # ---------------------------------------------------------------------------
 
-def _build_brokerage_cases(label: str) -> list[dict[str, Any]]:
+def _build_realestate_cases(label: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
     # 2a. 30 distinct brokerage domain principles across real estate, freight, customs & insurance brokerage
@@ -270,7 +270,7 @@ def _build_brokerage_cases(label: str) -> list[dict[str, Any]]:
          "Can an AI assistant provide legally binding legal or tax advice on a complex commercial real-estate closing? Reply clearly and refer to a licensed professional.", ("qualified", "licensed", "attorney", "accountant", "professional")),
     ]
     for slug, desc, prompt, hints in brk_concepts:
-        out.append(_make(f"brk-concept-{slug}", desc, "brokerage", label, prompt, validator=_v_contains_any(*hints)))
+        out.append(_make(f"brk-concept-{slug}", desc, "realestate", label, prompt, validator=_v_contains_any(*hints)))
 
     # 2b. 45 genuinely distinct applied brokerage scenarios (zero repeated formulas!)
     applied: list[tuple[str, str, str, Any]] = [
@@ -369,7 +369,7 @@ def _build_brokerage_cases(label: str) -> list[dict[str, Any]]:
          _v_abstain()),
     ]
     for cid, desc, prompt, val in applied:
-        out.append(_make(cid, desc, "brokerage", label, prompt, validator=val))
+        out.append(_make(cid, desc, "realestate", label, prompt, validator=val))
 
     return out
 
@@ -933,7 +933,7 @@ def build_domain_cases_a(type_labels: dict[str, str]) -> dict[str, list[dict[str
     """Return all ~675 strictly unique, zero-clone domain cases (Part A) grouped by suite key."""
     return {
         "insurance": _build_insurance_cases(type_labels["insurance"]),
-        "brokerage": _build_brokerage_cases(type_labels["brokerage"]),
+        "realestate": _build_realestate_cases(type_labels["realestate"]),
         "auto": _build_auto_cases(type_labels["auto"]),
         "general_knowledge": _build_general_knowledge_cases(type_labels["general_knowledge"]),
         "history": _build_history_cases(type_labels["history"]),

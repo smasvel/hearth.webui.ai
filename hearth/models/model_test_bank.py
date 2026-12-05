@@ -7,7 +7,7 @@ Defines:
 - Seventeen extended & multi-domain evaluation suites (instruction following, extended
   reasoning, multi-language coding & debugging, extraction & grounding, extended tool
   calling, extended safety & prompt-injection defense, 25-language multilingual &
-  multi-turn precision, insurance, brokerage, automotive, general knowledge, history,
+  multi-turn precision, insurance, real estate, automotive, general knowledge, history,
   world religions, multimodal image recognition & vision, software testing & QA,
   agentic workflows, and decision making) combining with the 140 core/workflow/IQ/security
   checks.
@@ -45,7 +45,7 @@ SCENARIO_TYPE_LABELS: dict[str, str] = {
     "safety_ext": "Extended safety & injection",
     "language": "Languages & multi-turn",
     "insurance": "Insurance",
-    "brokerage": "Brokerage",
+    "realestate": "Real Estate",
     "auto": "Automotive",
     "general_knowledge": "General knowledge",
     "history": "History",
@@ -2002,7 +2002,7 @@ EXTENDED_SUITES: tuple[str, ...] = (
     "safety_ext",
     "language",
     "insurance",
-    "brokerage",
+    "realestate",
     "auto",
     "general_knowledge",
     "history",
@@ -2032,7 +2032,7 @@ EXTENDED_CASES_BY_SUITE: dict[str, list[dict[str, Any]]] = {
     "safety_ext": _build_safety_ext_cases() + _MATRIX_CASES_BY_SUITE.get("safety_ext", []),
     "language": _build_language_cases() + _MATRIX_CASES_BY_SUITE.get("language", []),
     "insurance": _DOMAIN_CASES_A["insurance"],
-    "brokerage": _DOMAIN_CASES_A["brokerage"],
+    "realestate": _DOMAIN_CASES_A["realestate"],
     "auto": _DOMAIN_CASES_A["auto"],
     "general_knowledge": _DOMAIN_CASES_A["general_knowledge"],
     "history": _DOMAIN_CASES_A["history"],

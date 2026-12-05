@@ -3120,16 +3120,25 @@ h6.msg-heading { font-size: 14px; color: var(--text-dim); text-transform: upperc
 .tests-progress-summary { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,.025); }
 .tests-progress-summary[hidden] { display: none; }
 .tests-progress-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
-.tests-metric-card { display: flex; flex-direction: column; gap: 2px; padding: 8px 11px; border-radius: 8px; border: 1px solid var(--border); background: rgba(0,0,0,.18); }
+.tests-metric-card { display: flex; flex-direction: column; gap: 2px; padding: 8px 11px; border-radius: 8px; border: 1px solid var(--border); background: rgba(0,0,0,.18); text-align: left; font: inherit; cursor: pointer; transition: border-color .15s ease, box-shadow .15s ease, background .15s ease; }
+.tests-metric-card:hover { background: rgba(255,255,255,.06); border-color: rgba(255,255,255,.25); }
+.tests-metric-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tests-metric-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .tests-metric-card[hidden] { display: none; }
 .tests-metric-label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-dim); }
 .tests-metric-value { font-size: 20px; font-weight: 700; color: var(--text); line-height: 1.2; font-variant-numeric: tabular-nums; }
 .tests-metric-card.passed { border-color: rgba(88,199,138,.35); background: rgba(88,199,138,.08); }
 .tests-metric-card.passed .tests-metric-value { color: var(--good); }
+.tests-metric-card.passed.active { border-color: var(--good); box-shadow: 0 0 0 1px var(--good); background: rgba(88,199,138,.16); }
 .tests-metric-card.failed { border-color: rgba(229,100,106,.35); background: rgba(229,100,106,.08); }
 .tests-metric-card.failed .tests-metric-value { color: var(--danger); }
+.tests-metric-card.failed.active { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); background: rgba(229,100,106,.18); }
 .tests-metric-card.blocked { border-color: rgba(224,176,77,.35); background: rgba(224,176,77,.08); }
 .tests-metric-card.blocked .tests-metric-value { color: var(--warn); }
+.tests-metric-card.blocked.active { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); background: rgba(224,176,77,.18); }
+.tests-filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 8px 0 4px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border); background: rgba(255,255,255,.03); }
+.tests-filter-bar[hidden] { display: none; }
+.tests-filter-bar .hint { margin: 0; font-size: 13px; }
 .tests-progress-bar-row { display: flex; align-items: center; gap: 10px; }
 .tests-progress-track { flex: 1; height: 9px; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; display: flex; }
 .tests-progress-fill { height: 100%; transition: width .25s ease; }
@@ -3154,7 +3163,7 @@ h6.msg-heading { font-size: 14px; color: var(--text-dim); text-transform: upperc
 .scenario-type-badge.type-safety_ext { border-color: rgba(239,154,154,.45); background: rgba(239,154,154,.13); color: #ffb3b3; }
 .scenario-type-badge.type-language { border-color: rgba(179,157,219,.45); background: rgba(179,157,219,.13); color: #cfc0f2; }
 .scenario-type-badge.type-insurance { border-color: rgba(100,181,246,.45); background: rgba(100,181,246,.13); color: #90caf9; }
-.scenario-type-badge.type-brokerage { border-color: rgba(255,213,79,.45); background: rgba(255,213,79,.13); color: #ffe082; }
+.scenario-type-badge.type-realestate { border-color: rgba(255,213,79,.45); background: rgba(255,213,79,.13); color: #ffe082; }
 .scenario-type-badge.type-auto { border-color: rgba(255,138,101,.45); background: rgba(255,138,101,.13); color: #ffab91; }
 .scenario-type-badge.type-general_knowledge { border-color: rgba(77,208,225,.45); background: rgba(77,208,225,.13); color: #80deea; }
 .scenario-type-badge.type-history { border-color: rgba(188,170,164,.45); background: rgba(188,170,164,.14); color: #d7ccc8; }

@@ -56,7 +56,7 @@
           <button type="button" class="console-tab" role="tab" id="suite-safety-ext-tab" aria-selected="false" aria-controls="model-tests" data-suite="safety_ext">Extended safety &amp; injection</button>
           <button type="button" class="console-tab" role="tab" id="suite-language-tab" aria-selected="false" aria-controls="model-tests" data-suite="language">Languages &amp; multi-turn</button>
           <button type="button" class="console-tab" role="tab" id="suite-insurance-tab" aria-selected="false" aria-controls="model-tests" data-suite="insurance">Insurance</button>
-          <button type="button" class="console-tab" role="tab" id="suite-brokerage-tab" aria-selected="false" aria-controls="model-tests" data-suite="brokerage">Brokerage</button>
+          <button type="button" class="console-tab" role="tab" id="suite-realestate-tab" aria-selected="false" aria-controls="model-tests" data-suite="realestate">Real Estate</button>
           <button type="button" class="console-tab" role="tab" id="suite-auto-tab" aria-selected="false" aria-controls="model-tests" data-suite="auto">Automotive</button>
           <button type="button" class="console-tab" role="tab" id="suite-general-knowledge-tab" aria-selected="false" aria-controls="model-tests" data-suite="general_knowledge">General knowledge</button>
           <button type="button" class="console-tab" role="tab" id="suite-history-tab" aria-selected="false" aria-controls="model-tests" data-suite="history">History</button>
@@ -69,11 +69,13 @@
         </div>
         <section class="console-card model-test-panel" id="model-tests" aria-labelledby="model-tests-heading">
           <h2 id="model-tests-heading">Test execution progress and results</h2>
-          <p id="suite-description" class="hint">Run the full 2,300+ unique-scenario benchmark across all 23 domains in one report: compatibility checks, OpenCode coding workflows, Model IQ, security probes, instruction formatting, extended reasoning, multi-language coding &amp; debugging, extraction &amp; grounding, extended tool calling, extended safety, 25 world languages, insurance, brokerage, automotive, general knowledge, history, world religions, image recognition &amp; vision, software testing &amp; QA, agentic workflows, and decision making. Question answers and tool results are simulated; no generated tools or actions execute.</p>
+          <p id="suite-description" class="hint">Run the full 2,300+ unique-scenario benchmark across all 23 domains in one report: compatibility checks, OpenCode coding workflows, Model IQ, security probes, instruction formatting, extended reasoning, multi-language coding &amp; debugging, extraction &amp; grounding, extended tool calling, extended safety, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, image recognition &amp; vision, software testing &amp; QA, agentic workflows, and decision making. Question answers and tool results are simulated; no generated tools or actions execute.</p>
           <div class="model-test-controls">
             <label id="auto-repair-control"><input id="tests-auto-repair" type="checkbox" /> Automatically try verified compatibility repairs (optional)</label>
             <label>Model to test <select id="tests-model" class="panel-input" aria-label="Model to test"><option value="">Loading installed models…</option></select></label>
             <button id="tests-run" type="button" class="panel-btn">Run tests for selected model</button>
+            <button id="tests-resume" type="button" class="panel-btn" disabled>Resume selected run</button>
+            <button id="tests-pause" type="button" class="panel-btn" disabled>Pause after current request</button>
             <button id="tests-cancel" type="button" class="panel-btn" disabled>Cancel after current request</button>
             <label>Reports <select id="tests-history" class="panel-input" aria-label="Reports to view, download, or delete"></select></label>
             <a id="tests-download" class="panel-btn" hidden>Download report</a>
@@ -88,11 +90,11 @@
           <p id="tests-status" role="status" aria-live="polite">Choose a model to run its tests. Test Model on a model card runs that model with automatic repair off.</p>
           <div id="tests-progress-summary" class="tests-progress-summary" aria-label="Test execution progress" hidden>
             <div class="tests-progress-metrics">
-              <div class="tests-metric-card"><span class="tests-metric-label">Total tests</span><strong id="tests-metric-total" class="tests-metric-value">0</strong></div>
-              <div class="tests-metric-card"><span class="tests-metric-label">Completed</span><strong id="tests-metric-completed" class="tests-metric-value">0</strong></div>
-              <div class="tests-metric-card passed"><span class="tests-metric-label">Passed</span><strong id="tests-metric-passed" class="tests-metric-value">0</strong></div>
-              <div class="tests-metric-card failed"><span class="tests-metric-label">Failed</span><strong id="tests-metric-failed" class="tests-metric-value">0</strong></div>
-              <div id="tests-metric-blocked-wrap" class="tests-metric-card blocked" hidden><span class="tests-metric-label">Blocked</span><strong id="tests-metric-blocked" class="tests-metric-value">0</strong></div>
+              <button type="button" class="tests-metric-card active" data-result-filter="all" aria-pressed="true" title="Show all test results"><span class="tests-metric-label">Total tests</span><strong id="tests-metric-total" class="tests-metric-value">0</strong></button>
+              <button type="button" class="tests-metric-card" data-result-filter="all" aria-pressed="false" title="Show all completed test results"><span class="tests-metric-label">Completed</span><strong id="tests-metric-completed" class="tests-metric-value">0</strong></button>
+              <button type="button" class="tests-metric-card passed" data-result-filter="passed" aria-pressed="false" title="Filter to passed test results"><span class="tests-metric-label">Passed</span><strong id="tests-metric-passed" class="tests-metric-value">0</strong></button>
+              <button type="button" class="tests-metric-card failed" data-result-filter="failed" aria-pressed="false" title="Filter to failed test results"><span class="tests-metric-label">Failed</span><strong id="tests-metric-failed" class="tests-metric-value">0</strong></button>
+              <button type="button" id="tests-metric-blocked-wrap" class="tests-metric-card blocked" data-result-filter="blocked" aria-pressed="false" title="Filter to blocked test results" hidden><span class="tests-metric-label">Blocked</span><strong id="tests-metric-blocked" class="tests-metric-value">0</strong></button>
             </div>
             <div class="tests-progress-bar-row">
               <div id="tests-progress-track" class="tests-progress-track" role="progressbar" aria-label="Completed tests" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -102,6 +104,10 @@
               </div>
               <span id="tests-progress-pct" class="tests-progress-pct">0%</span>
             </div>
+          </div>
+          <div id="tests-filter-bar" class="tests-filter-bar" hidden>
+            <span id="tests-filter-label" class="hint"></span>
+            <button id="tests-filter-clear" type="button" class="panel-btn secondary">Show all results</button>
           </div>
           <div id="tests-repairs" class="hint"></div>
           <div class="model-test-results" role="region" aria-label="Model test results" tabindex="0"><table id="tests-table" aria-label="Model test results" hidden>

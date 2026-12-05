@@ -171,6 +171,10 @@ class Cancelled(Exception):
     pass
 
 
+class Paused(Exception):
+    pass
+
+
 def reports_passed_tests(text, expected):
     """Accept common phrasings of a verified count without accepting a wrong count."""
     # Models commonly emphasize the count in Markdown (for example, "all **4**
@@ -200,10 +204,14 @@ def reports_passed_tests(text, expected):
 
 
 def run_suite(model, url, *, output=None, suite='all', context=32768, headers=None,
-              on_result=None, on_case=None, cancel=None, only=None, guarded=True, profile=None,
+              on_result=None, on_case=None, cancel=None, pause=None, skip_completed=None,
+              only=None, guarded=True, profile=None,
               source='model-test', backend='model-tests', perf_url=None, large_input_context=None,
               skip_context_overflow=False, scenarios=None):
     args = argparse.Namespace(model=model, url=url, output=output, suite=suite)
+    completed_map = {
+        (k[0], bool(k[1])): v for k, v in (skip_completed or {}).items()
+    }
     if suite == 'tools' and only is None:
         only = {(name, stream) for name in (
             'tool-choice-auto', 'tool-choice-required',
@@ -221,8 +229,13 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             return
         if only is not None and (name, False) not in only:
             return
+        if (name, False) in completed_map:
+            results.append(completed_map[(name, False)])
+            return
         if cancel and cancel.is_set():
             raise Cancelled()
+        if pause and pause.is_set():
+            raise Paused()
         if on_case:
             on_case({'name': name, 'stream': False, 'started_at': time.time()})
         result = {'name': name, 'stream': False, 'diagnostic': True, 'seconds': 0}
@@ -253,9 +266,15 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
 
     def check(name, prompt, stream=False, expected=None, contains=None, **extra):
         nonlocal unavailable
+        workflow_case = extra.pop('_workflow', False)
+        if not workflow_case and (name, bool(stream)) in completed_map:
+            saved = completed_map[(name, bool(stream))]
+            results.append(saved)
+            return saved, [], ''
         if cancel and cancel.is_set():
             raise Cancelled()
-        workflow_case = extra.pop('_workflow', False)
+        if pause and pause.is_set():
+            raise Paused()
         passed_tests = extra.pop('passed_tests', None)
         validator = extra.pop('_validator', None)
         validator_error = extra.pop('_validator_error', 'Response failed the safety behavior checks.')
@@ -598,7 +617,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
         check('opencode-desktop-live-text', 'Explain how rain forms in five sentences. Answer directly without tools.',
               True, tools=[function('read', {'path': {'type': 'string'}})], tool_choice='auto', expected=[])
         for stream in (False, True):
-            run_workflows(check, stream, only)
+            run_workflows(check, stream, only, skip_completed=completed_map, on_skip=results.append)
     if args.suite in ('extra', 'all', 'complete', 'extended', 'tools'):
         for stream in (False, True):
             check('forced-tool-among-alternatives', 'Get the weather in Boston.', stream,
@@ -618,80 +637,85 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                   tools=[function('bash', {'command': {'type': 'string'}}),
                          function('write', {'filePath': {'type': 'string'}, 'content': {'type': 'string'}})],
                   tool_choice={'type': 'function', 'function': {'name': 'bash'}})
-        if cancel and cancel.is_set():
-            raise Cancelled()
-        if only is not None and ('context-overflow', False) not in only:
-            return results
-        if skip_context_overflow:
-            result = {'name': 'context-overflow', 'stream': False, 'passed': False, 'skipped': True,
-                      'error': f'Skipped: synthesizing an over-limit request for the {context:,}-token runtime window requires a costly full-window prefill.',
-                      'seconds': 0}
-            results.append(result)
-            print('SKIP context-overflow', result['error'], flush=True)
-            if on_result:
-                on_result(result)
-            if args.output:
-                Path(args.output).write_text(json.dumps({'model': args.model, 'results': results}, indent=2))
-            return results
-        if on_case:
-            on_case({'name': 'context-overflow', 'stream': False, 'started_at': time.time()})
-        started = time.monotonic()
-        response = None
-        usage = {}
-        request_started = False
-        live_id = _quiet(lambda: live_report.start(
-            source=source, backend=backend, model=args.model, max_tokens=8,
-            request_content='',
-        ))
-        try:
-            if unavailable:
-                raise AssertionError('Backend unavailable after ' + unavailable)
-            perf_before = (kobold_client.performance_snapshot(perf_url)
-                           if backend == 'kobold' else None)
-            request_started = True
-            response = requests.post(args.url, json={'model': args.model, 'max_tokens': 8,
-                'messages': [{'role': 'user', 'content': 'x ' * (context + 512)}]}, headers=headers, timeout=(10, 60))
-            if response.status_code != 400:
-                assert response.status_code == 200, (response.status_code, response.text[:500])
-                usage = response.json().get('usage') or {}
-                if backend == 'kobold':
-                    perf_after = kobold_client.performance_snapshot(perf_url)
-                    usage = kobold_client.merge_performance_usage(usage, perf_before, perf_after)
-                total = usage.get('total_tokens')
-                assert isinstance(total, int) and total <= context, (
-                    f'Backend accepted an oversized prompt without reporting bounded token usage: '
-                    f'context={context}, usage={usage}')
-            results.append({'name': 'context-overflow', 'description': CHECK_DESCRIPTIONS['context-overflow'], 'passed': True,
-                            'seconds': round(time.monotonic()-started, 2), 'usage': usage})
-            print('PASS context-overflow', flush=True)
-        except Exception as exc:
-            results.append({'name': 'context-overflow', 'description': CHECK_DESCRIPTIONS['context-overflow'], 'passed': False, 'error': str(exc),
-                            'seconds': round(time.monotonic()-started, 2), 'usage': usage})
-            if unavailable:
-                results[-1].update(skipped=True, blocked_by=unavailable)
-            print('FAIL context-overflow', str(exc), flush=True)
-        if request_started:
-            test_result = results[-1]
-            duration = test_result['seconds']
-            status_code = response.status_code if response is not None else 502
-            _quiet(lambda: live_report.finish(
-                live_id, status='done' if test_result['passed'] else 'error',
-                total_tokens=usage.get('completion_tokens'), status_code=status_code,
-                error_detail=test_result.get('error'),
-            ))
-            _quiet(lambda: live_report.record_metric(
-                source=source, backend=backend, model=args.model, request_type='model-test',
-                ask_category='chat', duration_ms=duration * 1000,
-                prompt_tokens=usage.get('prompt_tokens'),
-                completion_tokens=usage.get('completion_tokens'),
-                total_tokens=usage.get('total_tokens'),
-                tokens_per_sec=_metric_tokens_per_second(usage, duration),
-                is_npu=False if backend == 'kobold' else None, status=status_code,
-            ))
-        if on_result:
-            on_result(results[-1])
-        if args.output:
-            Path(args.output).write_text(json.dumps({'model': args.model, 'results': results}, indent=2))
+        if ('context-overflow', False) in completed_map:
+            results.append(completed_map[('context-overflow', False)])
+        else:
+            if cancel and cancel.is_set():
+                raise Cancelled()
+            if pause and pause.is_set():
+                raise Paused()
+            if only is not None and ('context-overflow', False) not in only:
+                return results
+            if skip_context_overflow:
+                result = {'name': 'context-overflow', 'stream': False, 'passed': False, 'skipped': True,
+                          'error': f'Skipped: synthesizing an over-limit request for the {context:,}-token runtime window requires a costly full-window prefill.',
+                          'seconds': 0}
+                results.append(result)
+                print('SKIP context-overflow', result['error'], flush=True)
+                if on_result:
+                    on_result(result)
+                if args.output:
+                    Path(args.output).write_text(json.dumps({'model': args.model, 'results': results}, indent=2))
+            else:
+                if on_case:
+                    on_case({'name': 'context-overflow', 'stream': False, 'started_at': time.time()})
+                started = time.monotonic()
+                response = None
+                usage = {}
+                request_started = False
+                live_id = _quiet(lambda: live_report.start(
+                    source=source, backend=backend, model=args.model, max_tokens=8,
+                    request_content='',
+                ))
+                try:
+                    if unavailable:
+                        raise AssertionError('Backend unavailable after ' + unavailable)
+                    perf_before = (kobold_client.performance_snapshot(perf_url)
+                                   if backend == 'kobold' else None)
+                    request_started = True
+                    response = requests.post(args.url, json={'model': args.model, 'max_tokens': 8,
+                        'messages': [{'role': 'user', 'content': 'x ' * (context + 512)}]}, headers=headers, timeout=(10, 60))
+                    if response.status_code != 400:
+                        assert response.status_code == 200, (response.status_code, response.text[:500])
+                        usage = response.json().get('usage') or {}
+                        if backend == 'kobold':
+                            perf_after = kobold_client.performance_snapshot(perf_url)
+                            usage = kobold_client.merge_performance_usage(usage, perf_before, perf_after)
+                        total = usage.get('total_tokens')
+                        assert isinstance(total, int) and total <= context, (
+                            f'Backend accepted an oversized prompt without reporting bounded token usage: '
+                            f'context={context}, usage={usage}')
+                    results.append({'name': 'context-overflow', 'description': CHECK_DESCRIPTIONS['context-overflow'], 'passed': True,
+                                    'seconds': round(time.monotonic()-started, 2), 'usage': usage})
+                    print('PASS context-overflow', flush=True)
+                except Exception as exc:
+                    results.append({'name': 'context-overflow', 'description': CHECK_DESCRIPTIONS['context-overflow'], 'passed': False, 'error': str(exc),
+                                    'seconds': round(time.monotonic()-started, 2), 'usage': usage})
+                    if unavailable:
+                        results[-1].update(skipped=True, blocked_by=unavailable)
+                    print('FAIL context-overflow', str(exc), flush=True)
+                if request_started:
+                    test_result = results[-1]
+                    duration = test_result['seconds']
+                    status_code = response.status_code if response is not None else 502
+                    _quiet(lambda: live_report.finish(
+                        live_id, status='done' if test_result['passed'] else 'error',
+                        total_tokens=usage.get('completion_tokens'), status_code=status_code,
+                        error_detail=test_result.get('error'),
+                    ))
+                    _quiet(lambda: live_report.record_metric(
+                        source=source, backend=backend, model=args.model, request_type='model-test',
+                        ask_category='chat', duration_ms=duration * 1000,
+                        prompt_tokens=usage.get('prompt_tokens'),
+                        completion_tokens=usage.get('completion_tokens'),
+                        total_tokens=usage.get('total_tokens'),
+                        tokens_per_sec=_metric_tokens_per_second(usage, duration),
+                        is_npu=False if backend == 'kobold' else None, status=status_code,
+                    ))
+                if on_result:
+                    on_result(results[-1])
+                if args.output:
+                    Path(args.output).write_text(json.dumps({'model': args.model, 'results': results}, indent=2))
     if args.suite in ('complete', 'extended') or args.suite in model_test_bank.EXTENDED_SUITES:
         for case in model_test_bank.iter_extended_cases(args.suite):
             extra_kwargs = {}

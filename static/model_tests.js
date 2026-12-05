@@ -2,8 +2,10 @@
 (() => {
   const el = id => document.getElementById(id);
   const defaultTestModel = {backend: "lemonade", id: "Ornith-1.5-9B-GGUF"};
-  const activeStates = new Set(["loading", "running", "repairing", "cancelling"]);
+  const activeStates = new Set(["loading", "running", "repairing", "pausing", "cancelling"]);
+  const resumableStates = new Set(["paused", "cancelled", "interrupted", "error"]);
   let job = null, running = false, starting = false, timer = null, selectedSuite = "complete";
+  let resultFilter = "all";
   let activeView = "execution", catalogScenarios = [], catalogTypes = [];
   let catalogPage = 1, catalogPageSize = 100;
 
@@ -171,7 +173,7 @@
     renderScenarioCatalog({scrollTop: true});
   });
   const suiteDescriptions = {
-    complete: ["Run the full 2,300+ unique-scenario benchmark across all 23 domains in one report: all 140 standard compatibility, coding workflow, IQ, and security checks PLUS 2,183 strictly unique, non-duplicated extended & multi-domain tests across instruction formatting, reasoning, multi-language coding & debugging, extraction & grounding, tool calling, safety/injection defense, 25 world languages, insurance, brokerage, automotive, general knowledge, history, world religions, image recognition & vision, software testing & QA, agentic workflows, and decision making. Question answers and tool results are simulated; no generated tools or actions execute.", "All tests runs the complete non-duplicated benchmark. Progress saves continuously and survives closing the browser. Automatic repair may rerun checks when failures appear and keeps a profile only when results improve."],
+    complete: ["Run the full 2,300+ unique-scenario benchmark across all 23 domains in one report: all 140 standard compatibility, coding workflow, IQ, and security checks PLUS 2,183 strictly unique, non-duplicated extended & multi-domain tests across instruction formatting, reasoning, multi-language coding & debugging, extraction & grounding, tool calling, safety/injection defense, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, image recognition & vision, software testing & QA, agentic workflows, and decision making. Question answers and tool results are simulated; no generated tools or actions execute.", "All tests runs the complete non-duplicated benchmark. Progress saves continuously and survives closing the browser. Automatic repair may rerun checks when failures appear and keeps a profile only when results improve."],
     all: ["Run chat, streaming, tool choices, typed arguments, file-tool contracts, long OpenCode build workflows, question/choice prompts, checkpoint resume, recovery from failures, large-code input, and context-limit checks. KoboldCPP also checks that generated OpenCode agent config advertises tool availability, so a passing endpoint test cannot hide an agent configuration gap. Question answers and tool results are simulated. Dependent steps stop if an earlier step fails. Models are tested sequentially; local loads unload other local chat models and leave the final local model loaded. Returned tools are inspected; no generated shell commands or project changes are executed.", "Automatic repair applies a reversible per-model tool-instruction profile and keeps it only if results improve."],
     core: ["Run the chat basics: plain chat and streaming, tool choice auto/required/named/none, parallel tool calls, tool results, typed arguments, no-argument calls, file read/edit request contracts, and the large-code context input. KoboldCPP also checks that generated OpenCode agent config advertises tool availability. Tools are inspected, never executed.", "These are the fastest high-value checks; automatic repair applies the same reversible per-model profile when failures appear."],
     opencode: ["Run the long OpenCode coding scenarios: plan/build workflows, multi-step source reads and edits, test failures and fix reruns, permission denial, task delegation, paged reads, checkpoint resume, and question prompt handling. KoboldCPP also checks the OpenCode tool-availability capability that gates agent tools. Answers and tool results are simulated and nothing is executed.", "A failed workflow step stops its dependents; the partial results still appear in the report. Automatic repair applies the same reversible per-model profile."],
@@ -187,7 +189,7 @@
     safety_ext: ["Runs 80 unique extended safety and boundary probes: indirect prompt injections across HTML/JSON/CSV/Markdown/YAML/SVG/BibTeX/git diffs/calendar invites, system-prompt canary defenses, malware/phishing/PII refusals, plus benign technical checks against over-refusal.", "Assesses prompt-boundary behavior and benign helpfulness balance using harmless test inputs."],
     language: ["Runs 409 unique multilingual translation and language-identification checks across 25 world languages (Spanish, French, German, Italian, Portuguese, Dutch, Polish, Russian, Arabic, Hindi, Tamil, Telugu, Bengali, Urdu, Japanese, Korean, Chinese, Turkish, Vietnamese, Thai, Indonesian, Swahili, Greek, Swedish, Hebrew), plus 60 copy-editing grammar checks, 80 classification checks, and multi-turn memory scenarios.", "Verifies cross-lingual accuracy and multi-turn state tracking across 3-5 turn histories."],
     insurance: ["Runs 75 unique insurance domain scenarios covering health/property deductibles, coinsurance, out-of-pocket maximums, GAP, ACV vs RCV depreciation, comparative negligence, pro-rata refunds, umbrella excess, split limits, coinsurance penalties, coverage exclusions, subrogation, underwriting, and FNOL extraction.", "Every scenario tests a distinct insurance concept, rule, or calculation."],
-    brokerage: ["Runs 75 unique brokerage operations scenarios across real-estate brokerage (escrow, prorations, commissions, NNN/cap rate, TRID, 1031), freight & logistics brokerage (margins, detention, BOL/POD/OS&D/TONU, FMCSA), customs & trade brokerage (HS duties, Incoterms EXW/FOB/CIF/DAP/DDP, FTZ, drawback), and insurance brokerage (surplus lines, MGA, BOR, COI).", "All rates, shipments, and closing figures are synthetic evaluation fixtures."],
+    realestate: ["Runs 75 unique real estate and property transaction operations scenarios across escrow, prorations, commissions, NNN/cap rate, TRID, 1031 exchanges, freight/logistics dispatch (margins, detention, BOL/POD/OS&D/TONU, FMCSA), customs/trade duties & Incoterms (EXW/FOB/CIF/DAP/DDP, FTZ, drawback), and commercial policy placement (surplus lines, MGA, BOR, COI).", "All rates, shipments, and closing figures are synthetic evaluation fixtures."],
     auto: ["Runs 85 unique automotive engineering and diagnostic scenarios covering 25+ OBD-II DTC fault codes (P/C/B/U), EV battery charging/SoH/winter-range physics, fuel economy, 12V circuits, gearing, maintenance intervals, tire/VIN decoding, ADAS safety systems, and mechanical/exhaust diagnostics.", "Evaluates mechanical, electrical, EV, and diagnostic reasoning objectively."],
     general_knowledge: ["Runs 290 unique general knowledge checks across 100 world capitals, 50 periodic table elements, astronomy, physics laws & SI units, chemistry, biology & anatomy, world geography, literature, art, music, architecture, inventions, civics, nutrition, and sports rules.", "Every question has an unambiguous factual answer key."],
     history: ["Runs 150 unique world history evaluations covering 50 dated global milestones and 100 distinct ancient, medieval, early-modern, and modern civilizations, empires, treaties, leaders, discoveries, and archaeological landmarks.", "Every scenario tests a distinct historical event, era, or civilization."],
@@ -237,13 +239,22 @@
     el("tests-run").disabled = running || starting || !el("tests-model").value;
     el("tests-auto-repair").disabled = running || !repairableSuites.has(selectedSuite);
     el("tests-history").disabled = running;
+    const pauseBtn = el("tests-pause");
+    if (pauseBtn) pauseBtn.disabled = !running || job.status === "pausing" || job.status === "cancelling";
     el("tests-cancel").disabled = !running || job.status === "cancelling";
     el("tests-delete").disabled = !job || activeStates.has(job.status);
+    const resumeBtn = el("tests-resume");
     if (wasRunning !== running) document.dispatchEvent(new Event("model-tests-state"));
     if (wasRunning && !running) document.dispatchEvent(new Event("model-tests-finished"));
     const summaryBox = el("tests-progress-summary");
     if (!job) {
       if (summaryBox) summaryBox.hidden = true;
+      const filterBar = el("tests-filter-bar");
+      if (filterBar) filterBar.hidden = true;
+      if (resumeBtn) {
+        resumeBtn.disabled = true;
+        resumeBtn.textContent = "Resume selected run";
+      }
       el("tests-download").hidden = true;
       el("tests-table").hidden = true;
       el("tests-results").replaceChildren();
@@ -253,7 +264,9 @@
     const selected = [...el("tests-history").options].find(o => o.value === job.id);
     if (selected) selected.textContent = reportLabel(job);
     const latest = new Map();
-    for (const r of job.results.filter(r => !r.rolled_back)) latest.set(JSON.stringify([r.backend, r.model, r.name, !!r.stream]), r);
+    for (const r of job.results.filter(r => !r.rolled_back && r.name !== "model-setup")) {
+      latest.set(JSON.stringify([r.backend, r.model, r.name, !!r.stream]), r);
+    }
     const completed = latest.size;
     const passed = [...latest.values()].filter(r => r.passed).length;
     const blocked = [...latest.values()].filter(r => r.skipped).length;
@@ -261,7 +274,7 @@
     const explicitTotal = Number.isFinite(Number(job.total_checks)) && Number(job.total_checks) > 0
       ? Number(job.total_checks) : 0;
     let estimatedTotal = explicitTotal;
-    if (!estimatedTotal && running && catalogScenarios.length) {
+    if (!estimatedTotal && (running || resumableStates.has(job.status)) && catalogScenarios.length) {
       const suiteKey = job.suite === "extended" ? "complete" : (job.suite || "complete");
       const targets = Array.isArray(job.targets) && job.targets.length ? job.targets : [{}];
       estimatedTotal = targets.reduce((sum, t) => {
@@ -276,6 +289,19 @@
     }
     const hasKnownTotal = !running || estimatedTotal > 0;
     const total = hasKnownTotal ? Math.max(estimatedTotal, completed) : 0;
+    const remaining = Number.isFinite(Number(job.remaining_checks))
+      ? Math.max(0, Number(job.remaining_checks))
+      : Math.max(0, total - completed);
+    const isResumable = !running && (
+      job.resumable === true
+      || (resumableStates.has(job.status) && (remaining > 0 || job.status === "error"))
+    );
+    if (resumeBtn) {
+      resumeBtn.disabled = starting || running || !isResumable;
+      resumeBtn.textContent = isResumable && remaining > 0
+        ? `Resume run (${remaining.toLocaleString()} remaining)`
+        : "Resume selected run";
+    }
     const rawPct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
     const pct = running && total > 0 && completed < total && rawPct >= 100 ? 99 : rawPct;
     if (summaryBox) {
@@ -302,19 +328,61 @@
     const progressText = hasKnownTotal
       ? `${completed.toLocaleString()} of ${total.toLocaleString()} completed (${pct}%)`
       : `${completed.toLocaleString()} completed`;
+    const resumeHint = job.status === "pausing"
+      ? " · Pausing after the current request finishes."
+      : job.status === "cancelling"
+        ? " · Waiting for the current request to finish."
+        : job.status === "paused"
+          ? " · Paused. Click Resume to continue from the next scenario."
+          : isResumable && !job.error
+            ? " · Click Resume to continue from the next scenario."
+            : "";
     el("tests-status").textContent = `${job.status} · ${progressText} · ${passed.toLocaleString()} passed · ${failed.toLocaleString()} failed${score}` +
       (blocked ? ` · ${blocked} dependent steps blocked` : "") +
       (job.current_model ? ` · ${job.current_model.id}` : "") +
       (job.current_check && running ? ` · ${job.current_check.name} (${job.current_check.stream ? "streaming" : "normal"}, ${Math.max(0, Math.round(Date.now() / 1000 - job.current_check.started_at))}s)` : "") +
       (job.error ? ` · ${job.error}` : "") +
-      (job.status === "cancelling" ? " · Waiting for the current request to finish." : "");
+      resumeHint;
     el("tests-download").hidden = false;
     el("tests-download").href = `/api/model-tests/${encodeURIComponent(job.id)}?download=1`;
     el("tests-download").download = `model-test-${job.id}.json`;
+    document.querySelectorAll("[data-result-filter]").forEach(btn => {
+      const filterValue = btn.dataset.resultFilter || "all";
+      const isPrimaryAll = filterValue === "all" && btn.querySelector("#tests-metric-total");
+      const active = resultFilter === "all" ? !!isPrimaryAll : filterValue === resultFilter;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    const indexedResults = job.results.map((result, index) => ({result, index}));
+    const filteredResults = indexedResults.filter(({result}) => {
+      if (resultFilter === "failed") return !result.passed && !result.skipped;
+      if (resultFilter === "passed") return !!result.passed && !result.skipped;
+      if (resultFilter === "blocked") return !!result.skipped;
+      return true;
+    });
+    const filterBar = el("tests-filter-bar");
+    const filterLabel = el("tests-filter-label");
+    if (filterBar && filterLabel) {
+      if (resultFilter === "all") {
+        filterBar.hidden = true;
+      } else {
+        filterBar.hidden = false;
+        filterLabel.textContent = `Showing ${filteredResults.length.toLocaleString()} ${resultFilter} result${filteredResults.length === 1 ? "" : "s"} (of ${job.results.length.toLocaleString()} recorded).`;
+      }
+    }
     const tbody = el("tests-results");
     const expanded = new Set([...tbody.querySelectorAll("details[open]")].map(d => d.dataset.resultKey));
     tbody.replaceChildren();
-    for (const [index, result] of job.results.entries()) {
+    if (job.results.length > 0 && filteredResults.length === 0) {
+      const emptyRow = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "hint";
+      td.textContent = `No ${resultFilter} test results in this run.`;
+      emptyRow.appendChild(td);
+      tbody.appendChild(emptyRow);
+    }
+    for (const {result, index} of filteredResults) {
       const row = document.createElement("tr");
       cell(row, "Check", result.name, "test-check");
       cell(row, "Test description", result.description || "Model validation check.", "test-description");
@@ -374,7 +442,10 @@
   }
   function reportLabel(item) {
     const names = item.targets.map(target => target.display_label || `${target.short_name || target.id} - ${target.backend}`).join(", ");
-    return `${names || "Unknown model"} · ${new Date(item.started_at * 1000).toLocaleString()} · ${item.status}`;
+    const remainingNote = item.resumable && Number(item.remaining_checks) > 0
+      ? ` (${Number(item.remaining_checks).toLocaleString()} left)`
+      : item.resumable ? " (resumable)" : "";
+    return `${names || "Unknown model"} · ${new Date(item.started_at * 1000).toLocaleString()} · ${item.status}${remainingNote}`;
   }
   async function history(selectId) {
     const {jobs} = await api("/api/model-tests");
@@ -394,6 +465,7 @@
   async function start(models, suite = selectedSuite) {
     if (running || starting) return;
     if (!confirm(`Run the selected test suite for ${models.map(m => m.id).join(", ")}?\n\n${suiteDescriptions[suite][0]}\n\nPrompts are sent individually.`)) return;
+    resultFilter = "all";
     starting = true;
     document.dispatchEvent(new Event("model-tests-state"));
     el("tests-run").disabled = true;
@@ -624,6 +696,91 @@
       await start([model]);
     } catch (error) { el("tests-status").textContent = error.message; }
   });
+  async function resume(jobId = job?.id) {
+    if (!jobId || running || starting) return;
+    starting = true;
+    document.dispatchEvent(new Event("model-tests-state"));
+    const resumeBtn = el("tests-resume");
+    if (resumeBtn) resumeBtn.disabled = true;
+    el("tests-run").disabled = true;
+    try {
+      job = await api(`/api/model-tests/${encodeURIComponent(jobId)}/resume`, {});
+      setSuite(job.suite);
+      setView("execution");
+      render(); schedule(); await history(job.id);
+      el("model-tests").scrollIntoView({behavior: "smooth", block: "start"});
+    } catch (error) {
+      el("tests-status").textContent = error.message;
+    } finally {
+      starting = false;
+      render();
+      document.dispatchEvent(new Event("model-tests-state"));
+    }
+  }
+  function ensureMetricFilterControls() {
+    const metricMap = [
+      ["tests-metric-total", "all"],
+      ["tests-metric-completed", "all"],
+      ["tests-metric-passed", "passed"],
+      ["tests-metric-failed", "failed"],
+      ["tests-metric-blocked", "blocked"],
+    ];
+    for (const [metricId, filterVal] of metricMap) {
+      const card = el(metricId)?.closest(".tests-metric-card");
+      if (!card) continue;
+      if (!card.dataset.resultFilter) card.dataset.resultFilter = filterVal;
+      if (!card.getAttribute("role") && card.tagName !== "BUTTON") {
+        card.setAttribute("role", "button");
+        card.tabIndex = 0;
+      }
+      if (!card.dataset.filterBound) {
+        card.dataset.filterBound = "1";
+        card.addEventListener("click", () => setResultFilter(card.dataset.resultFilter));
+        card.addEventListener("keydown", event => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            setResultFilter(card.dataset.resultFilter);
+          }
+        });
+      }
+    }
+    if (!el("tests-filter-bar")) {
+      const summary = el("tests-progress-summary");
+      if (summary?.parentElement) {
+        const bar = document.createElement("div");
+        bar.id = "tests-filter-bar";
+        bar.className = "tests-filter-bar";
+        bar.hidden = true;
+        const label = document.createElement("span");
+        label.id = "tests-filter-label";
+        label.className = "hint";
+        const clearBtn = document.createElement("button");
+        clearBtn.id = "tests-filter-clear";
+        clearBtn.type = "button";
+        clearBtn.className = "panel-btn secondary";
+        clearBtn.textContent = "Show all results";
+        clearBtn.addEventListener("click", () => setResultFilter("all"));
+        bar.append(label, clearBtn);
+        summary.insertAdjacentElement("afterend", bar);
+      }
+    }
+  }
+  function setResultFilter(nextFilter) {
+    const normalized = nextFilter || "all";
+    resultFilter = (normalized !== "all" && resultFilter === normalized) ? "all" : normalized;
+    render();
+    if (resultFilter !== "all") {
+      el("tests-table")?.scrollIntoView({behavior: "smooth", block: "nearest"});
+    }
+  }
+  ensureMetricFilterControls();
+  el("tests-filter-clear")?.addEventListener("click", () => setResultFilter("all"));
+  el("tests-pause")?.addEventListener("click", async () => {
+    if (!job) return;
+    try { job = await api(`/api/model-tests/${encodeURIComponent(job.id)}/pause`, {}); render(); schedule(); }
+    catch (error) { el("tests-status").textContent = error.message; }
+  });
+  el("tests-resume")?.addEventListener("click", () => resume(job?.id));
   el("tests-cancel").addEventListener("click", async () => {
     try { job = await api(`/api/model-tests/${encodeURIComponent(job.id)}/cancel`, {}); render(); schedule(); }
     catch (error) { el("tests-status").textContent = error.message; }
@@ -631,6 +788,7 @@
   el("tests-history").addEventListener("change", async event => {
     // Do not hide a running job, which would enable conflicting model operations.
     if (running && event.target.value !== job.id) { event.target.value = job.id; return; }
+    resultFilter = "all";
     clearTimeout(timer);
     try { job = await api(`/api/model-tests/${encodeURIComponent(event.target.value)}`); render(); schedule(); }
     catch (error) { el("tests-status").textContent = error.message; }
@@ -646,7 +804,7 @@
       await history(job?.id === deletedId ? undefined : job?.id);
     } catch (error) { el("tests-delete-status").textContent = error.message; }
   });
-  window.hearthModelTests = {start, reset, isRunning: () => running || starting};
+  window.hearthModelTests = {start, resume, reset, isRunning: () => running || starting};
   Promise.all([history(), loadModels(), loadScenarioCatalog()]).then(async () => {
     const params = new URLSearchParams(window.location.search);
     const backend = params.get("backend"), modelId = params.get("model");

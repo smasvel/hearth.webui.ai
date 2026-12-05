@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import app
 from hearth.models import model_tests
 from hearth.models import model_test_profiles as profiles
-from tools.test_flm_model import Cancelled, decode, run_suite
+from tools.test_flm_model import Cancelled, Paused, decode, run_suite
 
 
 TARGET = {'backend': 'fastflowlm', 'id': 'flm/qwen3-it:4b'}
@@ -530,7 +530,7 @@ class ModelTestAPITests(unittest.TestCase):
             'core', 'tools', 'opencode', 'extra', 'iq', 'security',
             'instruction', 'reasoning_ext', 'coding_ext', 'extraction',
             'tools_ext', 'safety_ext', 'language',
-            'insurance', 'brokerage', 'auto', 'general_knowledge',
+            'insurance', 'realestate', 'auto', 'general_knowledge',
             'history', 'religion', 'vision', 'testing', 'agentic',
             'decision_making', 'custom',
         }.issubset(types))
@@ -865,3 +865,226 @@ class ModelHandoffVerificationTests(unittest.TestCase):
                   '"options":[{"label":"API"}]}]}'}}]
         app._normalize_question_tool_calls(calls, tools, messages)
         self.assertTrue(json.loads(calls[0]['function']['arguments'])['questions'][0]['multiple'])
+
+
+class PauseAndResumeModelTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.directory = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.registry = model_tests.Registry(self.directory)
+        self.values = {}
+        self.stack.enter_context(patch.object(profiles, 'get', side_effect=lambda b, m: self.values.get((b, m))))
+        self.stack.enter_context(patch.object(profiles, 'set_profile', side_effect=lambda b, m, v: self.values.__setitem__((b, m), v)))
+
+    def test_pause_cancel_and_interrupted_runs_resume_from_next_scenario(self):
+        for mode in ('paused', 'cancelled', 'interrupted'):
+            with self.subTest(mode=mode):
+                reg = model_tests.Registry(self.stack.enter_context(tempfile.TemporaryDirectory()))
+                calls_seen = []
+
+                def fake_suite(model, url, **kwargs):
+                    skip = kwargs.get('skip_completed') or {}
+                    calls_seen.append(set(skip.keys()))
+                    all_checks = [
+                        result('number-sequence', True),
+                        result('logic-syllogism', True),
+                        result('analogy', True),
+                    ]
+                    out = []
+                    for item in all_checks:
+                        key = (item['name'], bool(item.get('stream')))
+                        if key in skip:
+                            out.append(skip[key])
+                            continue
+                        if len(calls_seen) == 1 and item['name'] == 'logic-syllogism':
+                            if mode == 'paused':
+                                raise Paused()
+                            if mode == 'cancelled':
+                                raise Cancelled()
+                            raise Paused()
+                        kwargs['on_result'](item)
+                        out.append(item)
+                    return out
+
+                with patch.object(model_tests, 'run_suite', side_effect=fake_suite):
+                    job = reg.start(
+                        [TARGET], False, Mock(),
+                        lambda t: ('http://local/v1/chat/completions', t['id'], {}),
+                        lambda t: 8192, suite='iq', background=False, owner_id='admin',
+                    )
+                if mode == 'interrupted':
+                    raw_path = Path(reg.directory, job['id'] + '.json')
+                    raw = json.loads(raw_path.read_text())
+                    raw.update(status='running', owner_pid=999999999)
+                    raw_path.write_text(json.dumps(raw))
+                    reg = model_tests.Registry(reg.directory)
+                    job = reg.get(job['id'])
+
+                self.assertEqual(job['status'], mode)
+                self.assertTrue(job['resumable'])
+                self.assertEqual(len(job['results']), 1)
+                self.assertGreater(job['remaining_checks'], 0)
+
+                with patch.object(model_tests, 'run_suite', side_effect=fake_suite):
+                    resumed = reg.resume(
+                        job['id'], Mock(),
+                        lambda t: ('http://local/v1/chat/completions', t['id'], {}),
+                        lambda t: 8192, background=False, owner_id='admin',
+                    )
+                self.assertEqual(resumed['status'], 'completed')
+                self.assertFalse(resumed['resumable'])
+                self.assertEqual(resumed['remaining_checks'], 0)
+                self.assertEqual(resumed['id'], job['id'])
+                self.assertEqual(resumed['resume_count'], 1)
+                self.assertEqual(calls_seen[1], {('number-sequence', False)})
+                self.assertEqual(
+                    [r['name'] for r in resumed['results']],
+                    ['number-sequence', 'logic-syllogism', 'analogy'],
+                )
+
+    def test_run_suite_skips_completed_iq_checks_and_honors_pause_event(self):
+        pause_event = threading.Event()
+        prompts_sent = []
+
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, content):
+                self._content = content
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    'choices': [{'message': {'content': self._content}, 'finish_reason': 'stop'}],
+                    'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'total_tokens': 12},
+                }
+
+        answers = {
+            'number-sequence': 'C', 'logic-syllogism': 'B', 'analogy': 'B', 'odd-one-out': '100',
+            'spatial-count': '12', 'conditional-logic': 'B', 'arithmetic': '100', 'letter-pattern': 'U',
+            'deduction': 'Noor', 'rate-reasoning': '5', 'rule-testing': 'A 7', 'probability': '1/4',
+        }
+        order = list(answers.keys())
+
+        should_pause = [True]
+
+        def fake_post(url, json=None, **kwargs):
+            idx = len(prompts_sent)
+            prompts_sent.append(json['messages'][-1]['content'])
+            if should_pause[0] and idx == 2 and not pause_event.is_set():
+                pause_event.set()
+            return _Resp('C B 100 12 U Noor 5 A 7 1/4')
+
+        recorded_first = []
+        with patch('tools.test_flm_model.requests.post', side_effect=fake_post), \
+             patch('tools.test_flm_model._quiet', return_value=None):
+            with self.assertRaises(Paused):
+                run_suite(
+                    'test-model', 'http://local/v1/chat/completions',
+                    suite='iq', pause=pause_event, on_result=recorded_first.append,
+                )
+
+        self.assertEqual(len(recorded_first), 3)
+        self.assertEqual([r['name'] for r in recorded_first], order[:3])
+
+        skip_map = {(r['name'], bool(r.get('stream'))): r for r in recorded_first}
+        recorded_second = []
+        prompts_sent.clear()
+        pause_event.clear()
+        should_pause[0] = False
+
+        with patch('tools.test_flm_model.requests.post', side_effect=fake_post), \
+             patch('tools.test_flm_model._quiet', return_value=None):
+            all_results = run_suite(
+                'test-model', 'http://local/v1/chat/completions',
+                suite='iq', pause=pause_event, skip_completed=skip_map,
+                on_result=recorded_second.append,
+            )
+
+        self.assertEqual(len(prompts_sent), 9)
+        self.assertEqual(len(recorded_second), 9)
+        self.assertEqual([r['name'] for r in recorded_second], order[3:])
+        self.assertEqual(len(all_results), 12)
+        self.assertEqual([r['name'] for r in all_results], order)
+
+    def test_workflow_resume_skips_completed_steps_and_replays_context(self):
+        from tools import opencode_scenarios
+
+        called_steps = []
+
+        def fake_check(name, prompt, stream=False, **extra):
+            called_steps.append((name, len(extra.get('messages') or [])))
+            expected = extra.get('expected') or []
+            calls = [{'id': f'call_{name}_{i}', 'name': fn, 'arguments': args}
+                     for i, (fn, args) in enumerate(expected, 1)]
+            return {'name': name, 'stream': stream, 'passed': True}, calls, 'ok'
+
+        first_wf, first_steps = opencode_scenarios.scenarios()[0]
+        first_name = f'opencode-{first_wf}-{first_steps[0]["name"]}'
+        skip = {(first_name, False): {'name': first_name, 'stream': False, 'passed': True}}
+        skipped_seen = []
+
+        opencode_scenarios.run_workflows(
+            fake_check, False,
+            only={(f'opencode-{first_wf}-{s["name"]}', False) for s in first_steps},
+            skip_completed=skip,
+            on_skip=skipped_seen.append,
+        )
+
+        self.assertEqual([r['name'] for r in skipped_seen], [first_name])
+        self.assertNotIn(first_name, [name for name, _ in called_steps])
+        self.assertEqual(called_steps[0][0], f'opencode-{first_wf}-{first_steps[1]["name"]}')
+        # System + step1 user + step1 assistant tool_calls + step1 tool outputs + step2 user
+        self.assertGreaterEqual(called_steps[0][1], 5)
+
+    def test_pause_and_resume_api_endpoints(self):
+        from hearth.storage import database, settings_store
+
+        with database.temporary_schema():
+            settings_store.init_db()
+            reg = model_tests.Registry(self.directory)
+            job_id = 'c' * 32
+            saved_job = {
+                'id': job_id, 'status': 'paused', 'owner_pid': os.getpid(), 'owner_id': 'admin',
+                'started_at': time.time() - 30, 'finished_at': time.time() - 5,
+                'auto_repair': False, 'suite': 'iq', 'targets': [TARGET], 'total_checks': 12,
+                'results': [{**result('number-sequence', True), 'backend': TARGET['backend'], 'model': TARGET['id'], 'attempt': 1}],
+                'repairs': [], 'current_model': TARGET, 'current_check': None, 'error': None,
+            }
+            reg.save(saved_job)
+            reg._refresh_from_disk()
+
+            client = app.app.test_client()
+            with client.session_transaction() as sess:
+                sess.update(logged_in=True, user_id='admin', username='admin', role='admin',
+                            last_activity=time.time(), login_csrf_token='test-csrf')
+
+            inventory = [{'backend': TARGET['backend'], 'id': TARGET['id'], 'type': 'llm', 'loadable': True}]
+            with patch.object(app, '_model_test_registry', reg), \
+                 patch.object(app, '_test_model_inventory', return_value=inventory), \
+                 patch.object(app._agent_tasks, 'busy', return_value=False), \
+                 patch.object(reg, 'resume', return_value={**saved_job, 'status': 'loading', 'resume_count': 1}) as resume_mock, \
+                 patch.object(app.users_store, 'get_user_by_id', return_value={'id': 'admin', 'username': 'admin', 'role': 'admin'}):
+                resp = client.post(f'/api/model-tests/{job_id}/resume', headers={'X-CSRF-Token': 'test-csrf'})
+                self.assertEqual(resp.status_code, 202)
+                self.assertEqual(resp.get_json()['status'], 'loading')
+                resume_mock.assert_called_once()
+
+            with patch.object(app, '_model_test_registry', reg), \
+                 patch.object(app, '_test_model_inventory', return_value=[]), \
+                 patch.object(app._agent_tasks, 'busy', return_value=False), \
+                 patch.object(app.users_store, 'get_user_by_id', return_value={'id': 'admin', 'username': 'admin', 'role': 'admin'}):
+                missing_resp = client.post(f'/api/model-tests/{job_id}/resume', headers={'X-CSRF-Token': 'test-csrf'})
+                self.assertEqual(missing_resp.status_code, 400)
+                self.assertIn('no longer installed', missing_resp.get_json()['error'])
+
+            with patch.object(app, '_model_test_registry', reg), \
+                 patch.object(reg, 'pause', return_value={**saved_job, 'status': 'pausing'}) as pause_mock, \
+                 patch.object(app.users_store, 'get_user_by_id', return_value={'id': 'admin', 'username': 'admin', 'role': 'admin'}):
+                pause_resp = client.post(f'/api/model-tests/{job_id}/pause', headers={'X-CSRF-Token': 'test-csrf'})
+                self.assertEqual(pause_resp.status_code, 200)
+                self.assertEqual(pause_resp.get_json()['status'], 'pausing')
+                pause_mock.assert_called_once_with(job_id, owner_id='admin')

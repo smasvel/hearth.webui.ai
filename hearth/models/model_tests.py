@@ -14,9 +14,10 @@ from hearth.storage import model_metadata_store
 from hearth.models import model_test_profiles as profiles
 from hearth.models import model_test_bank
 from hearth.backends import kobold_client
-from tools.test_flm_model import Cancelled, run_suite, CHECK_DESCRIPTIONS, _describe_check
+from tools.test_flm_model import Cancelled, Paused, run_suite, CHECK_DESCRIPTIONS, _describe_check
 
-ACTIVE = {'loading', 'running', 'repairing', 'cancelling'}
+ACTIVE = {'loading', 'running', 'repairing', 'pausing', 'cancelling'}
+RESUMABLE = {'paused', 'cancelled', 'interrupted', 'error'}
 # Suites accepted by the API and offered by the Model tests page tabs. 'core'/'extra'
 # are slices of 'all'; 'extended' runs the full 2,300+ strictly unique evaluation suite
 # combining all standard checks plus all 17 extended & multi-domain evaluation suites.
@@ -129,6 +130,7 @@ class Registry:
         self.lock = threading.RLock()
         self.jobs = {}
         self.cancels = {}
+        self.pauses = {}
         if self.database_backed:
             model_metadata_store.import_test_runs(database.DATA_DIR / 'model-test-runs')
             self._refresh_from_disk()
@@ -150,7 +152,12 @@ class Registry:
                             raise ProcessLookupError()
                         os.kill(pid, 0)
                     except (ProcessLookupError, PermissionError):
-                        job.update(status='interrupted', finished_at=time.time(), error='Hearth restarted; start a new run to continue.')
+                        job.update(
+                            status='interrupted',
+                            current_check=None,
+                            finished_at=time.time(),
+                            error='Hearth restarted; click Resume to continue from the next scenario.',
+                        )
                         interrupted = True
                         self.save(job)
                 self.jobs[job['id']] = job
@@ -207,8 +214,12 @@ class Registry:
                             raise ProcessLookupError()
                         os.kill(pid, 0)
                     except (ProcessLookupError, PermissionError):
-                        job.update(status='interrupted', finished_at=time.time(),
-                                   error='Hearth process ended; start a new run to continue.')
+                        job.update(
+                            status='interrupted',
+                            current_check=None,
+                            finished_at=time.time(),
+                            error='Hearth process ended; click Resume to continue from the next scenario.',
+                        )
                         repairs_changed = True
                 present[job['id']] = job
                 if repairs_changed:
@@ -229,8 +240,12 @@ class Registry:
                             raise ProcessLookupError()
                         os.kill(pid, 0)
                     except ProcessLookupError:
-                        job.update(status='interrupted', finished_at=time.time(),
-                                   error='Hearth process ended; start a new run to continue.')
+                        job.update(
+                            status='interrupted',
+                            current_check=None,
+                            finished_at=time.time(),
+                            error='Hearth process ended; click Resume to continue from the next scenario.',
+                        )
                         self.save(job)
                 self.jobs[job_id] = job
             except (ValueError, KeyError, OSError):
@@ -255,21 +270,33 @@ class Registry:
                 result['description'] = expected
         latest = {
             (r.get('backend'), r.get('model'), r.get('name'), bool(r.get('stream')))
-            for r in (job.get('results') or []) if not r.get('rolled_back')
+            for r in (job.get('results') or [])
+            if not r.get('rolled_back') and r.get('name') != 'model-setup'
         }
         status = job.get('status')
+        suite = job.get('suite') or 'complete'
+        targets = job.get('targets') or []
+        planned = model_test_bank.count_checks_for_targets(
+            suite, targets, custom_scenarios=job.get('scenarios')
+        )
         if status == 'completed' and latest:
             job['total_checks'] = len(latest)
+        elif status in ACTIVE or status in RESUMABLE:
+            existing_total = job.get('total_checks') if isinstance(job.get('total_checks'), int) else 0
+            job['total_checks'] = max(existing_total, planned, len(latest))
         elif not isinstance(job.get('total_checks'), int) or job['total_checks'] <= 0:
-            suite = job.get('suite') or 'complete'
-            targets = job.get('targets') or []
-            planned = model_test_bank.count_checks_for_targets(suite, targets)
-            if status in ACTIVE:
-                job['total_checks'] = max(planned, len(latest))
-            else:
-                job['total_checks'] = len(latest) if latest else planned
-        elif status in ACTIVE:
-            job['total_checks'] = max(job['total_checks'], len(latest))
+            job['total_checks'] = len(latest) if latest else planned
+        remaining = 0 if status == 'completed' else max(0, (job.get('total_checks') or 0) - len(latest))
+        has_retryable_error = any(
+            r.get('backend_unavailable') or r.get('name') == 'model-setup'
+            for r in (job.get('results') or [])
+        )
+        job['remaining_checks'] = remaining
+        job['resumable'] = bool(
+            status in RESUMABLE
+            and bool(targets)
+            and (remaining > 0 or status == 'error' or has_retryable_error)
+        )
         return job
 
     def list(self):
@@ -283,6 +310,21 @@ class Registry:
             self._refresh_from_disk()
             return self._with_descriptions(self.jobs.get(job_id))
 
+    def pause(self, job_id, *, owner_id=None):
+        with self.lock:
+            self._refresh_from_disk()
+            job = self.jobs.get(job_id)
+            if not job or (owner_id is not None and job.get("owner_id") != owner_id):
+                raise KeyError(job_id)
+            if job['status'] in ACTIVE:
+                if job_id not in self.pauses:
+                    raise ValueError('This run belongs to another Hearth process; pause it in the process that started it.')
+                self.pauses[job_id].set()
+                if job['status'] != 'cancelling':
+                    job['status'] = 'pausing'
+                    self.save(job)
+            return self._with_descriptions(job)
+
     def cancel(self, job_id, *, owner_id=None):
         with self.lock:
             self._refresh_from_disk()
@@ -295,7 +337,7 @@ class Registry:
                 self.cancels[job_id].set()
                 job['status'] = 'cancelling'
                 self.save(job)
-            return copy.deepcopy(job)
+            return self._with_descriptions(job)
 
     def delete(self, job_id, *, owner_id=None):
         """Delete one saved run; active runs must finish or be cancelled first."""
@@ -308,6 +350,7 @@ class Registry:
                 raise ValueError('Cancel the active run and wait for it to finish before deleting its report.')
             self.jobs.pop(job_id)
             self.cancels.pop(job_id, None)
+            self.pauses.pop(job_id, None)
             if self.database_backed:
                 model_metadata_store.delete_test_run(job_id)
             else:
@@ -319,58 +362,180 @@ class Registry:
         with self.lock:
             self._refresh_from_disk()
             if any(j['status'] in ACTIVE for j in self.jobs.values()):
-                raise ValueError('A model test run is already active. Wait or cancel it first.')
+                raise ValueError('A model test run is already active. Wait, pause, or cancel it first.')
             planned_total = model_test_bank.count_checks_for_targets(
                 suite, targets, custom_scenarios=scenarios
             )
-            job = {'id': uuid.uuid4().hex, 'status': 'loading', 'owner_pid': os.getpid(), 'owner_id': owner_id, 'started_at': time.time(),
-                   'finished_at': None, 'auto_repair': repair, 'suite': suite, 'targets': copy.deepcopy(targets),
-                   'total_checks': planned_total,
-                   'results': [], 'repairs': [], 'current_model': None, 'current_check': None, 'error': None}
+            job = {
+                'id': uuid.uuid4().hex, 'status': 'loading', 'owner_pid': os.getpid(), 'owner_id': owner_id,
+                'started_at': time.time(), 'finished_at': None, 'auto_repair': repair, 'suite': suite,
+                'targets': copy.deepcopy(targets), 'total_checks': planned_total,
+                'results': [], 'repairs': [], 'current_model': None, 'current_check': None, 'error': None,
+            }
+            if suite == 'custom' and scenarios is not None:
+                job['scenarios'] = copy.deepcopy(scenarios)
             self.jobs[job['id']] = job
             cancel = self.cancels[job['id']] = threading.Event()
+            pause = self.pauses[job['id']] = threading.Event()
             self.save(job)
             # Retain only bounded history; preserve the new active job.
             for old in sorted(self.jobs.values(), key=lambda j: j['started_at'], reverse=True)[30:]:
                 self.jobs.pop(old['id'], None)
                 self.cancels.pop(old['id'], None)
+                self.pauses.pop(old['id'], None)
                 if not self.database_backed:
                     (self.directory / (old['id'] + '.json')).unlink(missing_ok=True)
+        return self._run_job(
+            job, load, connection, context, cancel, pause,
+            scenarios=scenarios, completed_by_target={}, background=background,
+        )
+
+    def resume(self, job_id, load, connection, context, *, scenarios=None, background=True, owner_id=None):
+        """Resume a paused, stopped/cancelled, interrupted, or errored test run from the next pending scenario."""
+        with self.lock:
+            self._refresh_from_disk()
+            if any(j['status'] in ACTIVE for j in self.jobs.values()):
+                raise ValueError('A model test run is already active. Wait, pause, or cancel it first.')
+            job = self.jobs.get(job_id)
+            if not job or (owner_id is not None and job.get("owner_id") != owner_id):
+                raise KeyError(job_id)
+            status = job.get('status')
+            if status == 'completed':
+                raise ValueError('This test run is already completed.')
+            if status not in RESUMABLE:
+                raise ValueError(f"Cannot resume a test run with status '{status}'.")
+            targets = job.get('targets') or []
+            if not targets:
+                raise ValueError('This test run has no target models to resume.')
+            suite = job.get('suite') or 'complete'
+            effective_scenarios = job.get('scenarios') if job.get('scenarios') is not None else scenarios
+            if suite == 'custom' and effective_scenarios is not None:
+                job['scenarios'] = copy.deepcopy(effective_scenarios)
+
+            # Drop transient setup/outage rows and any incomplete attempt-2 rows so those
+            # checks run cleanly on resume while keeping all completed scenario results.
+            repaired_targets = {
+                (r.get('backend'), r.get('model')) for r in (job.get('repairs') or [])
+            }
+            unavailable_by_target: dict[tuple, set[str]] = {}
+            for row in job.get('results') or []:
+                tkey = (row.get('backend'), row.get('model'))
+                if row.get('backend_unavailable') and row.get('name'):
+                    unavailable_by_target.setdefault(tkey, set()).add(row['name'])
+
+            kept_results = []
+            completed_by_target: dict[tuple, dict[tuple[str, bool], dict]] = {}
+            for row in job.get('results') or []:
+                tkey = (row.get('backend'), row.get('model'))
+                name = row.get('name')
+                if name == 'model-setup':
+                    continue
+                if row.get('backend_unavailable'):
+                    continue
+                if row.get('skipped') and row.get('blocked_by') in unavailable_by_target.get(tkey, set()):
+                    continue
+                if row.get('attempt', 1) == 2 and tkey not in repaired_targets:
+                    continue
+                kept_results.append(row)
+                if row.get('attempt', 1) == 1 and not row.get('rolled_back') and name:
+                    completed_by_target.setdefault(tkey, {})[(name, bool(row.get('stream')))] = dict(row)
+
+            planned_total = model_test_bank.count_checks_for_targets(
+                suite, targets, custom_scenarios=effective_scenarios
+            )
+            job['results'] = kept_results
+            job.update(
+                status='loading',
+                owner_pid=os.getpid(),
+                finished_at=None,
+                error=None,
+                current_check=None,
+                total_checks=max(job.get('total_checks') or 0, planned_total),
+                resumed_at=time.time(),
+                resume_count=(job.get('resume_count') or 0) + 1,
+            )
+            cancel = self.cancels[job['id']] = threading.Event()
+            pause = self.pauses[job['id']] = threading.Event()
+            self.save(job)
+        return self._run_job(
+            job, load, connection, context, cancel, pause,
+            scenarios=effective_scenarios, completed_by_target=completed_by_target, background=background,
+        )
+
+    def _run_job(self, job, load, connection, context, cancel, pause, *, scenarios=None,
+                 completed_by_target=None, background=True):
+        targets = job.get('targets') or []
+        repair = bool(job.get('auto_repair'))
+        suite = job.get('suite') or 'complete'
+        completed_by_target = completed_by_target or {}
+
         def update(**values):
             with self.lock:
                 job.update(values)
                 self.save(job)
+
         def execute():
             try:
                 for target in targets:
                     if cancel.is_set():
                         raise Cancelled()
+                    if pause.is_set():
+                        raise Paused()
                     backend, model = target['backend'], target['id']
+                    tkey = (backend, model)
+                    skip_map = dict(completed_by_target.get(tkey) or {})
+                    target_planned = model_test_bank.count_checks_for_targets(
+                        suite, [target], custom_scenarios=scenarios
+                    )
+                    already_repaired = any(
+                        r.get('backend') == backend and r.get('model') == model
+                        for r in (job.get('repairs') or [])
+                    )
+                    if target_planned > 0 and len(skip_map) >= target_planned:
+                        prior_failures = {
+                            (r['name'], bool(r.get('stream', False)))
+                            for r in skip_map.values()
+                            if not r.get('passed') and not r.get('skipped') and not r.get('diagnostic')
+                        }
+                        needs_repair = (
+                            repair
+                            and suite in ('all', 'complete', 'core', 'opencode', 'extra')
+                            and bool(prior_failures)
+                            and not already_repaired
+                        )
+                        if not needs_repair:
+                            continue
+
                     update(status='loading', current_model=target, current_check=None)
                     try:
                         load(target)
                         url, served_model, headers = connection(target)
                         window = context(target)
+
                         def record(result, attempt=1):
                             with self.lock:
                                 job['results'].append({**result, 'backend': backend, 'model': model, 'attempt': attempt})
                                 self.save(job)
+
                         update(status='running')
-                        results = run_suite(served_model, url, suite=suite, context=window, headers=headers,
+                        results = run_suite(
+                            served_model, url, suite=suite, context=window, headers=headers,
                             scenarios=scenarios,
-                            cancel=cancel, on_result=record, on_case=lambda case: update(current_check=case),
+                            cancel=cancel, pause=pause, skip_completed=skip_map or None,
+                            on_result=record, on_case=lambda case: update(current_check=case),
                             guarded=backend == 'fastflowlm', backend=backend,
                             perf_url=kobold_client.base_url() if backend == 'kobold' else None,
                             large_input_context=4096 if backend == 'q38rocm' else None,
                             skip_context_overflow=backend == 'q38rocm',
-                            profile=lambda body: profiles.apply(body, backend))
+                            profile=lambda body: profiles.apply(body, backend),
+                        )
                         # A failed workflow step marks its dependents as skipped. Those
                         # blocked steps are visible in the report, but are not checks
                         # that a compatibility repair can fix or should count against.
                         failures = {(r['name'], r.get('stream', False)) for r in results
                                     if not r['passed'] and not r.get('skipped')
                                     and not r.get('diagnostic')}
-                        if repair and suite in ('all', 'complete', 'core', 'opencode', 'extra') and failures:
+                        if repair and suite in ('all', 'complete', 'core', 'opencode', 'extra') and failures and not already_repaired:
                             if any(r.get('backend_unavailable') for r in results):
                                 with self.lock:
                                     job['repairs'].append({'model': model, 'backend': backend,
@@ -386,15 +551,18 @@ class Registry:
                             update(status='repairing')
                             committed = False
                             try:
-                                retried = run_suite(served_model, url, suite=suite, context=window, headers=headers,
+                                retried = run_suite(
+                                    served_model, url, suite=suite, context=window, headers=headers,
                                     scenarios=scenarios,
-                                    cancel=cancel, on_result=lambda r: record(r, 2), on_case=lambda case: update(current_check=case),
+                                    cancel=cancel, pause=pause,
+                                    on_result=lambda r: record(r, 2), on_case=lambda case: update(current_check=case),
                                     guarded=backend == 'fastflowlm', backend=backend,
                                     perf_url=kobold_client.base_url() if backend == 'kobold' else None,
                                     large_input_context=4096 if backend == 'q38rocm' else None,
                                     skip_context_overflow=backend == 'q38rocm',
                                     profile=lambda body: profiles.apply(
-                                        profiles.apply_recipe(body, profiles.RECIPE), backend))
+                                        profiles.apply_recipe(body, profiles.RECIPE), backend),
+                                )
                                 # Keep a recipe only when at least one original assertion now passes.
                                 remaining = {(r['name'], r.get('stream', False)) for r in retried
                                              if not r['passed'] and not r.get('skipped')
@@ -416,7 +584,7 @@ class Registry:
                                             if result['backend'] == backend and result['model'] == model and result['attempt'] == 2:
                                                 result['rolled_back'] = True
                                         self.save(job)
-                    except Cancelled:
+                    except (Cancelled, Paused):
                         raise
                     except Exception as exc:
                         self._setup_error(job, target, exc)
@@ -427,10 +595,12 @@ class Registry:
                     }
                     final_total = len(final_latest) if final_latest else job.get('total_checks', 0)
                 update(status='completed', current_check=None, total_checks=final_total, finished_at=time.time())
+            except Paused:
+                update(status='paused', current_check=None, finished_at=time.time(), error=None)
             except Cancelled:
                 update(status='cancelled', current_check=None, finished_at=time.time())
             except Exception as exc:
-                update(status='error', error=str(exc)[:1500], finished_at=time.time())
+                update(status='error', current_check=None, error=str(exc)[:1500], finished_at=time.time())
         if background:
             threading.Thread(target=execute, daemon=True, name='model-tests').start()
         else:

@@ -1133,19 +1133,24 @@ OpenCode assignments send both LM Studio thinking controls. The LM Studio gatewa
 forwards streamed reasoning before buffered tool arguments finish; restart Hearth
 and `lmstudio-shim.service` after updating to activate this behavior.
 The **Model tests** page is organized into two primary tabs: **Execution & results**
-(suite selector, model runner, live test execution progress, repair summaries, and saved
-report results) and **Test scenarios** (a paginated, searchable, type- and mode-filterable
-catalog table listing 2,323 strictly unique, non-duplicated built-in scenarios plus saved custom
-scenarios across 23 test domains with detailed descriptions and test types, alongside the inline
-**Design a test with AI** assistant and saved custom scenario library).
-Within **Execution & results**, **All tests** is selected by default and runs the complete
-non-duplicated 2,323-check benchmark across all 23 domains while displaying live **Total**,
-**Completed**, **Passed**, and **Failed** counters plus a progress bar. Focused suite tabs
+(suite selector, model runner, live test execution progress with pause/cancel/resume controls,
+repair summaries, and saved report results) and **Test scenarios** (a paginated, searchable,
+type- and mode-filterable catalog table listing 2,323 strictly unique, non-duplicated built-in
+scenarios plus saved custom scenarios across 23 test domains with detailed descriptions and
+test types, alongside the inline **Design a test with AI** assistant and saved custom scenario
+library). Active runs can be paused cleanly after the current request finishes
+(`Pause after current request`) or stopped/cancelled, and any paused, cancelled, interrupted
+(for example after a Hearth restart), or errored run can be resumed (`Resume run`) from the
+exact next pending scenario while preserving all previously completed scenario results in the
+same report. Within **Execution & results**, **All tests** is selected by default and runs the
+complete non-duplicated 2,323-check benchmark across all 23 domains while displaying clickable
+live **Total**, **Completed**, **Passed**, and **Failed** metric cards (click **Failed**,
+**Passed**, or **Blocked** to filter the results table) plus a progress bar. Focused suite tabs
 cover **Compatibility** (core chat/tool/OpenCode protocol checks), core checks, OpenCode coding
 workflows, extra tool-behavior checks,
 tool calling, model reasoning, security testing, instruction & formatting, extended reasoning,
 code & debugging, extraction & grounding, extended tool calling, extended safety & injection,
-languages & multi-turn (25 world languages), insurance, brokerage, automotive, general knowledge,
+languages & multi-turn (25 world languages), insurance, real estate, automotive, general knowledge,
 history, world religions, image recognition & vision (including inline PNG multimodal tests),
 software testing & QA, agentic workflows, decision making, and saved custom scenarios.
 The reasoning tab asks 12 original questions one at a time and

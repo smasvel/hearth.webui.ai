@@ -165,8 +165,9 @@ def scenarios():
     return workflows
 
 
-def run_workflows(check, stream, only=None):
+def run_workflows(check, stream, only=None, skip_completed=None, on_skip=None):
     """Replay real validated call IDs/results; stop dependent requests on failure."""
+    completed_map = skip_completed or {}
     for workflow, steps in scenarios():
         prefix = 'opencode-' + workflow + '-'
         if only is not None and not any(name.startswith(prefix) and mode == stream for name, mode in only):
@@ -181,6 +182,33 @@ def run_workflows(check, stream, only=None):
         for index, step in enumerate(steps, 1):
             name = prefix + step['name']
             messages.append({'role': 'user', 'content': step['instruction']})
+            key = (name, bool(stream))
+            if key in completed_map:
+                saved = completed_map[key]
+                if on_skip:
+                    on_skip(saved)
+                if not saved.get('passed'):
+                    blocked = blocked or name
+                    continue
+                if step['expected']:
+                    synthetic_calls = [
+                        {
+                            'id': f'resume_{workflow}_{index}_{cidx}',
+                            'type': 'function',
+                            'function': {'name': tool_name, 'arguments': json.dumps(tool_args)},
+                        }
+                        for cidx, (tool_name, tool_args) in enumerate(step['expected'], 1)
+                    ]
+                    messages.append({'role': 'assistant', 'content': None, 'tool_calls': synthetic_calls})
+                    for call, output in zip(synthetic_calls, step['outputs']):
+                        messages.append({
+                            'role': 'tool',
+                            'tool_call_id': call['id'],
+                            'content': output if isinstance(output, str) else json.dumps(output),
+                        })
+                else:
+                    messages.append({'role': 'assistant', 'content': saved.get('detail') or 'Completed.'})
+                continue
             call_options = {'parallel_tool_calls': False}
             # The core contract suite separately checks automatic tool choice.
             # Workflow replay is about exact arguments and continuation state;
