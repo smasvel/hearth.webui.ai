@@ -13,6 +13,7 @@ entries=(
   "8445:Caddy vLLM gateway"
   "8446:Caddy KoboldCPP gateway"
   "8447:Caddy FastFlowLM gateway"
+  "8448:Caddy llama.cpp gateway"
   "1234:LM Studio API"
   "13305:Lemonade API"
   "13306:Lemonade guard shim"
