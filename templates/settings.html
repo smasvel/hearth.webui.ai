@@ -8,7 +8,7 @@
   <title>Settings — Hearth</title>
   <link rel="stylesheet" href="{{ asset('style.css') }}" />
 </head>
-<body>
+<body class="settings-page">
   <div class="app">
     <main class="chat">
       <header class="chat-header">
@@ -34,484 +34,810 @@
         </div>
       </header>
 
-      <div class="console-body">
+      <div class="console-body settings-body">
         <div class="console-head">
           <h1>Settings</h1>
           <p class="hint">
-            Where this app reaches each backend, and the credentials it sends — shown in plain text
-            since this page is already admin-only. Overrides here take effect immediately (no
-            restart) and persist across restarts — clear a field to fall back to whatever
-            <code class="inline-code">.env</code> has (or nothing, if <code class="inline-code">.env</code>
-            doesn't set it either).
+            Backend endpoints, credentials, and feature controls — shown in plain text since this
+            page is admin-only. Saved overrides take effect immediately without restarting Hearth
+            and persist across restarts; clear a field to fall back to <code class="inline-code">.env</code>
+            or built-in defaults.
           </p>
         </div>
 
-        <form id="settings-form">
-        <div class="console-grid">
-          <div class="console-card span-all">
-            <h2>Service controls</h2>
-            <p class="hint">Restart model backend services if a coding client is stuck. Loaded models may need to be loaded again afterward.</p>
-            <div style="margin-bottom: 10px;">
-              <label style="display: block; margin-bottom: 4px;"><input type="checkbox" class="restart-backend-cb" value="LM Studio" checked /> LM Studio</label>
-              <label style="display: block; margin-bottom: 4px;"><input type="checkbox" class="restart-backend-cb" value="Lemonade" checked /> Lemonade (Ryzen AI)</label>
+        <nav class="model-view-tabs settings-tabs" role="tablist" aria-label="Settings categories">
+          <button id="settings-tab-backends" class="model-view-tab settings-tab active" type="button"
+                  role="tab" aria-selected="true" aria-controls="settings-panel-backends"
+                  data-settings-tab="backends">Backends</button>
+          <button id="settings-tab-chat-research" class="model-view-tab settings-tab" type="button"
+                  role="tab" aria-selected="false" aria-controls="settings-panel-chat-research"
+                  data-settings-tab="chat-research">Chat &amp; Research</button>
+          <button id="settings-tab-opencode" class="model-view-tab settings-tab" type="button"
+                  role="tab" aria-selected="false" aria-controls="settings-panel-opencode"
+                  data-settings-tab="opencode">OpenCode &amp; Clients</button>
+          <button id="settings-tab-network" class="model-view-tab settings-tab" type="button"
+                  role="tab" aria-selected="false" aria-controls="settings-panel-network"
+                  data-settings-tab="network">Network &amp; Access</button>
+          <button id="settings-tab-services" class="model-view-tab settings-tab" type="button"
+                  role="tab" aria-selected="false" aria-controls="settings-panel-services"
+                  data-settings-tab="services">Services</button>
+        </nav>
 
-              <label style="display: block; margin-bottom: 4px;"><input type="checkbox" class="restart-backend-cb" value="vLLM" checked /> vLLM</label>
-              <label style="display: block; margin-bottom: 4px;"><input type="checkbox" class="restart-backend-cb" value="KoboldCPP" checked /> KoboldCPP</label>
-              <label style="display: block; margin-bottom: 4px;"><input type="checkbox" class="restart-backend-cb" value="q38rocm" checked /> q38rocm</label>
-              <label style="display: block; margin-bottom: 4px;"><input type="checkbox" class="restart-backend-cb" value="FastFlowLM" checked /> FastFlowLM</label>
-            </div>
-            <label style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px;">
-              <input id="restart-preserve-mandatory" type="checkbox" checked />
-              Preserve mandatory models (RAG, STT, TTS)
-            </label>
-            <div class="download-row">
-              <button id="restart-backends" class="panel-btn" type="button">Restart selected backends</button>
-              <button id="restart-hearth" class="panel-btn" type="button">Restart Hearth</button>
-            </div>
-            <div id="restart-status" class="hint" aria-live="polite" style="margin-top: 8px;"></div>
-            <div id="lemonade-sudo-status" class="hint" style="margin-top: 4px; font-weight: bold;"></div>
-            <div id="restart-results" class="hint" aria-live="polite"></div>
-            <div id="restart-history" class="hint" style="margin-top: 8px; max-height: 200px; overflow-y: auto;"></div>
-            <div style="margin-top: 12px;">
-              <h3 style="margin-bottom: 8px;">Individual backend controls</h3>
-              <div id="backend-controls" class="hint"></div>
-            </div>
-          </div>
-          <div class="console-card span-all">
-            <h2>LM Studio</h2>
-            <div class="download-form">
-              <input id="settings-lmstudio-url" class="panel-input" type="text" placeholder="http://localhost:1234" autocomplete="off" />
-              <input id="settings-lmstudio-key" class="panel-input" type="text" placeholder="No API key set" autocomplete="off" spellcheck="false" />
-              <input id="settings-lmstudio-load-parallel" class="panel-input" type="text" inputmode="numeric" placeholder="Parallel predictions per load (default 1; raise only with RAM headroom)" autocomplete="off" />
-              <div class="download-row">
-                <button id="settings-test-lmstudio" class="panel-btn" type="button">Test connection</button>
+        <form id="settings-form" novalidate>
+          <!-- ==================== BACKENDS ==================== -->
+          <section id="settings-panel-backends" class="settings-section" role="tabpanel"
+                   aria-labelledby="settings-tab-backends" data-settings-panel="backends">
+            <div class="settings-backends-layout">
+              <aside class="settings-backend-nav" role="tablist" aria-label="Model backends">
+                <div class="settings-nav-group">
+                  <p class="settings-nav-heading">Local backends</p>
+                  <button type="button" class="settings-backend-pill active" role="tab"
+                          aria-selected="true" aria-controls="settings-backend-lmstudio"
+                          data-backend-tab="lmstudio">
+                    <span class="settings-backend-pill-name">LM Studio</span>
+                    <span class="settings-backend-pill-meta">Local server &middot; :1234</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-lemonade"
+                          data-backend-tab="lemonade">
+                    <span class="settings-backend-pill-name">Ryzen AI (Lemonade)</span>
+                    <span class="settings-backend-pill-meta">Local runtime &middot; :13305</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-fastflowlm"
+                          data-backend-tab="fastflowlm">
+                    <span class="settings-backend-pill-name">FastFlowLM</span>
+                    <span class="settings-backend-pill-meta">Ryzen AI NPU &middot; :52625</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-q38rocm"
+                          data-backend-tab="q38rocm">
+                    <span class="settings-backend-pill-name">q38rocm</span>
+                    <span class="settings-backend-pill-meta">Qwen 3.8 27B &middot; :8008</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-llamacpp"
+                          data-backend-tab="llamacpp">
+                    <span class="settings-backend-pill-name">llama.cpp</span>
+                    <span class="settings-backend-pill-meta">llama-server &middot; :5016</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-kobold"
+                          data-backend-tab="kobold">
+                    <span class="settings-backend-pill-name">KoboldCPP</span>
+                    <span class="settings-backend-pill-meta">GGUF &middot; Vulkan &middot; :5001</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-vllm"
+                          data-backend-tab="vllm">
+                    <span class="settings-backend-pill-name">vLLM</span>
+                    <span class="settings-backend-pill-meta">CPU-only &middot; :8000</span>
+                  </button>
+                </div>
+
+                <div class="settings-nav-group">
+                  <p class="settings-nav-heading">Remote hosted</p>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-opencode"
+                          data-backend-tab="opencode">
+                    <span class="settings-backend-pill-name">opencode.ai</span>
+                    <span class="settings-backend-pill-meta">Hosted model catalog</span>
+                  </button>
+                </div>
+              </aside>
+
+              <div class="settings-backend-detail">
+                <!-- LM Studio -->
+                <div id="settings-backend-lmstudio" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="lmstudio">
+                  <div class="settings-card-head">
+                    <h2>LM Studio</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Connect to a local LM Studio server for GGUF/MLX chat, embeddings, and tool-use models.
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-lmstudio-url" class="panel-input" type="text"
+                             placeholder="http://localhost:1234" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-lmstudio-key" class="panel-input" type="text"
+                             placeholder="No API key set" autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <div class="settings-subblock">
+                    <h3>Load options</h3>
+                    <div class="settings-field-grid single-col">
+                      <label class="settings-field">
+                        <span class="settings-field-label">Parallel predictions per load</span>
+                        <input id="settings-lmstudio-load-parallel" class="panel-input" type="text"
+                               inputmode="numeric"
+                               placeholder="Default 1; raise only with RAM headroom" autocomplete="off" />
+                      </label>
+                    </div>
+                  </div>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-lmstudio" class="panel-btn" type="button">Test connection</button>
+                  </div>
+                  <p id="settings-test-lmstudio-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- Ryzen AI (Lemonade) -->
+                <div id="settings-backend-lemonade" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="lemonade" hidden>
+                  <div class="settings-card-head">
+                    <h2>Ryzen AI (Lemonade)</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Local AMD Ryzen AI runtime serving NPU/iGPU chat, embeddings, voice, and image models.
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-lemonade-url" class="panel-input" type="text"
+                             placeholder="http://localhost:13305" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-lemonade-key" class="panel-input" type="text"
+                             placeholder="No API key set" autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <div class="settings-subblock">
+                    <h3>Reasoning default</h3>
+                    <label class="settings-checkbox">
+                      <input id="settings-lemonade-thinking" type="checkbox" />
+                      <span>Enable model thinking/reasoning (Qwen3-style <code class="inline-code">enable_thinking</code>)</span>
+                    </label>
+                    <details class="settings-notes">
+                      <summary>How Lemonade thinking overrides work</summary>
+                      <p class="hint">
+                        This is the default for Lemonade models. A model-specific choice on the Models page
+                        overrides it for Hearth chat. Applied per-request (Lemonade's own model-load API
+                        silently ignores this setting, confirmed live); OpenCode uses this global default.
+                        Turning this off skips the model's reasoning phase but does <strong>not</strong>
+                        meaningfully speed up a response dominated by prompt-processing time on a large
+                        context — it only removes visibility into what the model is doing. Ignored by
+                        models/templates that don't support it.
+                      </p>
+                    </details>
+                  </div>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-lemonade" class="panel-btn" type="button">Test connection</button>
+                  </div>
+                  <p id="settings-test-lemonade-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- FastFlowLM -->
+                <div id="settings-backend-fastflowlm" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="fastflowlm" hidden>
+                  <div class="settings-card-head">
+                    <h2>FastFlowLM (Ryzen AI NPU)</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Standalone Ryzen AI NPU runtime (<code class="inline-code">flm serve</code>) managed via
+                    <code class="inline-code">flm.service</code>. Shares the NPU exclusively with Lemonade.
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-fastflowlm-url" class="panel-input" type="text"
+                             placeholder="http://127.0.0.1:52625" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-fastflowlm-key" class="panel-input" type="text"
+                             placeholder="No API key set" autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <details class="settings-notes">
+                    <summary>NPU sharing &amp; service notes</summary>
+                    <p class="hint">
+                      It shares the NPU with Lemonade — only one can hold it at a time, so loading a
+                      FastFlowLM model frees Lemonade's NPU model first (and vice-versa). Runs as a
+                      <em>system</em> unit (<code class="inline-code">flm.service</code>) since the NPU
+                      needs raised memlock; this app starts/stops it via a passwordless polkit rule.
+                    </p>
+                  </details>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-fastflowlm" class="panel-btn" type="button">Test connection</button>
+                  </div>
+                  <p id="settings-test-fastflowlm-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- q38rocm -->
+                <div id="settings-backend-q38rocm" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="q38rocm" hidden>
+                  <div class="settings-card-head">
+                    <h2>q38rocm (Qwen 3.8 27B)</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Local <code class="inline-code">q38rocm</code> runtime controlled from Models
+                    (default loaded context 131,072 tokens; model max 262,144).
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-q38rocm-url" class="panel-input" type="text"
+                             placeholder="http://127.0.0.1:8008" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-q38rocm-key" class="panel-input" type="text"
+                             placeholder="No API key set" autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <p class="hint">
+                    Hearth starts and stops the local q38rocm service from Models. Restart it here after a
+                    backend issue; an unloaded service stays unloaded. Models shows the runtime's current window.
+                  </p>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-q38rocm" class="panel-btn" type="button">Test connection</button>
+                    <button id="restart-q38rocm" class="panel-btn settings-btn-secondary" type="button">Restart q38rocm</button>
+                  </div>
+                  <p id="settings-test-q38rocm-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- llama.cpp -->
+                <div id="settings-backend-llamacpp" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="llamacpp" hidden>
+                  <div class="settings-card-head">
+                    <h2>llama.cpp (llama-server)</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Hearth loads and unloads GGUF models through <code class="inline-code">llamacpp.service</code>
+                    on port 5016 from Models. Changes apply on the next load.
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-llamacpp-url" class="panel-input" type="text"
+                             placeholder="http://127.0.0.1:5016" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">Default context size (tokens)</span>
+                      <input id="settings-llamacpp-context" class="panel-input" type="number"
+                             min="512" placeholder="8192" />
+                    </label>
+                  </div>
+                  <div class="settings-subblock">
+                    <h3>Runtime paths</h3>
+                    <div class="settings-field-grid">
+                      <label class="settings-field">
+                        <span class="settings-field-label">llama-server binary</span>
+                        <input id="settings-llamacpp-binary" class="panel-input" type="text"
+                               placeholder="llama-server (from PATH)" autocomplete="off" spellcheck="false" />
+                      </label>
+                      <label class="settings-field">
+                        <span class="settings-field-label">Model folders (OS path-separated)</span>
+                        <input id="settings-llamacpp-dirs" class="panel-input" type="text"
+                               placeholder="Default: Hugging Face cache and ~/.lmstudio/models"
+                               autocomplete="off" spellcheck="false" />
+                      </label>
+                    </div>
+                  </div>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-llamacpp" class="panel-btn" type="button">Test connection</button>
+                    <button id="restart-llamacpp" class="panel-btn settings-btn-secondary" type="button">Restart llama.cpp</button>
+                  </div>
+                  <p id="settings-test-llamacpp-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- KoboldCPP -->
+                <div id="settings-backend-kobold" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="kobold" hidden>
+                  <div class="settings-card-head">
+                    <h2>KoboldCPP</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Single-model llama.cpp GGUF server controlled via user-level
+                    <code class="inline-code">kobold.service</code> (no sudo).
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-kobold-url" class="panel-input" type="text"
+                             placeholder="http://127.0.0.1:5001" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-kobold-key" class="panel-input" type="text"
+                             placeholder="No API key set" autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <div class="settings-subblock">
+                    <h3>GPU offload (Vulkan) &amp; speculative decoding</h3>
+                    <p class="hint">Applies on the <em>next</em> Load, not live to whatever is currently running.</p>
+                    <div class="settings-field-grid">
+                      <label class="settings-field">
+                        <span class="settings-field-label">GPU layers</span>
+                        <input id="settings-kobold-gpu-layers" class="panel-input" type="text"
+                               placeholder="e.g. 99 for all, blank for CPU-only" autocomplete="off" />
+                      </label>
+                      <label class="settings-field">
+                        <span class="settings-field-label">Draft tokens per step</span>
+                        <input id="settings-kobold-draft-amount" class="panel-input" type="text"
+                               placeholder="Default 16" autocomplete="off" />
+                      </label>
+                      <label class="settings-field span-2">
+                        <span class="settings-field-label">Draft model ID</span>
+                        <input id="settings-kobold-draft-model" class="panel-input" type="text"
+                               placeholder="e.g. koboldcpp/Qwen_Qwen3-0.6B-Q8_0 (blank to disable)" autocomplete="off" />
+                      </label>
+                    </div>
+                    <details class="settings-notes">
+                      <summary>Tokenizer &amp; benchmark notes</summary>
+                      <p class="hint">
+                        GPU layers offloads to this machine's iGPU via Vulkan (try a high number like
+                        <code class="inline-code">99</code> for "all layers"; leave blank for CPU-only).
+                        A draft model must share the <em>exact same tokenizer/vocab size</em> as whichever
+                        model you Load next, or speculative decoding silently malfunctions — pairing
+                        models from the same family/release (e.g. Qwen3-8B with Qwen3-0.6B) is the safe
+                        way to guarantee that; matching-sounding names across different releases (e.g.
+                        Qwen2.5-Coder's 7B vs. its own 0.5B) are <strong>not</strong> guaranteed to match.
+                        Measured live on this machine: a matched pair gave a real but modest ~18% speedup
+                        over plain GPU decode (83% draft-token acceptance) — worth it, not a silver bullet.
+                      </p>
+                    </details>
+                  </div>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-kobold" class="panel-btn" type="button">Test connection</button>
+                  </div>
+                  <p id="settings-test-kobold-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- vLLM -->
+                <div id="settings-backend-vllm" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="vllm" hidden>
+                  <div class="settings-card-head">
+                    <h2>vLLM</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    CPU-only text-only model runtime managed via user-level
+                    <code class="inline-code">vllm.service</code> with a 65% RAM pre-flight safety check.
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-vllm-url" class="panel-input" type="text"
+                             placeholder="http://localhost:8000" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-vllm-key" class="panel-input" type="text"
+                             placeholder="No API key set" autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <details class="settings-notes">
+                    <summary>Service, memory &amp; text-only runtime constraints</summary>
+                    <p class="hint">
+                      vLLM itself has no runtime load/unload API — a <code class="inline-code">vllm
+                      serve</code> process only ever serves the one model it was started with. This app
+                      builds Load/Unload/Download/Delete on top of that anyway (Models and Downloads
+                      pages, same as LM Studio/Lemonade) by controlling a user-level systemd unit
+                      (<code class="inline-code">vllm.service</code>, no sudo needed) behind the scenes —
+                      Load rewrites its config and restarts it with the new model. Runs locally on this
+                      machine, CPU-only — this iGPU isn't a supported vLLM/ROCm target, so no GPU offload
+                      is used. Before Load ever touches the service, a pre-flight check refuses models
+                      whose download size exceeds 65% of this machine's RAM (raised from an earlier, too
+                      generous 80% after a real incident where a model that passed at 80% still hung the
+                      whole system under swap pressure once its KV cache came in) — you'll get a clear
+                      refusal instead of a stuck/crash-looping load.
+                    </p>
+                    <p class="hint">
+                      <strong>Text-only models only.</strong> Every load always runs with
+                      <code class="inline-code">--language-model-only</code> (disables all multimodal
+                      inputs), because this app never sends images to vLLM and because a real incident
+                      (2026-07-23) showed vLLM's CPU backend hangs forever — not crashes, an actual
+                      deadlock — trying to warm up a multimodal image encoder, regardless of model size or
+                      available RAM. If a model you Load never becomes ready and just sits there, check
+                      whether it's a vision/multimodal architecture (e.g. Qwen3.5-family models with an
+                      image encoder) — that's the likely cause, and there's currently no workaround short
+                      of picking a text-only model.
+                    </p>
+                  </details>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-vllm" class="panel-btn" type="button">Test connection</button>
+                  </div>
+                  <p id="settings-test-vllm-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- opencode.ai -->
+                <div id="settings-backend-opencode" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="opencode" hidden>
+                  <div class="settings-card-head">
+                    <h2>opencode.ai (remote hosted models)</h2>
+                    <span class="settings-kind-badge remote">Remote hosted</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Connects Hearth to the opencode.ai hosted model catalog (GPT/Gemini/GLM and more).
+                    The key is stored encrypted in PostgreSQL and only sent to opencode.ai.
+                    <strong>Test connection saves the selected plan and key.</strong>
+                    Get a key at <code class="inline-code">https://opencode.ai/console</code>.
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Account plan</span>
+                      <select id="settings-opencode-plan" class="panel-input" aria-label="opencode.ai account plan">
+                        <option value="go">OpenCode Go (subscription)</option>
+                        <option value="payg">Pay-as-you-go (Console credits)</option>
+                      </select>
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-opencode-key" class="panel-input" type="password"
+                             placeholder="Paste your opencode.ai API key" autocomplete="off" spellcheck="false" />
+                    </label>
+                    <label class="settings-field span-2">
+                      <span class="settings-field-label">Inference base URL (advanced override)</span>
+                      <input id="settings-opencode-url" class="panel-input" type="text"
+                             value="https://opencode.ai/inference/go/openai"
+                             aria-label="OpenCode inference base URL (advanced override)" autocomplete="off" />
+                    </label>
+                  </div>
+                  <p class="hint">
+                    Models are discovered automatically and appear in Chat, Models, agent pickers, and
+                    Model tests immediately after a successful test. Failed checks show the response
+                    returned by opencode.ai.
+                  </p>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-opencode" class="panel-btn" type="button">Test connection</button>
+                    <button id="opencode-clear-key" class="panel-btn settings-btn-secondary" type="button">Remove stored key</button>
+                  </div>
+                  <p id="settings-test-opencode-result" class="hint settings-test-result"></p>
+                </div>
               </div>
-              <p id="settings-test-lmstudio-result" class="hint"></p>
             </div>
-          </div>
+          </section>
 
-          <div class="console-card span-all">
-            <h2>Ryzen AI (Lemonade)</h2>
-            <div class="download-form">
-              <input id="settings-lemonade-url" class="panel-input" type="text" placeholder="http://localhost:13305" autocomplete="off" />
-              <input id="settings-lemonade-key" class="panel-input" type="text" placeholder="No API key set" autocomplete="off" spellcheck="false" />
-              <div class="download-row">
-                <button id="settings-test-lemonade" class="panel-btn" type="button">Test connection</button>
+          <!-- ==================== CHAT & RESEARCH ==================== -->
+          <section id="settings-panel-chat-research" class="settings-section" role="tabpanel"
+                   aria-labelledby="settings-tab-chat-research" data-settings-panel="chat-research" hidden>
+            <div class="console-grid">
+              <div class="console-card span-all">
+                <div class="settings-card-head">
+                  <h2>Web search and research</h2>
+                  <span class="settings-kind-badge">Chat feature</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Controls when Hearth searches and opens result pages. Playwright opens relevant
+                  organic pages, blocks ad and tracker requests, and does not click page controls.
+                  Disabling browser access still permits snippets.
+                </p>
+                <div class="settings-stack">
+                  <label class="settings-checkbox">
+                    <input id="settings-web-search-enabled" type="checkbox" />
+                    <span>Enable web search</span>
+                  </label>
+                  <div class="settings-field-grid three-col">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Activation mode</span>
+                      <select id="settings-web-search-mode" class="panel-input">
+                        <option value="automatic">Automatic — search when current info is useful</option>
+                        <option value="explicit">Explicit only — search only when asked</option>
+                      </select>
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">Search results</span>
+                      <input id="settings-web-search-max-results" class="panel-input" type="number"
+                             min="1" max="500" step="1" value="6" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">Max Playwright pages</span>
+                      <input id="settings-web-search-max-pages" class="panel-input" type="number"
+                             min="0" max="500" step="1" value="100" />
+                    </label>
+                  </div>
+                  <div class="settings-subblock">
+                    <h3>Browser access</h3>
+                    <div class="settings-stack">
+                      <label class="settings-checkbox">
+                        <input id="settings-web-search-browser-enabled" type="checkbox" />
+                        <span>Allow Playwright to open approved organic result pages</span>
+                      </label>
+                      <label class="settings-checkbox">
+                        <input id="settings-web-search-direct-urls" type="checkbox" />
+                        <span>Allow direct opening of URLs pasted by the user</span>
+                      </label>
+                    </div>
+                    <p class="hint">
+                      Set max pages to <strong>0</strong> for snippet-only research. Irrelevant and
+                      duplicate-domain results are skipped. Direct URLs open only when both direct URLs
+                      and Playwright are enabled.
+                    </p>
+                  </div>
+                </div>
               </div>
-              <p id="settings-test-lemonade-result" class="hint"></p>
-            </div>
-            <label class="hint" style="display: flex; align-items: center; gap: 8px; margin-top: 10px;">
-              <input id="settings-lemonade-thinking" type="checkbox" />
-              Enable model thinking/reasoning (Qwen3-style <code class="inline-code">enable_thinking</code>)
-            </label>
-            <p class="hint">
-              This is the default for Lemonade models. A model-specific choice on the Models page
-              overrides it for Hearth chat. Applied per-request (Lemonade's own model-load API
-              silently ignores this setting, confirmed live); OpenCode uses this global default. Turning this off skips the model's
-              reasoning phase but does <strong>not</strong> meaningfully speed up a response
-              dominated by prompt-processing time on a large context — it only removes visibility
-              into what the model is doing. Ignored by models/templates that don't support it.
-            </p>
-          </div>
 
-          <div class="console-card span-all">
-            <h2>q38rocm (Qwen 3.8 27B)</h2>
-            <div class="download-form">
-              <input id="settings-q38rocm-url" class="panel-input" type="text" placeholder="http://127.0.0.1:8008" autocomplete="off" />
-              <input id="settings-q38rocm-key" class="panel-input" type="text" placeholder="No API key set" autocomplete="off" spellcheck="false" />
-              <div class="download-row">
-                <button id="settings-test-q38rocm" class="panel-btn" type="button">Test connection</button>
+              <div class="console-card span-all">
+                <div class="settings-card-head">
+                  <h2>Chat request limits</h2>
+                  <span class="settings-kind-badge">Chat feature</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Ceilings Hearth enforces on its own chat requests. Clear a field to restore its
+                  built-in default. Does not affect OpenCode or Continue, which talk to backends directly.
+                </p>
+                <div class="settings-field-grid">
+                  <label class="settings-field">
+                    <span class="settings-field-label">Default max tokens</span>
+                    <input id="settings-chat-default-max-tokens" class="panel-input" type="number"
+                           min="1" max="1000000" step="1" value="32768" />
+                  </label>
+                  <label class="settings-field">
+                    <span class="settings-field-label">Max tokens cap</span>
+                    <input id="settings-chat-max-max-tokens" class="panel-input" type="number"
+                           min="1" max="1000000" step="1" value="32768" />
+                  </label>
+                  <label class="settings-field">
+                    <span class="settings-field-label">Max messages per request</span>
+                    <input id="settings-chat-max-messages" class="panel-input" type="number"
+                           min="1" max="100000" step="1" value="500" />
+                  </label>
+                  <label class="settings-field">
+                    <span class="settings-field-label">Max characters per message</span>
+                    <input id="settings-chat-max-message-chars" class="panel-input" type="number"
+                           min="1000" max="100000000" step="1" value="2000000" />
+                  </label>
+                  <label class="settings-field">
+                    <span class="settings-field-label">Max tool-call retries (rounds) per response</span>
+                    <input id="settings-chat-max-tool-rounds" class="panel-input" type="number"
+                           min="1" max="100" step="1" value="100" />
+                  </label>
+                </div>
+                <p class="hint">Higher tool-call values allow longer multi-step tool use in Hearth chat.</p>
               </div>
-              <p id="settings-test-q38rocm-result" class="hint"></p>
-            </div>
-            <div class="download-row">
-              <button id="restart-q38rocm" class="panel-btn" type="button">Restart q38rocm</button>
-            </div>
-            <p class="hint">Hearth starts and stops the local q38rocm service from Models. Restart it here after a backend issue; an unloaded service stays unloaded. The default loaded context is 131,072 tokens; the model maximum is 262,144. Models shows the runtime's current window.</p>
-          </div>
 
-          <div class="console-card span-all">
-            <h2>llama.cpp (llama-server)</h2>
-            <div class="download-form">
-              <input id="settings-llamacpp-url" class="panel-input" type="text" placeholder="http://127.0.0.1:5016" autocomplete="off" />
-              <input id="settings-llamacpp-binary" class="panel-input" type="text" placeholder="llama-server (from PATH)" autocomplete="off" spellcheck="false" />
-              <input id="settings-llamacpp-context" class="panel-input" type="number" min="512" placeholder="8192" />
-              <input id="settings-llamacpp-dirs" class="panel-input" type="text" placeholder="Default: Hugging Face cache and ~/.lmstudio/models" autocomplete="off" spellcheck="false" />
-              <div class="download-row">
-                <button id="settings-test-llamacpp" class="panel-btn" type="button">Test connection</button>
+              <div class="console-card span-all">
+                <div class="settings-card-head">
+                  <h2>Image generation</h2>
+                  <span class="settings-kind-badge">Local media</span>
+                </div>
+                <p class="hint">
+                  Generate images locally with a supported image model loaded in Lemonade. The current
+                  verified local image model is Anima-Turbo; model availability depends on the
+                  installed Lemonade runtime and hardware.
+                </p>
               </div>
-              <p id="settings-test-llamacpp-result" class="hint"></p>
             </div>
-            <div class="download-row">
-              <button id="restart-llamacpp" class="panel-btn" type="button">Restart llama.cpp</button>
-            </div>
-            <p class="hint">Hearth loads and unloads GGUF models through llamacpp.service on port 5016 from Models. Model folders are separated by the OS path separator. Changes apply on the next load.</p>
-          </div>
+          </section>
 
-
-          <div class="console-card span-all">
-            <h2>vLLM</h2>
-            <p class="hint">
-              vLLM itself has no runtime load/unload API — a <code class="inline-code">vllm
-              serve</code> process only ever serves the one model it was started with. This app
-              builds Load/Unload/Download/Delete on top of that anyway (Models and Downloads
-              pages, same as LM Studio/Lemonade) by controlling a user-level systemd unit
-              (<code class="inline-code">vllm.service</code>, no sudo needed) behind the scenes —
-              Load rewrites its config and restarts it with the new model. Runs locally on this
-              machine, CPU-only — this iGPU isn't a supported vLLM/ROCm target, so no GPU offload
-              is used. Before Load ever touches the service, a pre-flight check refuses models
-              whose download size exceeds 65% of this machine's RAM (raised from an earlier, too
-              generous 80% after a real incident where a model that passed at 80% still hung the
-              whole system under swap pressure once its KV cache came in) — you'll get a clear
-              refusal instead of a stuck/crash-looping load.
-            </p>
-            <p class="hint">
-              <strong>Text-only models only.</strong> Every load always runs with
-              <code class="inline-code">--language-model-only</code> (disables all multimodal
-              inputs), because this app never sends images to vLLM and because a real incident
-              (2026-07-23) showed vLLM's CPU backend hangs forever — not crashes, an actual
-              deadlock — trying to warm up a multimodal image encoder, regardless of model size or
-              available RAM. If a model you Load never becomes ready and just sits there, check
-              whether it's a vision/multimodal architecture (e.g. Qwen3.5-family models with an
-              image encoder) — that's the likely cause, and there's currently no workaround short
-              of picking a text-only model.
-            </p>
-            <div class="download-form">
-              <input id="settings-vllm-url" class="panel-input" type="text" placeholder="http://localhost:8000" autocomplete="off" />
-              <input id="settings-vllm-key" class="panel-input" type="text" placeholder="No API key set" autocomplete="off" spellcheck="false" />
-              <div class="download-row">
-                <button id="settings-test-vllm" class="panel-btn" type="button">Test connection</button>
+          <!-- ==================== OPENCODE & CLIENTS ==================== -->
+          <section id="settings-panel-opencode" class="settings-section" role="tabpanel"
+                   aria-labelledby="settings-tab-opencode" data-settings-panel="opencode" hidden>
+            <div class="console-grid">
+              <div class="console-card span-all">
+                <div class="settings-card-head">
+                  <h2>Default LAN model (OpenCode)</h2>
+                  <span class="settings-kind-badge">Client config</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Default model written into OpenCode's generated config (Help page), grouped by serving
+                  backend with each backend's reported compute path. Every model remains selectable in
+                  OpenCode/Continue either way.
+                </p>
+                <div class="settings-field-grid single-col">
+                  <label class="settings-field">
+                    <span class="settings-field-label">Default model</span>
+                    <select id="settings-default-model" class="panel-input" aria-label="Default LAN model">
+                      <option value="">Auto (recommended)</option>
+                    </select>
+                  </label>
+                </div>
+                <details class="settings-notes">
+                  <summary>Auto selection &amp; NPU guidance</summary>
+                  <p class="hint">
+                    Choose an option marked <strong>NPU</strong> for full NPU inference (a model name
+                    ending in “NPU” does not guarantee that its installed recipe uses the NPU). "Auto"
+                    picks whatever's already loaded, falling back to the Ryzen AI NPU model — good for
+                    a quick warm start, but the NPU is slow enough (~5 tok/s) that a large coding turn
+                    can outlast OpenCode's own client-side timeout and look like it "didn't respond."
+                    Pin a specific faster backend here instead if that keeps happening.
+                  </p>
+                </details>
               </div>
-              <p id="settings-test-vllm-result" class="hint"></p>
-            </div>
-          </div>
 
-          <div class="console-card span-all">
-            <h2>opencode.ai (remote hosted models)</h2>
-            <p class="hint">
-              Connects Hearth to the opencode.ai hosted model catalog (GPT/Gemini/GLM and
-              more) through its OpenAI-compatible inference endpoint with your opencode.ai
-              API key. Models are discovered automatically; download and deletion stay
-              with the opencode.ai account. The key is stored encrypted in PostgreSQL and
-              only sent to opencode.ai. <strong>Test connection saves the selected plan and key.</strong>
-              Models appear in Chat, on the Models page, in agent assignment pickers, and in
-              Model tests immediately after a successful test. Failed checks show the
-              response returned by opencode.ai. Get a key at
-              <code class="inline-code">https://opencode.ai/console</code>.
-            </p>
-            <div class="download-form">
-              <label style="display:flex;flex-direction:column;gap:4px">
-                <span class="hint">Account plan</span>
-                <select id="settings-opencode-plan" class="panel-input" aria-label="opencode.ai account plan">
-                  <option value="go">OpenCode Go (subscription)</option>
-                  <option value="payg">Pay-as-you-go (Console credits)</option>
-                </select>
-              </label>
-              <input id="settings-opencode-url" class="panel-input" type="text"
-                     value="https://opencode.ai/inference/go/openai"
-                     aria-label="OpenCode inference base URL (advanced override)" autocomplete="off" />
-              <input id="settings-opencode-key" class="panel-input" type="password"
-                     placeholder="Paste your opencode.ai API key" autocomplete="off" spellcheck="false" />
-              <div class="download-row">
-                <button id="settings-test-opencode" class="panel-btn" type="button">Test connection</button>
-                <button id="opencode-clear-key" class="panel-btn" type="button">Remove stored key</button>
+              <div class="console-card">
+                <div class="settings-card-head">
+                  <h2>OpenCode compaction</h2>
+                  <span class="settings-kind-badge">Client config</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Automatic compaction summarizes older turns before the loaded context fills. Leave
+                  Keep and Buffer blank to size them from the selected model's loaded context
+                  (overrides are bounded by the context-based safety formula).
+                </p>
+                <div class="settings-stack">
+                  <label class="settings-checkbox">
+                    <input id="settings-opencode-compaction-auto" type="checkbox" />
+                    <span>Automatically compact OpenCode conversations</span>
+                  </label>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Keep tokens</span>
+                      <input id="settings-opencode-compaction-keep-tokens" class="panel-input" type="number"
+                             min="0" max="10000000" step="1" placeholder="Automatic from loaded context" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">Buffer tokens (optional override)</span>
+                      <input id="settings-opencode-compaction-buffer" class="panel-input" type="number"
+                             min="0" max="10000000" step="1" placeholder="Automatic from loaded context" />
+                    </label>
+                  </div>
+                </div>
               </div>
-              <p id="settings-test-opencode-result" class="hint"></p>
-            </div>
-          </div>
 
-          <div class="console-card span-all">
-            <h2>Image generation</h2>
-            <p class="hint">
-              Generate images locally with a supported image model loaded in Lemonade. The current
-              verified local image model is Anima-Turbo; model availability depends on the
-              installed Lemonade runtime and hardware.
-            </p>
-          </div>
-
-          <div class="console-card span-all">
-            <h2>KoboldCPP</h2>
-            <p class="hint">
-              A llama.cpp GGUF server that serves one model at a time. Like vLLM it has no runtime
-              load API — this app builds Load/Unload/Download/Delete on top by controlling a
-              user-level systemd unit (<code class="inline-code">kobold.service</code>, no sudo).
-            </p>
-            <div class="download-form">
-              <input id="settings-kobold-url" class="panel-input" type="text" placeholder="http://127.0.0.1:5001" autocomplete="off" />
-              <input id="settings-kobold-key" class="panel-input" type="text" placeholder="No API key set" autocomplete="off" spellcheck="false" />
-              <div class="download-row">
-                <button id="settings-test-kobold" class="panel-btn" type="button">Test connection</button>
+              <div class="console-card">
+                <div class="settings-card-head">
+                  <h2>OpenCode context</h2>
+                  <span class="settings-kind-badge">Client config</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Controls the context window advertised in generated OpenCode configs. When enabled,
+                  each model advertises its real loaded context so requests don't exceed the server's
+                  active window.
+                </p>
+                <div class="settings-stack">
+                  <label class="settings-checkbox">
+                    <input id="settings-opencode-advertise-loaded-context" type="checkbox" checked />
+                    <span>Advertise each model's real loaded context</span>
+                  </label>
+                  <div class="settings-field-grid single-col">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Fallback context (optional)</span>
+                      <input id="settings-opencode-context-fallback" class="panel-input" type="number"
+                             min="1" max="10000000" step="1" placeholder="Per-backend default" />
+                    </label>
+                  </div>
+                  <p class="hint">
+                    Applies only to models whose real context can't be detected (e.g. not currently
+                    loaded); leave blank to keep each backend's tuned default.
+                  </p>
+                </div>
               </div>
-              <p id="settings-test-kobold-result" class="hint"></p>
             </div>
-            <p class="hint" style="margin-top: 14px;">
-              <strong>GPU offload (Vulkan) &amp; speculative decoding (2026-07-27):</strong>
-              applies on the <em>next</em> Load, not live to whatever's currently running. GPU
-              layers offloads to this machine's iGPU via Vulkan (try a high number like
-              <code class="inline-code">99</code> for "all layers"; leave blank for CPU-only).
-              A draft model must share the <em>exact same tokenizer/vocab size</em> as whichever
-              model you Load next, or speculative decoding silently malfunctions — pairing
-              models from the same family/release (e.g. Qwen3-8B with Qwen3-0.6B) is the safe
-              way to guarantee that; matching-sounding names across different releases (e.g.
-              Qwen2.5-Coder's 7B vs. its own 0.5B) are <strong>not</strong> guaranteed to match.
-              Measured live on this machine: a matched pair gave a real but modest ~18% speedup
-              over plain GPU decode (83% draft-token acceptance) — worth it, not a silver bullet.
-            </p>
-            <div class="download-form">
-              <input id="settings-kobold-gpu-layers" class="panel-input" type="text" placeholder="GPU layers (e.g. 99 for all, blank for CPU-only)" autocomplete="off" />
-              <input id="settings-kobold-draft-model" class="panel-input" type="text" placeholder="Draft model id (e.g. koboldcpp/Qwen_Qwen3-0.6B-Q8_0), blank to disable" autocomplete="off" />
-              <input id="settings-kobold-draft-amount" class="panel-input" type="text" placeholder="Draft tokens per step (default 16)" autocomplete="off" />
-            </div>
-          </div>
+          </section>
 
-          <div class="console-card span-all">
-            <h2>FastFlowLM (Ryzen AI NPU)</h2>
-            <p class="hint">
-              The Ryzen AI NPU runtime run standalone (<code class="inline-code">flm serve</code>).
-              It shares the NPU with Lemonade — only one can hold it at a time, so loading a
-              FastFlowLM model frees Lemonade's NPU model first (and vice-versa). Runs as a
-              <em>system</em> unit (<code class="inline-code">flm.service</code>) since the NPU
-              needs raised memlock; this app starts/stops it via a passwordless polkit rule.
-            </p>
-            <div class="download-form">
-              <input id="settings-fastflowlm-url" class="panel-input" type="text" placeholder="http://127.0.0.1:52625" autocomplete="off" />
-              <input id="settings-fastflowlm-key" class="panel-input" type="text" placeholder="No API key set" autocomplete="off" spellcheck="false" />
-              <div class="download-row">
-                <button id="settings-test-fastflowlm" class="panel-btn" type="button">Test connection</button>
+          <!-- ==================== NETWORK & ACCESS ==================== -->
+          <section id="settings-panel-network" class="settings-section" role="tabpanel"
+                   aria-labelledby="settings-tab-network" data-settings-panel="network" hidden>
+            <div class="console-grid">
+              <div class="console-card span-all">
+                <div class="settings-card-head">
+                  <h2>Tailscale</h2>
+                  <span class="settings-kind-badge">Remote access</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  A second reachability path alongside the LAN for devices on your
+                  <a href="https://tailscale.com/" target="_blank" rel="noopener">Tailscale</a>
+                  tailnet — same Caddy ports, bearer tokens, and CA cert, using your Tailscale IP.
+                  The Help page's LAN config always stays LAN; enabling this adds a second
+                  Continue/OpenCode config pair alongside it.
+                </p>
+                <p id="settings-tailscale-detected" class="hint settings-status-callout"></p>
+                <div class="settings-stack">
+                  <label class="settings-checkbox">
+                    <input id="settings-tailscale-enabled" type="checkbox" />
+                    <span>Show the Tailscale section (and configs) on the Help page</span>
+                  </label>
+                  <div class="settings-field-grid single-col">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Manual IP override (optional)</span>
+                      <input id="settings-tailscale-ip-override" class="panel-input" type="text"
+                             placeholder="Only needed if auto-detection above fails" autocomplete="off" />
+                    </label>
+                  </div>
+                </div>
               </div>
-              <p id="settings-test-fastflowlm-result" class="hint"></p>
+
+              <div class="console-card">
+                <div class="settings-card-head">
+                  <h2>Caddy (LAN access)</h2>
+                  <span class="settings-kind-badge">Read-only</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Parsed live from <code class="inline-code">/etc/caddy/Caddyfile</code> (edit that
+                  file and reload Caddy to change). Shows the general-purpose "lan" bearer token;
+                  OpenCode and Continue each use dedicated tokens embedded in the Help page configs.
+                </p>
+                <div id="settings-caddy-info" class="hint settings-status-callout"></div>
+                <div class="settings-test-grid">
+                  <button id="settings-test-caddy-lmstudio" class="panel-btn settings-btn-secondary" type="button">Test LM Studio</button>
+                  <button id="settings-test-caddy-lemonade" class="panel-btn settings-btn-secondary" type="button">Test Ryzen AI</button>
+                  <button id="settings-test-caddy-vllm" class="panel-btn settings-btn-secondary" type="button">Test vLLM</button>
+                  <button id="settings-test-caddy-kobold" class="panel-btn settings-btn-secondary" type="button">Test KoboldCPP</button>
+                  <button id="settings-test-caddy-fastflowlm" class="panel-btn settings-btn-secondary" type="button">Test FastFlowLM</button>
+                </div>
+                <p id="settings-test-caddy-result" class="hint settings-test-result"></p>
+              </div>
+
+              <div class="console-card">
+                <div class="settings-card-head">
+                  <h2>Tailscale (via Caddy)</h2>
+                  <span class="settings-kind-badge">Diagnostics</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Same checks as Caddy (LAN access), routed through the Tailscale IP instead of
+                  localhost — confirms Caddy has a site block matching that address (save any manual
+                  IP override above first).
+                </p>
+                <div class="settings-test-grid">
+                  <button id="settings-test-tailscale-lmstudio" class="panel-btn settings-btn-secondary" type="button">Test LM Studio</button>
+                  <button id="settings-test-tailscale-lemonade" class="panel-btn settings-btn-secondary" type="button">Test Ryzen AI</button>
+                  <button id="settings-test-tailscale-vllm" class="panel-btn settings-btn-secondary" type="button">Test vLLM</button>
+                  <button id="settings-test-tailscale-kobold" class="panel-btn settings-btn-secondary" type="button">Test KoboldCPP</button>
+                  <button id="settings-test-tailscale-fastflowlm" class="panel-btn settings-btn-secondary" type="button">Test FastFlowLM</button>
+                </div>
+                <p id="settings-test-tailscale-result" class="hint settings-test-result"></p>
+              </div>
             </div>
-          </div>
+          </section>
 
-          <div class="console-card span-all">
-            <h2>Default LAN model (OpenCode)</h2>
-            <p class="hint">
-              Which model OpenCode's generated config (Help page) defaults to, grouped by
-              serving backend. Each option also shows the compute path reported by that backend;
-              choose an option marked <strong>NPU</strong> for full NPU inference (a model name
-              ending in “NPU” does not guarantee that its installed recipe uses the NPU). "Auto" picks
-              whatever's already loaded, falling back to the Ryzen AI NPU model — good for a
-              quick warm start, but the NPU is slow enough (~5 tok/s) that a large coding turn
-              can outlast OpenCode's own client-side timeout and look like it "didn't respond."
-              Pin a specific faster backend here instead if that keeps happening; this only
-              changes the <em>default</em> — every model is still listed and selectable in
-              OpenCode/Continue's config either way.
-            </p>
-            <select id="settings-default-model" class="panel-input">
-              <option value="">Auto (recommended)</option>
-            </select>
-          </div>
-
-          <div class="console-card span-all">
-            <h2>Web search and research</h2>
-            <p class="hint">
-              Controls when Hearth searches and opens result pages. Playwright opens relevant
-              organic pages, blocks ad and tracker requests, and does not click page controls.
-              Higher page limits support broad research while relevance and domain diversity
-              keep fetched pages focused. Disabling browser access still permits snippets.
-            </p>
-            <div class="download-form">
-              <label class="hint" style="display: flex; align-items: center; gap: 8px;">
-                <input id="settings-web-search-enabled" type="checkbox" />
-                Enable web search
-              </label>
-              <label class="hint" for="settings-web-search-mode">Activation mode</label>
-              <select id="settings-web-search-mode" class="panel-input">
-                <option value="automatic">Automatic — search when current information is useful</option>
-                <option value="explicit">Explicit only — search only when the user asks</option>
-              </select>
-              <div class="download-row">
-                <label class="hint">
-                  Search results
-                  <input id="settings-web-search-max-results" class="panel-input" type="number"
-                         min="1" max="500" step="1" value="6" />
+          <!-- ==================== SERVICES ==================== -->
+          <section id="settings-panel-services" class="settings-section" role="tabpanel"
+                   aria-labelledby="settings-tab-services" data-settings-panel="services" hidden>
+            <div class="console-grid">
+              <div class="console-card">
+                <div class="settings-card-head">
+                  <h2>Service controls</h2>
+                  <span class="settings-kind-badge">Operations</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Restart model backend services if a client is stuck. Loaded models may need to be
+                  loaded again afterward.
+                </p>
+                <div class="settings-service-checks">
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="LM Studio" checked /><span>LM Studio</span></label>
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="Lemonade" checked /><span>Lemonade (Ryzen AI)</span></label>
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="vLLM" checked /><span>vLLM</span></label>
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="KoboldCPP" checked /><span>KoboldCPP</span></label>
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="q38rocm" checked /><span>q38rocm</span></label>
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="FastFlowLM" checked /><span>FastFlowLM</span></label>
+                </div>
+                <label class="settings-checkbox" style="margin-top: 12px;">
+                  <input id="restart-preserve-mandatory" type="checkbox" checked />
+                  <span>Preserve mandatory models (RAG, STT, TTS)</span>
                 </label>
-                <label class="hint">
-                  Maximum relevant pages opened with Playwright
-                  <input id="settings-web-search-max-pages" class="panel-input" type="number"
-                         min="0" max="500" step="1" value="100" />
-                </label>
+                <div class="settings-card-actions">
+                  <button id="restart-backends" class="panel-btn" type="button">Restart selected backends</button>
+                  <button id="restart-hearth" class="panel-btn settings-btn-secondary" type="button">Restart Hearth</button>
+                </div>
+                <div id="restart-status" class="hint settings-test-result" aria-live="polite"></div>
+                <div id="restart-results" class="hint" aria-live="polite"></div>
               </div>
-              <label class="hint" style="display: flex; align-items: center; gap: 8px;">
-                <input id="settings-web-search-browser-enabled" type="checkbox" />
-                Allow Playwright to open approved organic result pages
-              </label>
-              <label class="hint" style="display: flex; align-items: center; gap: 8px;">
-                <input id="settings-web-search-direct-urls" type="checkbox" />
-                Allow direct opening of URLs pasted by the user
-              </label>
-              <p class="hint">
-                Set pages to <strong>0</strong> for snippet-only research. Irrelevant and
-                duplicate-domain results are skipped. Direct URLs are opened only when both
-                direct URLs and Playwright are enabled.
-              </p>
-            </div>
-          </div>
 
-          <div class="console-card span-all">
-            <h2>Tailscale</h2>
-            <p class="hint">
-              A second reachability path alongside the LAN, for a device that's on this
-              machine's <a href="https://tailscale.com/" target="_blank" rel="noopener">Tailscale</a>
-              tailnet — same Caddy ports, same bearer tokens, same CA cert, just a different IP.
-              The Help page's LAN config always stays LAN; when this is on, it also shows a
-              second, independent Continue/OpenCode config pair pre-built with the Tailscale IP
-              — both are shown together, nothing gets replaced. See the Help page for the full
-              DNS links for the browser app and certificate download. Backend API configs
-              use the numeric Tailscale IP on their Caddy ports.
-            </p>
-            <p id="settings-tailscale-detected" class="hint"></p>
-            <label class="hint" style="display: flex; align-items: center; gap: 8px;">
-              <input id="settings-tailscale-enabled" type="checkbox" />
-              Show the Tailscale section (and configs) on the Help page
-            </label>
-            <input id="settings-tailscale-ip-override" class="panel-input" type="text"
-                   placeholder="Manual IP override (optional) — only needed if auto-detection above fails"
-                   autocomplete="off" style="margin-top: 10px;" />
-          </div>
-
-          <div class="console-card span-all">
-            <h2>Chat request limits</h2>
-            <p class="hint">
-              Ceilings the app enforces on Hearth's own chat requests. A request that doesn't ask
-              for a specific <code class="inline-code">max_tokens</code> uses <strong>Default max
-              tokens</strong>, which ships set to the cap. Clear a field to restore its built-in
-              default. These do not affect OpenCode/Continue, which talk to the backends directly.
-            </p>
-            <div class="download-row">
-              <label class="hint">
-                Default max tokens
-                <input id="settings-chat-default-max-tokens" class="panel-input" type="number"
-                       min="1" max="1000000" step="1" value="32768" />
-              </label>
-              <label class="hint">
-                Max tokens cap
-                <input id="settings-chat-max-max-tokens" class="panel-input" type="number"
-                       min="1" max="1000000" step="1" value="32768" />
-              </label>
-            </div>
-            <div class="download-row">
-              <label class="hint">
-                Max messages per request
-                <input id="settings-chat-max-messages" class="panel-input" type="number"
-                       min="1" max="100000" step="1" value="500" />
-              </label>
-              <label class="hint">
-                Max characters per message
-                <input id="settings-chat-max-message-chars" class="panel-input" type="number"
-                       min="1000" max="100000000" step="1" value="2000000" />
-              </label>
-            </div>
-            <div class="download-row">
-              <label class="hint">
-                Max tool-call retries (rounds) per response
-                <input id="settings-chat-max-tool-rounds" class="panel-input" type="number"
-                       min="1" max="100" step="1" value="100" />
-              </label>
-            </div>
-            <p class="hint">Higher values allow longer multi-step tool use. This applies to Hearth chat and does not change OpenCode/Continue.</p>
-          </div>
-
-          <div class="console-card span-all">
-            <h2>OpenCode compaction</h2>
-            <p class="hint">
-              Automatic compaction is on by default so OpenCode summarizes older turns before
-              the loaded context fills. A model still has a finite context window; if a turn
-              exceeds its loaded limit, use a larger model or increase its loading ctx-size.
-              Turn compaction off to keep the full transcript when you prefer.
-              Leave Keep and Buffer blank to size them from the selected model's loaded context.
-              Overrides are bounded by the context-based safety formula.
-            </p>
-            <div class="download-row">
-              <label class="hint"><input id="settings-opencode-compaction-auto" type="checkbox" /> Automatically compact OpenCode conversations</label>
-              <label class="hint">
-                Keep tokens
-                <input id="settings-opencode-compaction-keep-tokens" class="panel-input" type="number"
-                       min="0" max="10000000" step="1" placeholder="Automatic from loaded context" />
-              </label>
-              <label class="hint">
-                Buffer tokens (optional override)
-                <input id="settings-opencode-compaction-buffer" class="panel-input" type="number"
-                       min="0" max="10000000" step="1"
-                       placeholder="Automatic from loaded context" />
-              </label>
-            </div>
-          </div>
-
-          <div class="console-card span-all">
-            <h2>OpenCode context</h2>
-            <p class="hint">
-              Also baked into the generated OpenCode config. When on (default), each model
-              advertises the context its backend is <em>actually</em> loaded with, so OpenCode
-              never builds a request larger than the server's real window — a real report had
-              a model loaded in LM Studio at 8192 while the config claimed 32768, producing
-              "request (29899 tokens) exceeds the available context size (8192 tokens)". Turn
-              this off to always advertise the fixed per-backend defaults.
-              <strong>Fallback context</strong> applies only to models whose real context can't
-              be detected (e.g. not currently loaded); leave it blank to keep each backend's
-              tuned default.
-            </p>
-            <div class="download-form">
-              <label class="hint" style="display: flex; align-items: center; gap: 8px;">
-                <input id="settings-opencode-advertise-loaded-context" type="checkbox" checked />
-                Advertise each model's real loaded context
-              </label>
-              <div class="download-row">
-                <label class="hint">
-                  Fallback context (optional)
-                  <input id="settings-opencode-context-fallback" class="panel-input" type="number"
-                         min="1" max="10000000" step="1"
-                         placeholder="Per-backend default" />
-                </label>
+              <div class="console-card">
+                <div class="settings-card-head">
+                  <h2>Live service status</h2>
+                  <span class="settings-kind-badge">Auto-refreshing</span>
+                </div>
+                <div id="lemonade-sudo-status" class="hint settings-lemonade-status"></div>
+                <div class="settings-subblock" style="margin-top: 8px; padding-top: 10px;">
+                  <h3>Individual backend controls</h3>
+                  <div id="backend-controls" class="hint settings-backend-controls"></div>
+                </div>
+                <div id="restart-history" class="hint settings-restart-history"></div>
               </div>
             </div>
-          </div>
+          </section>
 
-          <div class="console-card span-all">
-            <button id="settings-save-btn" class="panel-btn" type="submit">Save</button>
+          <div class="settings-save-bar">
+            <span id="settings-dirty-status" class="hint settings-dirty-status">
+              Overrides take effect immediately after saving.
+            </span>
+            <button id="settings-save-btn" class="panel-btn" type="submit">Save settings</button>
           </div>
-        </div>
         </form>
-
-        <div class="console-grid">
-          <div class="console-card span-all">
-            <h2>Caddy (LAN access)</h2>
-            <p class="hint">
-              Read-only — parsed live from <code class="inline-code">/etc/caddy/Caddyfile</code>
-              (this app doesn't write to it; edit that file and reload Caddy yourself to change
-              anything here). Same CA cert as the Help page's Continue/OpenCode configs; the
-              token shown below is the general-purpose "lan" one (manual/ad-hoc use) — OpenCode
-              and Continue each get their own dedicated token, embedded directly in their
-              generated configs in the Help page, not shown here.
-            </p>
-            <div id="settings-caddy-info" class="hint"></div>
-            <div class="download-row">
-              <button id="settings-test-caddy-lmstudio" class="panel-btn" type="button">Test LM Studio via Caddy</button>
-              <button id="settings-test-caddy-lemonade" class="panel-btn" type="button">Test Ryzen AI via Caddy</button>
-              <button id="settings-test-caddy-vllm" class="panel-btn" type="button">Test vLLM via Caddy</button>
-              <button id="settings-test-caddy-kobold" class="panel-btn" type="button">Test KoboldCPP via Caddy</button>
-              <button id="settings-test-caddy-fastflowlm" class="panel-btn" type="button">Test FastFlowLM via Caddy</button>
-            </div>
-            <p id="settings-test-caddy-result" class="hint"></p>
-          </div>
-
-          <div class="console-card span-all">
-            <h2>Tailscale (via Caddy)</h2>
-            <p class="hint">
-              Same checks as "Caddy (LAN access)" above, but through the Tailscale IP instead
-              of localhost — confirms Caddy actually has a site block matching that address
-              (save any manual IP override above first if auto-detection isn't finding one).
-            </p>
-            <div class="download-row">
-              <button id="settings-test-tailscale-lmstudio" class="panel-btn" type="button">Test LM Studio via Tailscale</button>
-              <button id="settings-test-tailscale-lemonade" class="panel-btn" type="button">Test Ryzen AI via Tailscale</button>
-              <button id="settings-test-tailscale-vllm" class="panel-btn" type="button">Test vLLM via Tailscale</button>
-              <button id="settings-test-tailscale-kobold" class="panel-btn" type="button">Test KoboldCPP via Tailscale</button>
-              <button id="settings-test-tailscale-fastflowlm" class="panel-btn" type="button">Test FastFlowLM via Tailscale</button>
-            </div>
-            <p id="settings-test-tailscale-result" class="hint"></p>
-          </div>
-        </div>
       </div>
     </main>
   </div>
