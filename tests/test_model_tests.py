@@ -515,6 +515,28 @@ class ModelTestAPITests(unittest.TestCase):
             with patch.object(self.registry, 'list', return_value=[{'status':'running'}]):
                 self.assertEqual(self.client.post('/api/model-tests/reset-profile', json={'backend':TARGET['backend'],'model':TARGET['id']}, headers=self.headers).status_code, 409)
 
+    def test_catalog_and_tabs_render_built_in_and_custom_scenarios(self):
+        self.login()
+        custom = [{'id': 'c1', 'name': 'Math check', 'prompt': 'What is 3+4?',
+                   'expected_answer': '7', 'match_mode': 'contains', 'enabled': True}]
+        with patch.object(app.model_test_scenario_store, 'list_scenarios', return_value=custom):
+            response = self.client.get('/api/model-tests/catalog')
+        self.assertEqual(response.status_code, 200)
+        payload = response.json
+        scenarios = payload['scenarios']
+        types = {t['id'] for t in payload['types']}
+        self.assertTrue({'core', 'tools', 'opencode', 'extra', 'iq', 'security', 'custom'}.issubset(types))
+        self.assertTrue(any(s['name'] == 'plain-chat' and s['type'] == 'core' and s['description'] for s in scenarios))
+        self.assertTrue(any(s['name'] == 'opencode-build' and s['type'] == 'opencode' for s in scenarios))
+        self.assertTrue(any(s['name'] == 'Math check' and s['type'] == 'custom' and 'Expected (contains): 7' in s['description'] for s in scenarios))
+
+        page = self.client.get('/model-tests')
+        self.assertEqual(page.status_code, 200)
+        html = page.get_data(as_text=True)
+        self.assertIn('id="model-tests-view-execution-tab"', html)
+        self.assertIn('id="model-tests-view-scenarios-tab"', html)
+        self.assertIn('id="scenarios-catalog-table"', html)
+
 
 class ModelHandoffTests(unittest.TestCase):
     def test_batch_handoff_reuses_npu_lock_without_manual_pause(self):
@@ -525,7 +547,7 @@ class ModelHandoffTests(unittest.TestCase):
             stack.enter_context(patch.object(app.fastflowlm, '_PAUSED_FILE', root / 'paused'))
             stack.enter_context(patch.object(app.fastflowlm, '_systemctl'))
             stack.enter_context(patch.object(app.fastflowlm, '_write_active'))
-            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm):
+            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm, app.llamacpp):
                 stack.enter_context(patch.object(client, 'list_models', return_value=[]))
             stack.enter_context(patch.object(app.fastflowlm, 'list_models', return_value=[
                 {'id':'flm/previous','state':'loaded','type':'llm'}]))
@@ -541,7 +563,7 @@ class ModelHandoffTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             directory = stack.enter_context(tempfile.TemporaryDirectory())
             stack.enter_context(patch.object(app.fastflowlm, '_PAUSED_FILE', Path(directory) / 'paused'))
-            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm):
+            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm, app.llamacpp):
                 stack.enter_context(patch.object(client, 'list_models', return_value=[]))
             stack.enter_context(patch.object(app.fastflowlm, 'list_models', return_value=[
                 {'id':'flm/previous','state':'loaded','type':'llm'}]))
@@ -708,6 +730,7 @@ class ModelHandoffVerificationTests(unittest.TestCase):
              patch.object(app.vllm, 'list_models', return_value=[]), \
              patch.object(app.kobold, 'list_models', return_value=[resident]), \
              patch.object(app.q38rocm, 'list_models', return_value=[]), \
+             patch.object(app.llamacpp, 'list_models', return_value=[]), \
              patch.object(app.fastflowlm, 'list_models', return_value=[]), \
              patch.object(app.kobold, 'unload_model', unload_resident), \
              patch.object(app.resource_guard, 'check_available_memory', return_value=None):
@@ -723,6 +746,7 @@ class ModelHandoffVerificationTests(unittest.TestCase):
              patch.object(app.vllm, 'list_models', return_value=[]), \
              patch.object(app.kobold, 'list_models', return_value=[]), \
              patch.object(app.q38rocm, 'list_models', return_value=[]), \
+             patch.object(app.llamacpp, 'list_models', return_value=[]), \
              patch.object(app.fastflowlm, 'list_models', return_value=[]):
             loaded = app._test_loaded_reasoning_models()
         self.assertEqual([(m['backend'], m['id']) for m in loaded], [('lmstudio', 'target')])

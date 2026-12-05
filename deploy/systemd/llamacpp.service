@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=%h/.config/llamacpp/service.env
-ExecStart=/bin/sh -c 'exec "$LLAMACPP_BIN" -m "$LLAMACPP_MODEL" -c "$LLAMACPP_CTX" --host 127.0.0.1 --port "$LLAMACPP_PORT" ${LLAMACPP_NGL:+-ngl "$LLAMACPP_NGL"}'
+ExecStart=/bin/sh -c 'exec "$LLAMACPP_BIN" -m "$LLAMACPP_MODEL" -c "$LLAMACPP_CTX" --parallel "${LLAMACPP_PARALLEL:-1}" --host 127.0.0.1 --port "$LLAMACPP_PORT" ${LLAMACPP_NGL:+-ngl "$LLAMACPP_NGL"}'
 Restart=no
 
 [Install]

@@ -228,6 +228,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_model_configured_context_id
     ON model_configured_context (backend, lower(model_id));
 COMMENT ON TABLE model_configured_context IS
     'Admin-selected served context window per model, applied on load and used when Hearth generates client configurations.';
+CREATE TABLE IF NOT EXISTS model_display_names (
+    backend TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    short_name TEXT NOT NULL,
+    display_label TEXT NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (backend, model_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_model_display_names_ci
+    ON model_display_names (backend, lower(model_id));
+COMMENT ON TABLE model_display_names IS
+    'Canonical short model names and "<short model name> - <backend>" dropdown labels stored per backend and model ID.';
 CREATE TABLE IF NOT EXISTS model_metadata_migrations (
     key TEXT PRIMARY KEY,
     migrated_at DOUBLE PRECISION NOT NULL

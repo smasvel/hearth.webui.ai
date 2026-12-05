@@ -8,7 +8,7 @@
   <title>Hearth</title>
   <link rel="stylesheet" href="{{ asset('style.css') }}" />
 </head>
-<body>
+<body class="chat-page">
   <div class="app">
     <div id="sidebar-overlay" class="sidebar-overlay"></div>
     <aside id="sidebar" class="sidebar">
@@ -42,32 +42,17 @@
         <select id="model-select" data-preferred-model="{{ chat_model or '' }}">
           <option value="">No model loaded</option>
         </select>
-        {% if is_admin %}
-        <div id="system-stats" class="system-stats" title="System CPU / RAM / disk usage">
-          <span id="stat-cpu">CPU –</span>
-          <span id="stat-ram">RAM –</span>
-          <span id="stat-disk">Disk –</span>
-          <span id="stat-temp"></span>
-        </div>
-        {% endif %}
+        {% include '_main_nav.html' %}
+        {% include '_system_stats.html' %}
         <div class="chat-header-actions">
           {% if agentic_workflow_enabled %}
-          <a href="{{ url_for('agents_page') }}" class="icon-btn text-icon-btn" title="Assign persistent project work">Agents</a>
           <button id="chat-create-agent-btn" type="button" class="icon-btn text-icon-btn"
                   data-draft-url="{{ url_for('agents_new_page') }}"
                   data-schedules-url="{{ url_for('agents_schedules_page') }}">Create agent task</button>
           {% endif %}
           {% if is_admin %}
-          <a href="{{ url_for('models_page') }}" class="icon-btn text-icon-btn" title="Manage models">Models</a>
-          <a href="{{ url_for('downloads_page') }}" class="icon-btn text-icon-btn" title="Download models">Downloads</a>
-          <a href="{{ url_for('browse_history_page') }}" class="icon-btn text-icon-btn" title="AI browser history">History</a>
-          <a href="{{ url_for('metrics_page') }}" class="icon-btn text-icon-btn" title="Performance metrics">Metrics</a>
-          <a href="{{ url_for('live_logs_page') }}" class="icon-btn text-icon-btn" title="Live developer logs">Live logs</a>
           <button id="security-scan-btn" class="icon-btn text-icon-btn" type="button"
                   title="Run a read-only host security scan in admin chat">Security</button>
-          <a href="{{ url_for('users_page') }}" class="icon-btn text-icon-btn" title="Manage users">Users</a>
-          <a href="{{ url_for('settings_page') }}" class="icon-btn text-icon-btn" title="Backend settings">Settings</a>
-          <a href="{{ url_for('quizzes_page') }}" class="icon-btn text-icon-btn" title="Build your own practice tests (admin)">Quizzes</a>
           {% endif %}
           <button id="help-toggle" class="icon-btn text-icon-btn" title="Help">Help</button>
           <label class="hint temp-label" for="temperature">temp</label>
@@ -82,23 +67,22 @@
           </div>
 
           <p class="hint">
-            Connect an AI coding tool (Continue, OpenCode) running on another PC on this network to
-            a model served on this machine. LM Studio, Lemonade (Ryzen AI NPU), vLLM,
-            KoboldCPP, and FastFlowLM use their own Caddy reverse-proxy ports for
+            Connect <strong>OpenCode</strong> running on this machine or another PC on your network
+            to models served by Hearth. LM Studio, Lemonade (Ryzen AI NPU), vLLM,
+            KoboldCPP, FastFlowLM, and llama.cpp use their own Caddy reverse-proxy ports for
             authenticated remote access; q38rocm is local to this desktop. These services do not
             expose unauthenticated model endpoints on the network. Each Caddy route in
             <code class="inline-code">/etc/caddy/Caddyfile</code> enforces a bearer token:
             <strong>port {{ help.ports.lmstudio }}</strong> for LM Studio, <strong>port {{ help.ports.lemonade }}</strong> for Lemonade, <strong>port {{ help.ports.vllm }}</strong> for vLLM,
             <strong>port {{ help.ports.kobold }}</strong> for KoboldCPP, <strong>port {{ help.ports.fastflowlm }}</strong> for FastFlowLM (the Ryzen AI NPU
-            runtime run standalone).
-            They all share the same CA cert below (Step 1), but
-            OpenCode and Continue each get their own dedicated bearer token (not a shared
-            secret) — baked into their respective auto-generated configs below (Step 2) — so
-            traffic from each tool is identified by the credential it actually presents, not a
-            self-reported (and spoofable) User-Agent string.
+            runtime run standalone), and <strong>port {{ help.ports.llamacpp }}</strong> for llama.cpp.
+            They all share the same CA cert below (Step 1), and OpenCode gets its own dedicated
+            bearer token — baked into the auto-generated <code class="inline-code">opencode.jsonc</code>
+            below (Step 2) — so OpenCode traffic is identified by its credential rather than a
+            self-reported User-Agent string.
           </p>
           <p class="help-heading">Current model inventory</p>
-          <p class="hint">This list is populated from Hearth's live model inventory and refreshes with the chat model list. Context shows the model's reported maximum when known, otherwise its active, configured, or backend-default context. Tool-call support is shown only when the backend reports it; unknown means the capability has not been reported.</p>
+          <p class="hint">This list is populated from Hearth's live model inventory and refreshes with the chat model list. Models display as <code class="inline-code">&lt;short model name&gt; - &lt;backend&gt;</code> (matching all Hearth dropdowns and the generated <code class="inline-code">opencode.jsonc</code>; hover any model name for its exact backend ID), with multi-part GGUF shards collapsed into a single entry. Context shows the model's reported maximum when known, otherwise its active, configured, or backend-default context. Tool-call support is derived from backend metadata, chat templates, and model metadata when available.</p>
           <div id="help-model-inventory" class="help-model-inventory" aria-live="polite">
             <p class="hint">Loading current models…</p>
           </div>
@@ -139,9 +123,8 @@
             Add <code class="inline-code">X-Hearth-Client</code> to every OpenAI-compatible
             request. Its value becomes the client name shown in Metrics, recent requests, and
             the live developer log, including the streamed request/response trace. Use a stable,
-            descriptive lowercase name such as <code class="inline-code">market_analysis</code>,
-            <code class="inline-code">opencode</code>, or
-            <code class="inline-code">vscode_continue</code>. Valid values start with a letter
+            descriptive lowercase name such as <code class="inline-code">opencode</code> or
+            <code class="inline-code">my_app</code>. Valid values start with a letter
             or number, contain only lowercase letters, numbers, underscores, or hyphens, and
             are at most 48 characters. Missing or invalid values are grouped as
             <code class="inline-code">lan</code>. This is a tracking label, not authentication;
@@ -155,17 +138,16 @@
   -d '{"model":"<span id="help-curl-model">MODEL_ID_FROM_CURRENT_INVENTORY</span>","messages":[{"role":"user","content":"Hello"}],"max_tokens":256,"stream":true}'</pre>
           </div>
           <p class="hint">
-            The generated Continue and OpenCode configurations below already include
-            <code class="inline-code">X-Hearth-Client: vscode_continue</code> and
-            <code class="inline-code">X-Hearth-Client: opencode</code>, respectively. Give every
-            additional application its own value so traffic can be filtered and debugged
+            The generated OpenCode configuration below already includes
+            <code class="inline-code">X-Hearth-Client: opencode</code>. Give any
+            additional custom client its own value so traffic can be filtered and debugged
             independently.
           </p>
           <p class="hint">
-            <strong>Individual people, not just tools, can have their own LAN credential
-            too</strong> — every account on the <a href="{{ url_for('users_page') }}">Users
-            page</a> gets a personal token for the same 5 ports (view or regenerate it from
-            that user's card there). Same reasoning as the OpenCode/Continue tokens above: a
+            <strong>Individual people can also have their own LAN credential</strong> — every
+            account on the <a href="{{ url_for('users_page') }}">Users
+            page</a> gets a personal token for the same Caddy ports (view or regenerate it from
+            that user's card there). Same reasoning as the OpenCode token above: a
             named credential instead of everyone sharing one secret. This app can't write to
             Caddy's own config file itself (same reason the CA cert below is something you
             save and trust yourself, not something this app installs for you) — adding one
@@ -173,38 +155,37 @@
             <code class="inline-code">/etc/caddy/Caddyfile</code> and reloading Caddy.
           </p>
           <p class="hint">
-            <strong>vLLM runs CPU-only via <code class="inline-code">vllm.service</code></strong>
-            (a user-level systemd unit this app controls directly, no sudo — always on like
-            Lemonade's own service) — this machine's iGPU has no supported ROCm/CUDA path for
-            vLLM, so it serves a small model on CPU, mainly a real connectivity/config smoke test
-            rather than a daily-driver model (Ryzen AI NPU below is the fast path on this hardware).
-            Unlike LM Studio/Lemonade it has no runtime load/unload API of its own, but this app
-            builds one on top anyway — Load/Unload/Download/Delete all work the same way from the
-            Models and Downloads panels; Load just restarts the underlying service with the new
-            model instead of calling an HTTP endpoint. Searching Hugging Face from the Downloads
-            page shows each result's real file size up front (fetched live, not the "varies by
-            quantization" placeholder Lemonade's GGUF search shows), and downloading now drives a
-            real byte-level progress bar instead of a scrolling log.
+            <strong>Device-aware Downloads &amp; Hugging Face search:</strong> the
+            <a href="{{ url_for('downloads_page') }}">Downloads</a> page auto-detects this host's
+            operating system (Linux, macOS, or Windows), GPU/NPU accelerators, and maximum model
+            loading capacity (<code class="inline-code">RAM + dedicated VRAM + swap</code>), showing
+            a top-level <strong>Device &amp; Backend Compatibility</strong> matrix and per-backend
+            <strong>Supported</strong> / <strong>Not supported</strong> badges. Use
+            <strong>Search Hugging Face (any model)</strong> or any backend catalog to browse by
+            keyword, author, <code class="inline-code">owner/repo</code>, or URL: multi-quant GGUF
+            repos automatically pick a fitting quantization, multi-part GGUF shards display as one
+            single model and download all parts sequentially with aggregate progress, and
+            tool-calling support is detected from Hugging Face <code class="inline-code">chat_template</code>
+            and model metadata. For gated or private Hugging Face repositories (such as Llama or
+            Gemma), store an encrypted Hugging Face <strong>Read</strong> token in
+            <a href="{{ url_for('settings_page') }}#backends/huggingface">Settings &rarr; Backends &rarr; Hugging Face</a>
+            or via <strong>Downloads &rarr; Add HF token</strong>.
           </p>
           <p class="hint">
-            <strong>Every backend has its own search on the Downloads page.</strong> Lemonade and
-            vLLM search their curated catalogs plus Hugging Face; LM Studio and KoboldCPP search the
-            public Hugging Face GGUF index (both install GGUF repos — LM Studio via
-            <code class="inline-code">lms get</code>, Kobold by fetching the <code class="inline-code">.gguf</code>
-            and auto-picking a quant); FastFlowLM searches its own fixed NPU catalog
-            (<code class="inline-code">flm list</code>), showing each model's real on-NPU size and
-            whether it's already downloaded. Every result shows a size before you commit to the
-            download. LM Studio and FastFlowLM also keep a by-exact-name/tag box for when you already
-            know the id.
+            <strong>llama.cpp (<code class="inline-code">port {{ help.ports.llamacpp }}</code>):</strong>
+            serves one GGUF model at a time via <code class="inline-code">llamacpp.service</code>
+            (default <code class="inline-code">--parallel 1</code> so the full loaded context window
+            stays intact) behind <code class="inline-code">llamacpp-shim.service</code>
+            (<code class="inline-code">127.0.0.1:13309</code>), so OpenCode and LAN/Tailscale
+            requests appear in Live Logs and Metrics in real time.
           </p>
           <p class="hint">
-            <strong>Text-only models only</strong> — every Load runs vLLM with
-            <code class="inline-code">--language-model-only</code>, so vision/multimodal models
-            (anything with an image encoder, e.g. Qwen3.5-family checkpoints) will never finish
-            loading; a model whose Load never becomes ready is very likely this, not a stuck
-            download or a resource problem (see Troubleshooting below). A pre-flight size check
-            also refuses anything over 65% of this machine's RAM before it ever reaches the
-            service, rather than letting it hang or crash-loop.
+            <strong>vLLM (<code class="inline-code">port {{ help.ports.vllm }}</code>):</strong>
+            runs via <code class="inline-code">vllm.service</code> (CPU-only on hosts without a
+            supported CUDA/ROCm GPU; Load/Unload restarts the service cleanly). Every Load runs with
+            <code class="inline-code">--language-model-only</code>, so pick text-only models;
+            multimodal vision checkpoints will not become ready on CPU vLLM (see Troubleshooting
+            below).
           </p>
 
           <p class="help-heading">Step 1 — Trust the CA (one command)</p>
@@ -221,16 +202,13 @@
           </p>
 
           <details class="advanced">
-            <summary>Why trust the CA at all (not just the tool's config)</summary>
+            <summary>Why trust the CA in the OS certificate store</summary>
             <p class="hint" style="margin-top: 8px;">
-              Confirmed the hard way with Continue: its chat requests go through the OpenAI SDK's
-              own <code class="inline-code">fetch()</code>, which (at least on macOS) doesn't
-              reliably honor a config-level <code class="inline-code">caBundlePath</code>/CA-bundle
-              setting for that code path. A plain <code class="inline-code">curl --cacert</code>
-              test worked fine while the tool's own chat still failed with a generic connection
-              error, until the cert was installed as a trusted root in the OS's own certificate
-              store. Node and Bun-based CLIs (what both Continue and OpenCode are) tend to share
-              this quirk.
+              OpenCode is a Bun/Node-based client whose requests go through the OpenAI SDK's
+              <code class="inline-code">fetch()</code>. A plain <code class="inline-code">curl --cacert</code>
+              test can succeed while OpenCode still fails with a connection error until the CA
+              certificate is installed as a trusted root in your OS certificate store (or passed
+              via <code class="inline-code">NODE_EXTRA_CA_CERTS</code>).
             </p>
           </details>
 
@@ -266,71 +244,22 @@
             </div>
           </details>
 
-          <p class="help-heading">Step 2 — Configure your tool</p>
+          <p class="help-heading">Step 2 — Configure OpenCode</p>
 
           <details class="advanced" open>
-            <summary><strong>Continue (VS Code)</strong></summary>
-            <p class="hint" style="margin-top: 8px;">
-              Save as <code class="inline-code">~/.continue/config.yaml</code> (fix
-              <code class="inline-code">caBundlePath</code> to wherever you saved the cert above).
-              This config is <strong>generated at runtime</strong> from the live model list, so it
-              already lists every currently-downloaded chat model (and drops deleted ones) — pick one
-              from Continue's model switcher, matching whichever is actually <em>loaded</em> at
-              request time (see Models panel). Re-copy it after downloading a new model.
-            </p>
-            <div class="code-copy-wrap">
-              <pre id="help-config-yaml" class="download-log">{{ help.continue_yaml }}</pre>
-              <button id="copy-config-yaml" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-            </div>
-            <p class="hint">
-              Restart VS Code (a config reload isn't always enough after installing an OS trust
-              change) and try the chat again.
-            </p>
-            <p class="hint">
-              <strong>Codebase RAG (<code class="inline-code">@codebase</code>):</strong> the
-              <code class="inline-code">Nomic Embed</code> entry above (<code class="inline-code">roles: [embed]</code>)
-              is what powers it — Continue auto-selects whichever configured model has the
-              <code class="inline-code">embed</code> role, no separate embeddings config block
-              needed. It must actually be <em>loaded</em> in LM Studio to work: unlike chat models,
-              it's exempt from this app's "one model at a time" policy (~84MB, coexists fine
-              alongside any chat model) — load it once from the Models panel (or
-              <code class="inline-code">lms load text-embedding-nomic-embed-text-v1.5</code>) and it
-              stays loaded. Note this only enables <code class="inline-code">@codebase</code>'s
-              semantic search — it's unrelated to this webui's own separate cross-chat memory
-              feature, which uses the same embedding model but for a different purpose (recalling
-              past conversations here, not indexing a codebase).
-            </p>
-            <p class="hint">
-              <strong>vLLM:</strong> runs CPU-only on this machine. Its model and effective context
-              are populated from the current runtime and shown in the inventory above; the generated
-              Continue entry uses that model's current limit.
-            </p>
-            <p class="hint">
-              <strong>Ryzen AI (NPU) entries:</strong> point at Lemonade's own model ids, not LM
-              Studio ones — these are filled in automatically from whatever NPU models are pulled
-              via this app's Models/Downloads panels, so the list stays current on its own. No
-              <code class="inline-code">embed</code> role is offered for any of them — the Nomic
-              Embed entry above already covers <code class="inline-code">@codebase</code> RAG
-              regardless of which backend answers chat, so there's no need to duplicate it.
-            </p>
-            <p class="hint">
-              Each Continue model entry includes a generated context limit derived from the current
-              model inventory and saved context settings. The value can differ between models and
-              changes when the runtime is loaded with a different context; re-copy the generated
-              YAML after changing models or their context settings.
-            </p>
-          </details>
-
-          <details class="advanced">
-            <summary><strong>OpenCode</strong></summary>
+            <summary><strong>OpenCode (<code class="inline-code">opencode.jsonc</code>)</strong></summary>
             <p class="hint" style="margin-top: 8px;">
               Save as <code class="inline-code">~/.config/opencode/opencode.jsonc</code> (same path
               on macOS/Linux; check OpenCode's docs for the Windows equivalent). The
-              <code class="inline-code">models</code> list below <strong>auto-updates</strong>: this
-              app regenerates it from what's actually downloaded and loadable right now — a model you
-              just downloaded appears here automatically, and a deleted one drops off (refresh this
-              page after a download to re-copy). Only whichever model is actually <em>loaded</em> in
-              its backend at request time will answer.
+              <code class="inline-code">models</code> list below <strong>auto-updates</strong> from
+              Hearth's live inventory: every model displays as
+              <code class="inline-code">&lt;short model name&gt; - &lt;backend&gt;</code>, multi-part
+              GGUF models collapse into one single canonical model name, and deleted models drop off
+              automatically (refresh Help after a download or delete to re-copy, or run
+              <code class="inline-code">.venv/bin/python tools/sync_opencode_config.py</code> on this
+              desktop to merge updates into <code class="inline-code">~/.config/opencode/opencode.jsonc</code>
+              while preserving custom settings, agents, and providers). Only whichever model is
+              actually <em>loaded</em> in its backend at request time will answer.
             </p>
             <p class="hint">
               <strong>No <code class="inline-code">@codebase</code>-style RAG here</strong> —
@@ -413,7 +342,7 @@
             </ul>
             {% endif %}
             <p class="hint">
-              Backend APIs for Continue and OpenCode use
+              Backend APIs for OpenCode use
               <code class="inline-code">{{ help.tailscale_ip }}</code> and the Caddy ports listed
               above. They require the bearer token and Caddy CA certificate. The browser app's
               DNS link already has trusted HTTPS; installing the Caddy CA is only needed for
@@ -456,19 +385,13 @@
             </div>
             {% endif %}
 
-            <p class="help-heading" style="margin-top: 16px;">Tailscale configs (Continue &amp; OpenCode)</p>
+            <p class="help-heading" style="margin-top: 16px;">Tailscale config (OpenCode)</p>
             <p class="hint">
-              Same auto-generated configs as Step 2 above, pre-built with the Tailscale IP
-              instead of the LAN one — grab these directly for a device that reaches this machine
-              over Tailscale. Same bearer tokens, same CA cert, same model list; only the address
-              is different, and Step 2's LAN configs are completely unaffected by these.
+              Same auto-generated OpenCode config as Step 2 above, pre-built with the Tailscale IP
+              instead of the LAN one — grab this directly for a device that reaches this machine
+              over Tailscale. Same bearer token, same CA cert, same single-model list; only the address
+              is different, and Step 2's LAN config is completely unaffected.
             </p>
-
-            <p class="hint" style="margin-top: 8px;"><strong>Continue (VS Code)</strong> — save as <code class="inline-code">~/.continue/config.yaml</code>:</p>
-            <div class="code-copy-wrap">
-              <pre id="help-tailscale-config-yaml" class="download-log">{{ help.tailscale_continue_yaml }}</pre>
-              <button id="copy-tailscale-config-yaml" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-            </div>
 
             <p class="hint"><strong>OpenCode</strong> — save as <code class="inline-code">~/.config/opencode/opencode.jsonc</code>:</p>
             <div class="code-copy-wrap">
@@ -477,11 +400,7 @@
             </div>
             <p class="hint">
               <strong>macOS certificate setup:</strong> run the macOS CA-trust command above
-              on the laptop first. For Continue, replace every
-              <code class="inline-code">/home/YOUR_USERNAME/{{ help.cert_filename }}</code>
-              in <code class="inline-code">caBundlePath</code> with
-              <code class="inline-code">/Users/YOUR_MAC_USERNAME/{{ help.cert_filename }}</code>.
-              For OpenCode, start it with the downloaded CA explicitly included:
+              on the laptop first, then start OpenCode with the downloaded CA explicitly included:
             </p>
             <div class="code-wrap">
               <pre class="download-log">NODE_EXTRA_CA_CERTS="$HOME/{{ help.cert_filename }}" opencode</pre>
@@ -498,7 +417,7 @@
           <p class="help-heading">Troubleshooting</p>
 
           <details class="advanced" open>
-            <summary>OpenCode/Continue times out on the <em>first</em> request (then works)</summary>
+            <summary>OpenCode times out on the <em>first</em> request (then works)</summary>
             <p class="hint" style="margin-top: 8px;">
               <strong>Most common cause of a LAN timeout when the port is actually open:</strong> a
               cold model load. Ryzen AI (Lemonade) and vLLM each serve <em>one</em> chat model at a
@@ -521,7 +440,7 @@
           </details>
 
           <details class="advanced">
-            <summary>OpenCode/Continue chat silently never responds (no error at all)</summary>
+            <summary>OpenCode chat silently never responds (no error at all)</summary>
             <p class="hint" style="margin-top: 8px;">
               <strong>From another machine on the LAN, check the firewall first</strong> — the
               actual root cause of a real remote client connection failure (2026-07-24):
@@ -535,8 +454,8 @@
               "Authorization: Bearer &lt;token above&gt;" -H
               "X-Hearth-Client: connectivity_test"</code> — an immediate JSON reply means
               the port is open; a hang means firewall. Fix on this machine:
-              <code class="inline-code">sudo ufw allow 8444/tcp</code> (and
-              <code class="inline-code">8445/tcp</code>), needs a password.
+              <code class="inline-code">sudo ufw allow 8443:8448/tcp</code> (covering LM Studio,
+              Lemonade, vLLM, KoboldCPP, FastFlowLM, and llama.cpp), needs a password.
             </p>
             <p class="hint">
               If the port responds but chat does not, check that the model id in the client
@@ -598,7 +517,7 @@
           </details>
 
           <details class="advanced">
-            <summary>OpenCode/Continue file creation failing — a second NPU guard shim (2026-07-26)</summary>
+            <summary>OpenCode file creation failing — a second NPU guard shim (2026-07-26)</summary>
             <p class="hint" style="margin-top: 8px;">
               Lemonade auto-loads a model on demand when a chat request names one that isn't
               loaded yet (the same just-in-time behavior LM Studio has). When that model is an
@@ -607,7 +526,7 @@
               <code class="inline-code">flm.service</code> the tool-calling shim above sits in
               front of — and the two loaded at once can exceed this machine's RAM. Confirmed
               live: reproducing it OOM-killed <code class="inline-code">flm.service</code>
-              outright, breaking whatever OpenCode/Continue request it was serving mid-generation
+              outright, breaking whatever OpenCode request it was serving mid-generation
               — this is what "file creation keeps failing" traced back to. Caddy itself was never
               the problem; it was faithfully relaying a crashed backend's error.
             </p>
@@ -759,7 +678,7 @@
     </div>
   </div>
 
-  <script src="{{ asset('system_stats.js') }}"></script>
+  {% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}
   <script src="{{ asset('quiz_chat.js') }}"></script>
   <script src="{{ asset('app.js') }}"></script>
   <script src="{{ asset('model_select_search.js') }}"></script>

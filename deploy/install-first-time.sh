@@ -105,13 +105,20 @@ if [[ $install_service -eq 1 ]]; then
     bash deploy/install-lmstudio-server.sh --skip-if-active
   fi
 fi
-# Keep the desktop OpenCode config aligned with live backends every two minutes:
-# model context limits and the compaction keep/buffer pair are re-derived from the
-# selected model's advertised window (help_data.compaction_for_window), so changing
-# where a model is loaded never leaves OpenCode with a stale budget. Idempotent and
-# only writes when the generated config differs from the current file.
+# Install the optional llama.cpp user service (single-slot `--parallel 1`) and the
+# llama.cpp live-logs/metrics proxy shim (`llamacpp-shim.service` on 127.0.0.1:13309),
+# keeping existing customized `llamacpp.service` units intact.
 if [[ $install_service -eq 1 && -d /run/systemd/system ]]; then
-  mkdir -p "$HOME/.config/systemd/user"
+  mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/llamacpp"
+  if [[ ! -f "$HOME/.config/systemd/user/llamacpp.service" && -f "$project_dir/deploy/systemd/llamacpp.service" ]]; then
+    cp "$project_dir/deploy/systemd/llamacpp.service" "$HOME/.config/systemd/user/llamacpp.service"
+  fi
+  if [[ -f "$project_dir/deploy/systemd/llamacpp-shim.service" ]]; then
+    sed "s|%h/ai-webui|$project_dir|g" "$project_dir/deploy/systemd/llamacpp-shim.service" \
+      > "$HOME/.config/systemd/user/llamacpp-shim.service"
+    systemctl --user daemon-reload
+    systemctl --user enable --now llamacpp-shim.service || true
+  fi
   # Hearth no longer auto-updates the local OpenCode config. The generated config
   # is shown in Help for manual copy/save.
   echo 'OpenCode config auto-sync is disabled; use Help to copy the generated config.'

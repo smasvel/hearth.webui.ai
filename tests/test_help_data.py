@@ -192,6 +192,7 @@ class OpenCodeConsoleConfigTests(unittest.TestCase):
         self.assertEqual(provider["options"]["baseURL"],
                          "https://opencode.ai/inference/openai/v1")
         self.assertEqual(provider["options"]["apiKey"], "{from_test_user}")
+        self.assertEqual(provider["models"]["glm-5.3"]["name"], "GLM 5.3 - opencode.ai")
         self.assertEqual(provider["models"]["glm-5.3"]["limit"],
                          {"context": 200000, "output": 32768})
 

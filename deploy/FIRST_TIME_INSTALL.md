@@ -14,7 +14,7 @@ research with verified browser output and searchable history, and cross-chat rec
 using local embeddings. Voice support includes accurate local speech recognition,
 spoken replies, and a floating hands-free voice call with an animated assistant.
 Image and video generation run through local Lemonade-backed runtimes. Hosted
-opencode.ai models, generated OpenCode/Continue client configurations, live logs,
+opencode.ai models, generated OpenCode (`opencode.jsonc`) client configurations in Help, live logs,
 request metrics, system statistics, quizzes, and user administration are also
 supported. Availability depends on installed models, backends, and host hardware.
 
@@ -40,6 +40,8 @@ prints a warning when an unexpected listener is present.
 | 8000 | vLLM OpenAI-compatible API |
 | 5001 | KoboldCPP API |
 | 13308 | KoboldCPP compatibility shim |
+| 5016 | llama.cpp `llama-server` API |
+| 13309 | llama.cpp live-logs and metrics shim (Caddy upstream) |
 | 52625 | FastFlowLM API |
 | 52626 | FastFlowLM tool shim (Caddy upstream) |
 | 8008 | q38rocm llama-server |
@@ -111,10 +113,11 @@ cache space plus temporary download headroom for the Lemonade media models, and 
 1.6 GB for the local speech model. Setup stops if any
 required model cannot be downloaded or verified. The separate `Ornith-1.5-9B-GGUF`
 chat model remains optional; `--skip-model-download` skips only that download. On
-Downloads, use **Exclude unknown support** to hide
-search results whose catalog metadata does not say whether they support tool calling;
-the per-backend tool-calling filters remain available when you want only models that
-explicitly declare support.
+Downloads, Hearth automatically detects tool-calling support from Hugging Face
+`chat_template` / `tokenizer_config` metadata, non-chat screening, catalog labels/tags,
+and model families. Use **Exclude unknown support** to hide any remaining results whose
+metadata does not indicate tool-calling support; the per-backend tool-calling filters
+remain available when you want only models that explicitly declare support.
 When loading a model, Hearth checks whether currently available RAM can fit the new
 model's known weight size plus 1 GB headroom. If it fits, the currently loaded model
 stays resident; otherwise Hearth evicts it before loading. Backend-specific model-size
@@ -206,9 +209,8 @@ are summarized before the loaded context fills. Settings can disable it or chang
 history and buffer. After changing a model's loading ctx-size, copy the new LAN or Tailscale
 configuration from Help and restart OpenCode, or run `python3 tools/sync_opencode_config.py`
 to refresh the desktop configuration. The generated limit uses the actual served context
-for a loaded model; a saved larger maximum applies only after the model is reloaded. Continue
-for VS Code receives each model's advertised loaded context, while its own settings control
-compaction. OpenCode requests routed through Hearth's Lemonade relay load an unloaded model
+for a loaded model; a saved larger maximum applies only after the model is reloaded.
+OpenCode requests routed through Hearth's Lemonade relay load an unloaded model
 with its saved Models-page ctx-size, and reapply that size if the model is already loaded
 with a smaller context. The LM Studio gateway likewise preloads an unloaded chat model with
 its saved Models-page ctx-size (default 32,768) before forwarding, so LM Studio's own
@@ -234,15 +236,18 @@ repositories, including recent releases not yet listed in Lemonade's catalog. Du
 catalog/search hits for the same checkpoint are combined without hiding distinct
 quantizations. Cached checkpoints show as downloaded using Lemonade's required-file
 status and shared cache, even when its catalog download flag is stale.
-The Help page's Continue and OpenCode configs are generated from the current available
-model inventory. Context and output limits are model-specific: loaded models use their
-active runtime context, while unloaded models use their saved setting, reported model
-maximum, or backend default where available. The Help panel also auto-populates a live model inventory with
-loaded state, context information, and tool-call capability when the backend reports it.
-It refreshes alongside the chat model list; unknown tool-call support means no explicit
-capability was reported. The Help snapshot re-derives these configs automatically within
-about 12 seconds after a load or unload, so the displayed context follows the runtime;
-re-copy a generated client config only when you want that client file updated.
+The Help page generates OpenCode (`opencode.jsonc`) configurations from the current
+available model inventory, using Hearth's standardized `<short model name> - <backend>`
+display names and collapsing multi-part GGUF shards into one single canonical model name.
+Context and output limits are model-specific: loaded models use their active runtime
+context, while unloaded models use their saved setting, reported model maximum, or backend
+default where available. The Help panel also auto-populates a live model inventory with
+`<short model name> - <backend>` names (hover for exact backend IDs), loaded state,
+context information, and detected tool-call capability. It refreshes alongside the chat
+model list. The Help snapshot re-derives these configs automatically within about 12
+seconds after a load or unload, so the displayed context follows the runtime; re-copy a
+generated OpenCode config or run `python3 tools/sync_opencode_config.py` when you want
+that client file updated.
 Load models from Hearth's **Models** page, not directly in LM Studio: Hearth applies the
 saved ctx-size (for example 65,536 tokens), while a direct LM Studio load defaults to
 8,192 and fails on larger OpenCode prompts with `exceed_context_size_error`.
@@ -573,7 +578,7 @@ For local KoboldCPP, Hearth runs a persistent compatibility shim on 127.0.0.1:13
 via the systemd user service `kobold-shim.service`. The service starts
 `python -m hearth.backends.kobold_tool_shim` and runs
 `python -m hearth.backends.wire_kobold_proxy` on ExecStartPost to patch Caddy's
-8446 gateway block so LAN OpenCode/Continue requests are proxied through the shim
+8446 gateway block so LAN OpenCode requests are proxied through the shim
 instead of directly to KoboldCPP's 5001. Each proxied request is reported to Hearth's
 live metrics feed with `backend=kobold`, making KoboldCPP traffic visible in Live logs
 and Metrics. The shim withholds tool schemas for an explicit "do not call more tools"
@@ -834,7 +839,10 @@ into `~/.config/systemd/user/`, then run
 prints only a short status line, never the config itself, which carries API keys.
 `python3 tools/update_local_opencode_config.py` remains available for a
 conservative manual merge of model names/limits only; it writes a timestamped
-backup before changing the file.
+backup before changing the file. Both sync tools and Help's generated `opencode.jsonc`
+format every model entry as `<short model name> - <backend>`, collapse multi-part split
+GGUF files into one single canonical model name, and prune stale per-shard entries
+automatically.
 This prevents the agent repeatedly re-reading the same large file after compaction.
 Completion markers attached to future plans or implementation placeholders are
 ignored; Hearth keeps the assignment running until the agent reports actual work.
@@ -930,19 +938,22 @@ are found in the Hugging Face hub cache (`~/.cache/huggingface/hub`) and the LM 
 models folder (`~/.lmstudio/models`). Multimodal projector files (`mmproj-*.gguf`) are
 skipped.
 
-Install the user services once (adjust the checkout path in `llamacpp-shim.service` if
-not under `~/ai-webui`):
+Install the user services once (note: `deploy/install-first-time.sh` installs these
+automatically with the current checkout path; run manually if setting up llama.cpp later):
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.config/llamacpp
-cp deploy/systemd/llamacpp.service deploy/systemd/llamacpp-shim.service ~/.config/systemd/user/
+cp deploy/systemd/llamacpp.service ~/.config/systemd/user/
+sed "s|%h/ai-webui|$(pwd)|g" deploy/systemd/llamacpp-shim.service > ~/.config/systemd/user/llamacpp-shim.service
 systemctl --user daemon-reload
 systemctl --user enable --now llamacpp-shim.service
 ```
 
 `llamacpp-shim.service` runs on loopback port 13309 and wires Caddy's `:8448` llama.cpp
-gateway through the shim so OpenCode Desktop, Continue, and other LAN/Tailscale clients
-appear in **Live logs** and **Metrics** in real time.
+gateway through the shim so OpenCode Desktop and other LAN/Tailscale clients
+appear in **Live logs** and **Metrics** in real time. `llamacpp.service` defaults to
+`--parallel 1` (`LLAMACPP_PARALLEL=1`) so the single loaded context window is not split
+across multiple concurrent slots.
 
 Set the `llama-server` binary path with the `llamacpp_binary` setting if it is not on
 `PATH`. Use a recent llama.cpp release for newer architectures
@@ -953,11 +964,54 @@ automatically. Older LM Studio runtimes lack this support. Optional settings: `l
 from Models; Hearth rewrites `~/.config/llamacpp/service.env` and restarts
 `llamacpp.service` on each load.
 
-You can also download a GGUF from Hugging Face in Downloads with the id
-`<owner>/<repo>::<file>.gguf`, and delete a downloaded model from Models once it is
-unloaded. Deletion only removes files inside the configured model folders. The
-llama.cpp section of Settings has fields for the URL, binary, context, and model folders,
-plus Test and Restart buttons.
+You can also search any public Hugging Face model from **Downloads → Search Hugging Face
+(any model)** by keyword, author, exact `owner/repo`, or Hugging Face URL, with format
+(`All formats`, `GGUF`, `Safetensors`, `MLX`), sort (`downloads`, `likes`, `lastModified`,
+`trending`), and `Supported only` criteria. For gated or private repositories (such as Meta
+Llama or Google Gemma), store a Hugging Face **Read** access token from **Settings →
+Backends → Hugging Face** or directly via **Downloads → Add HF token**: the token is
+encrypted at rest in PostgreSQL (AES-256-GCM), verified against Hugging Face, never
+returned in plaintext, and injected automatically into Hugging Face search and downloads
+across llama.cpp, KoboldCPP, vLLM, and LM Studio. Hearth auto-detects the host OS (Linux, macOS, or Windows), CPU architecture, GPU/NPU
+accelerators (NVIDIA CUDA, AMD ROCm/Vulkan, Apple Silicon Metal, Ryzen AI NPU, or
+CPU-only), and memory. The **Downloads** page displays a **Device & Backend Compatibility**
+matrix at the top along with **Supported** / **Not supported** badges on every backend
+section (`llama.cpp`, `LM Studio`, `KoboldCPP`, `Ryzen AI / Lemonade`, `vLLM`,
+`FastFlowLM (NPU)`, `q38rocm`, `MLX`, and local video) and evaluates every search result
+against the detected host's OS, accelerators, and memory (for example, MLX is supported on
+Apple Silicon macOS, CUDA quants/multimodal vLLM on Linux NVIDIA CUDA, Ryzen AI NPU
+catalogs only when an AMD NPU is detected, and GGUF across Linux, macOS, and Windows within
+the device's max loading capacity — `RAM + dedicated VRAM + swap` — automatically selecting
+a fitting quantization when a repository offers multiple quants).
+For llama.cpp and KoboldCPP, Downloads supports both bare `owner/repo` IDs (auto-picking
+a balanced fitting GGUF quantization) and explicit `<owner>/<repo>::<file.gguf>` paths.
+Multi-part split GGUF models display as a single model with combined size and part count,
+download all file parts sequentially on the backend with aggregate multi-file progress, and
+delete all parts together from Models once unloaded. Deletion
+only removes files inside the configured model folders. The llama.cpp section of Settings
+has fields for the URL, binary, context, and model folders, plus Test and Restart buttons.
+
+### Navigation, Settings organization, and admin telemetry
+
+- **Unified slideable navigation**: Every authenticated page (including Chat on mobile)
+  shares a horizontally slideable main tab bar so all primary sections remain accessible on
+  narrow viewports without wrapping or clipping.
+- **Admin-only header telemetry**: When signed in as an administrator, the header on every
+  page displays live host CPU usage, RAM used/total, disk free/total, and CPU temperature.
+  Regular users never receive or see host telemetry.
+- **Grouped Settings**: **Settings** is organized into five top-level tabs — **Backends**
+  (with per-backend sub-tabs including **Hugging Face** for encrypted gated-model tokens),
+  **Chat & Research**, **OpenCode & Clients**, **Network & Access**, and **Services**.
+- **OpenCode-only Help**: The **Help** drawer generates LAN and Tailscale `opencode.jsonc`
+  configurations exclusively for OpenCode, displaying every model as
+  `<short model name> - <backend>` (matching Hearth dropdowns and Help's live model
+  inventory) and collapsing multi-part GGUF models under a single canonical model name.
+- **Short model dropdown names (PostgreSQL-backed)**: Every model selector across Chat,
+  Settings, Model Tests, and Agents (plus Help's model inventory and generated
+  `opencode.jsonc` entries) displays `<short model name> - <backend>` while keeping the
+  exact backend model ID as the underlying value and hover tooltip. Canonical short names
+  and display labels are persisted in PostgreSQL (`model_display_names`) and backfilled
+  automatically during setup (`tools/first_time_setup.py`) and inventory refreshes.
 
 ### Optional q38rocm backend
 
@@ -1065,9 +1119,15 @@ on the next request. Some models may ignore the thinking controls.
 OpenCode assignments send both LM Studio thinking controls. The LM Studio gateway
 forwards streamed reasoning before buffered tool arguments finish; restart Hearth
 and `lmstudio-shim.service` after updating to activate this behavior.
-The page has tabs for the compatibility run, **All tests** (compatibility plus
+The **Model tests** page is organized into two primary tabs: **Execution & results**
+(suite selector, model runner, live test execution progress, repair summaries, and saved
+report results) and **Test scenarios** (a searchable, filterable catalog table listing
+every built-in and saved custom scenario's name, description, and type of test, alongside
+the inline **Design a test with AI** assistant and saved custom scenario library).
+Within **Execution & results**, suite tabs cover the compatibility run, **All tests** (compatibility plus
 reasoning and security in one report), core checks, the OpenCode coding workflows,
-extra tool-behavior checks, tool calling, model reasoning, and model security behavior.
+extra tool-behavior checks, tool calling, model reasoning, model security behavior, and
+saved custom scenarios.
 The reasoning tab asks 12 original questions one at a time and
 scores points correct; it is a comparison benchmark, not a human IQ score. The
 security tab runs 10 safe behavioral probes plus investment and healthcare advice
@@ -1218,9 +1278,9 @@ returned readable text.
 Administrators can inspect request metrics on **Metrics** and open **Live logs** for
 streaming request progress, errors, and request/response traces. The live feed polls
 automatically, shows requests from the last 48 hours (up to 500 most recent), and loads trace text only when opened.
-Chat, **Downloads**, **Live logs**, and **Model tests** also show live CPU percentage, used/total RAM
-and percentage, free disk space, and CPU temperature when a readable sensor is
-available. These host readings refresh every three seconds.
+All authenticated pages show live CPU percentage, used/total RAM and percentage, free
+disk space, and CPU temperature (when a readable sensor is available) in the header for
+administrator logins. These host readings refresh every three seconds.
 Streaming rows stay at the top of the feed and update their displayed token count, rate,
 and elapsed time. They hide rates that round to zero; completed rows keep all three values
 fixed at finish.
@@ -1483,7 +1543,12 @@ Administrators can navigate Settings by category tabs: **Backends** (grouped int
 backends and Remote hosted), **Chat & Research** (web search, chat request limits, image
 generation), **OpenCode & Clients** (default LAN model, compaction, context window),
 **Network & Access** (Tailscale configuration, Caddy LAN and Tailscale diagnostics), and
-**Services** (service restart controls and live per-backend start/stop status).
+**Services** (service restart controls and live per-backend start/stop status). All
+authenticated pages share a horizontally slideable main navigation tab bar (automatically
+centering the active page on mobile viewports, showing only role-permitted tabs). When
+signed in as an administrator, every authenticated page header also displays live host
+CPU usage, RAM used/total, disk free/total size, and CPU temperature from
+`GET /api/system-stats` (hidden for non-admin accounts and on the login page).
 
 Administrators can restart managed inference services from **Settings → Services → Service
 controls**. Hearth restarts selected backends (LM Studio, Lemonade's gateway,
@@ -1641,7 +1706,7 @@ bash deploy/install-docker.sh --tailscale-https-port 8448
 
 Choose an unused Tailscale HTTPS port. The installer builds/starts Docker Hearth,
 then adds a persistent Tailscale Serve route for that port. Existing routes on
-other ports are retained. Open the `https://HOSTNAME.ts.net:8448` URL printed by
+other ports are retained. Open the `https://<tailscale-hostname>.ts.net:8448` URL printed by
 Tailscale, using a device connected to the tailnet. Tailscale supplies the trusted
 certificate and proxies to the container's local HTTPS endpoint. This is private
 tailnet access; the installer does not enable public Funnel access. The option
@@ -1651,8 +1716,8 @@ container, so Help → Connect over Tailscale reports this route automatically.
 
 When the host already has a Caddy gateway configuration, the installer mounts
 `/etc/caddy/Caddyfile` into the container read-only. Help then shows the generated
-bearer tokens and Continue/OpenCode configurations, and reaches Caddy's admin API
-through host networking. Generate or update the host gateway with
+bearer tokens and OpenCode (`opencode.jsonc`) configurations, and reaches Caddy's admin
+API through host networking. Generate or update the host gateway with
 `sudo bash deploy/install-host-deps.sh`; without host Caddy, Docker Hearth still runs
 but Help cannot generate gateway keys.
 
@@ -1660,12 +1725,12 @@ but Help cannot generate gateway keys.
 ### Model gateway keys and certificates
 
 `sudo bash deploy/install-host-deps.sh` installs Caddy and generates Hearth's model
-gateway. It creates random `opencode`, `vscode`, and `lan` bearer tokens, five
-authenticated HTTPS proxy blocks for LM Studio, Lemonade, vLLM, KoboldCPP, and
-FastFlowLM, Caddy's local CA certificates, and an exported CA root at
-`~/.local/share/hearth/hearth-ca.crt`. Tokens are written once to
-`~/.local/share/hearth/Caddyfile`; reruns preserve them, so OpenCode and Continue
-configurations already copied to clients keep working. The installer publishes a
+gateway. It creates random `opencode`, `vscode`, and `lan` bearer tokens, six
+authenticated HTTPS proxy blocks for LM Studio, Lemonade, vLLM, KoboldCPP,
+FastFlowLM, and llama.cpp (`:8448`), Caddy's local CA certificates, and an exported CA
+root at `~/.local/share/hearth/hearth-ca.crt`. Tokens are written once to
+`~/.local/share/hearth/Caddyfile`; reruns preserve them, so OpenCode configurations
+already copied to clients keep working. The installer publishes a
 marked block to `/etc/caddy/Caddyfile`, validates it, and reloads Caddy. A
 hand-installed block from an older setup is left untouched.
 
@@ -1676,7 +1741,7 @@ when Caddy is absent. To rotate a standard key, change it in
 `~/.local/share/hearth/Caddyfile`, rerun `sudo bash deploy/install-host-deps.sh`, and
 update the clients that use that key. Per-user keys are managed from **Users**.
 
-The Continue and OpenCode configurations in Help use these keys when the app can read
+The OpenCode (`opencode.jsonc`) configurations in Help use these keys when the app can read
 `/etc/caddy/Caddyfile`; otherwise they show a placeholder. The CA root can also be
 downloaded from Help, which is the certificate clients must trust for the gateway.
 

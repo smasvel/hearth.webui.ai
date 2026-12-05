@@ -72,6 +72,7 @@ from hearth.backends import backend_broker_client
 from hearth.models import model_test_profiles
 from hearth.storage import model_metadata_store
 
+from hearth.integrations import hf_auth
 from hearth.storage import settings_store
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)")
@@ -320,10 +321,12 @@ def _hf_repo_size_bytes(repo_id: str, timeout: float = 10.0) -> int | None:
     lemonade_client's equivalent (_hf_checkpoint_size_bytes): vLLM loads a whole HF repo
     directly, no per-file GGUF quantization picking, so no checkpoint-token fallback is
     needed here — just sum every file in the repo."""
+    url = f"https://huggingface.co/api/models/{repo_id}/tree/main"
     try:
         resp = requests.get(
-            f"https://huggingface.co/api/models/{repo_id}/tree/main",
+            url,
             params={"recursive": "true"},
+            headers=hf_auth.auth_headers(url=url),
             timeout=timeout,
         )
         resp.raise_for_status()
@@ -421,10 +424,12 @@ def _repo_file_names(model_id: str) -> list[str] | None:
                     return list(names)
     except Exception:
         pass
+    url = f"https://huggingface.co/api/models/{model_id}/tree/main"
     try:
         resp = requests.get(
-            f"https://huggingface.co/api/models/{model_id}/tree/main",
+            url,
             params={"recursive": "true"},
+            headers=hf_auth.auth_headers(url=url),
             timeout=10,
         )
         resp.raise_for_status()
@@ -558,6 +563,7 @@ def download_model(repo_id: str):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=hf_auth.subprocess_env(),
     )
 
     output_lines: list[str] = []
@@ -701,30 +707,41 @@ def search_huggingface(query: str, limit: int = 30, include_sizes: bool = True) 
     too large to load) — seeing the size up front, before committing to a download,
     is the whole point."""
     try:
-        # vLLM serves full weight repos (safetensors / transformers), not GGUF files the
-        # way llama.cpp-based backends do — so text-generation and the common weight
-        # formats come first. Broad, so a query surfaces many real, current models.
+        # HF treats comma-separated `filter` values as logical AND, so passing multiple
+        # format tags together hides nearly all official repos. Filter by a single
+        # `text-generation` tag and screen out GGUF-only / MLX / gated repos below.
         params = {
-            "filter": ",".join(dict.fromkeys(["text-generation", "transformers", "safetensors", "gguf"])),
-            "limit": limit,
+            "filter": "text-generation",
+            "limit": min(max(limit * 2, 30), 60),
             "sort": "downloads",
-            "expand[]": ["lastModified", "likes", "downloads", "pipeline_tag", "tags"],
+            "expand[]": ["lastModified", "likes", "downloads", "pipeline_tag", "tags", "gated", "private", "library_name", "config"],
         }
         if query.strip():
             params["search"] = query
+        hf_url = "https://huggingface.co/api/models"
         resp = requests.get(
-            "https://huggingface.co/api/models",
+            hf_url,
             params=params,
+            headers=hf_auth.auth_headers(url=hf_url),
             timeout=10,
         )
         resp.raise_for_status()
     except requests.RequestException as exc:
         raise VLLMError(f"Hugging Face search failed: {exc}") from exc
 
+    has_hf_token = hf_auth.has_token()
     results = []
     for m in resp.json():
         repo_id = m.get("id")
         if not repo_id:
+            continue
+        tags_lower = {str(t).lower() for t in (m.get("tags") or [])}
+        lib = str(m.get("library_name") or "").lower()
+        if (m.get("gated") or m.get("private")) and not has_hf_token:
+            continue
+        if "mlx" in tags_lower or lib == "mlx" or repo_id.lower().startswith("mlx-community/"):
+            continue
+        if ("gguf" in tags_lower or repo_id.lower().endswith("-gguf")) and "safetensors" not in tags_lower:
             continue
         results.append(
             {
@@ -740,8 +757,11 @@ def search_huggingface(query: str, limit: int = 30, include_sizes: bool = True) 
                 "downloads": m.get("downloads"),
                 "pipeline_tag": m.get("pipeline_tag"),
                 "tags": m.get("tags") or [],
+                "config": m.get("config") if isinstance(m.get("config"), dict) else None,
             }
         )
+        if len(results) >= limit:
+            break
 
     if include_sizes:
         _fill_sizes(results)

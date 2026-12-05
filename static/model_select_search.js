@@ -33,7 +33,9 @@
     select.classList.add("model-picker-native");
 
     function sync() {
-      trigger.textContent = select.selectedOptions[0]?.textContent || "Choose model";
+      const selected = select.selectedOptions[0];
+      trigger.textContent = selected?.textContent || "Choose model";
+      trigger.title = selected?.title || trigger.textContent;
       trigger.disabled = select.disabled;
     }
     function close() {
@@ -46,13 +48,15 @@
       list.replaceChildren();
       let count = 0;
       for (const option of select.options) {
-        if (option.hidden || option.disabled || !option.textContent.toLocaleLowerCase().includes(query)) continue;
+        const haystack = `${option.textContent} ${option.title || ""} ${option.value || ""}`.toLocaleLowerCase();
+        if (option.hidden || option.disabled || (query && !haystack.includes(query))) continue;
         const item = document.createElement("button");
         item.type = "button";
         item.className = "model-picker-option";
         item.setAttribute("role", "option");
         item.setAttribute("aria-selected", String(option.selected));
         item.textContent = option.textContent;
+        if (option.title) item.title = option.title;
         item.addEventListener("click", () => {
           select.value = option.value;
           select.dispatchEvent(new Event("change", {bubbles: true}));

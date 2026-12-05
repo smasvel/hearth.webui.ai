@@ -26,7 +26,9 @@ _LEGACY_ENV_SETTINGS = {
     'FASTFLOWLM_BASE_URL': 'fastflowlm_base_url', 'FASTFLOWLM_API_KEY': 'fastflowlm_api_key',
     'OPENCODE_API_BASE_URL': 'opencode_api_base_url', 'OPENCODE_API_KEY': 'opencode_api_key',
 }
-_SECRET_KEYS = {key for key in _LEGACY_ENV_SETTINGS.values() if key.endswith('_api_key')}
+_SECRET_KEYS = {key for key in _LEGACY_ENV_SETTINGS.values() if key.endswith('_api_key')} | {
+    'huggingface_token',
+}
 
 
 def clear_removed_media_api_credentials() -> None:

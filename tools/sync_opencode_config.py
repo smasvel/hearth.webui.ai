@@ -28,8 +28,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hearth.core import help_data
-from hearth.backends import q38rocm_client
+from hearth.core import help_data, model_names
+from hearth.backends import gguf_shards, q38rocm_client
 
 CONFIG_PATH = Path.home() / '.config/opencode/opencode.jsonc'
 
@@ -56,12 +56,58 @@ def _add_desktop_q38_provider(config: dict) -> None:
         },
         'models': {
             model: {
-                'name': model + ' (local RADV Vulkan)',
+                'name': model_names.dropdown_label(model, 'q38rocm'),
                 'limit': {'context': q38rocm_client.configured_context(),
                           'output': q38rocm_client.configured_context() // 2},
             },
         },
     }
+
+
+def _canonical_model_id(mid: str) -> str:
+    leaf = mid.rpartition('/')[2]
+    return gguf_shards.strip_shard_suffix(mid) if gguf_shards.is_shard_name(leaf) else mid
+
+
+def _reconcile_models(existing_models: dict, generated_models: dict) -> dict:
+    """Replace a Hearth-managed provider's model map with canonical single-model entries.
+
+    Collapses split GGUF shard entries (`-00001-of-0000N`) into one model name,
+    drops stale/deleted models, and preserves any extra custom keys on surviving entries.
+    """
+    existing_by_canonical: dict[str, dict] = {}
+    for old_id, old_entry in (existing_models or {}).items():
+        if isinstance(old_entry, dict):
+            existing_by_canonical.setdefault(_canonical_model_id(old_id), old_entry)
+    models = {}
+    for raw_mid, mdata in (generated_models or {}).items():
+        mid = _canonical_model_id(raw_mid)
+        if mid in models:
+            continue
+        entry = dict(existing_by_canonical.get(mid) or {})
+        for key in ('name', 'limit', 'capabilities'):
+            if key in mdata:
+                entry[key] = mdata[key]
+        models[mid] = entry
+    return models
+
+
+def _collapse_provider_models(models: dict) -> dict:
+    """Collapse any split-shard keys in a non-Hearth provider block to single entries."""
+    out = {}
+    for raw_mid, mdata in (models or {}).items():
+        mid = _canonical_model_id(raw_mid)
+        if mid in out:
+            continue
+        entry = dict(mdata) if isinstance(mdata, dict) else mdata
+        if isinstance(entry, dict) and isinstance(entry.get('name'), str):
+            leaf = entry['name'].split(' (', 1)[0]
+            if gguf_shards.is_shard_name(leaf.rpartition('/')[2]):
+                entry['name'] = gguf_shards.strip_shard_suffix(leaf) + (
+                    ' (' + entry['name'].split(' (', 1)[1] if ' (' in entry['name'] else ''
+                )
+        out[mid] = entry
+    return out
 
 
 def _to_encoded(provider: dict) -> dict:
@@ -76,7 +122,7 @@ def _to_encoded(provider: dict) -> dict:
     encoded = {
         'package': 'aisdk:' + provider.get('npm', '@ai-sdk/openai-compatible'),
         'settings': settings,
-        'models': provider.get('models') or {},
+        'models': _reconcile_models({}, provider.get('models') or {}),
     }
     if provider.get('name'):
         encoded['name'] = provider['name']
@@ -103,6 +149,8 @@ def _merge_encoded(existing: dict, generated: dict) -> dict:
             providers[be] = _to_encoded(pdata)
             continue
         target = dict(target)
+        if not target.get('name') and pdata.get('name'):
+            target['name'] = pdata['name']
         settings = dict(target.get('settings') or {})
         for key in ('baseURL', 'apiKey'):
             if key in options:
@@ -117,23 +165,22 @@ def _merge_encoded(existing: dict, generated: dict) -> dict:
             target['headers'] = options['headers']
         if options.get('extraBody'):
             target['body'] = options['extraBody']
-        models = dict(target.get('models') or {})
-        for mid, mdata in (pdata.get('models') or {}).items():
-            entry = dict(models.get(mid) or {})
-            for key in ('name', 'limit', 'capabilities'):
-                if key in mdata:
-                    entry[key] = mdata[key]
-            models[mid] = entry
-        target['models'] = models
+        target['models'] = _reconcile_models(target.get('models') or {}, pdata.get('models') or {})
         providers[be] = target
+    for be, target in list(providers.items()):
+        if be not in (generated.get('provider') or {}) and isinstance(target, dict) and isinstance(target.get('models'), dict):
+            updated_target = dict(target)
+            updated_target['models'] = _collapse_provider_models(target['models'])
+            providers[be] = updated_target
     merged['providers'] = providers
     # Keep the current model only while it remains in the live catalog (same rule
-    # as the legacy merge below).
+    # as the legacy merge below), normalizing any split-shard suffix.
     old_model = existing.get('model')
     old_provider, separator, old_model_id = str(old_model or '').partition('/')
+    clean_old_id = _canonical_model_id(old_model_id) if separator else ''
     available_models = (providers.get(old_provider) or {}).get('models') or {}
-    if separator and old_model_id in available_models:
-        merged['model'] = old_model
+    if separator and clean_old_id in available_models:
+        merged['model'] = f'{old_provider}/{clean_old_id}'
     # The generated legacy block is fully represented in 'providers' now; keep a
     # legacy block only if the local file already had one of its own.
     if 'provider' not in existing:
@@ -151,11 +198,15 @@ def _merge_encoded(existing: dict, generated: dict) -> dict:
 def _merge_legacy(existing: dict, config: dict) -> dict:
     # Keep the current model only while it remains in the live catalog. This
     # avoids pinning OpenCode to a removed model after Hearth refreshes providers.
+    for be, pdata in (config.get('provider') or {}).items():
+        if isinstance(pdata, dict) and isinstance(pdata.get('models'), dict):
+            pdata['models'] = _reconcile_models({}, pdata['models'])
     old_model = existing.get('model')
     old_provider, separator, old_model_id = str(old_model or '').partition('/')
+    clean_old_id = _canonical_model_id(old_model_id) if separator else ''
     available_models = ((config.get('provider') or {}).get(old_provider) or {}).get('models') or {}
-    if separator and old_model_id in available_models:
-        config['model'] = old_model
+    if separator and clean_old_id in available_models:
+        config['model'] = f'{old_provider}/{clean_old_id}'
 
     # Preserve custom agents and settings while refreshing generated provider data.
     existing_agents = existing.get('agent') or {}

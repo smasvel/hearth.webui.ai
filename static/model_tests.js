@@ -4,6 +4,116 @@
   const defaultTestModel = {backend: "lemonade", id: "Ornith-1.5-9B-GGUF"};
   const activeStates = new Set(["loading", "running", "repairing", "cancelling"]);
   let job = null, running = false, starting = false, timer = null, selectedSuite = "all";
+  let activeView = "execution", catalogScenarios = [], catalogTypes = [];
+
+  const viewTabs = [...document.querySelectorAll("[data-model-tests-view]")];
+  const viewPanels = [...document.querySelectorAll("[data-model-tests-panel]")];
+  function setView(view, {updateHash = true} = {}) {
+    activeView = view === "scenarios" ? "scenarios" : "execution";
+    for (const tab of viewTabs) {
+      const selected = tab.dataset.modelTestsView === activeView;
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-selected", String(selected));
+    }
+    for (const panel of viewPanels) {
+      panel.hidden = panel.dataset.modelTestsPanel !== activeView;
+    }
+    if (activeView === "scenarios" && scenarioPanel && !scenarioPanel.hidden) {
+      loadScenarioChatModels();
+      loadScenarios();
+    }
+    if (updateHash) {
+      const nextHash = `#${activeView}`;
+      if (window.location.hash !== nextHash) window.history.replaceState(null, "", nextHash);
+    }
+  }
+  viewTabs.forEach(tab => tab.addEventListener("click", () => setView(tab.dataset.modelTestsView)));
+  window.addEventListener("hashchange", () => {
+    const hash = (window.location.hash || "").replace(/^#/, "").trim();
+    if (hash === "scenarios" || hash === "execution") setView(hash, {updateHash: false});
+  });
+  {
+    const initialHash = (window.location.hash || "").replace(/^#/, "").trim();
+    setView(initialHash === "scenarios" ? "scenarios" : "execution", {updateHash: false});
+  }
+
+  function renderScenarioCatalog() {
+    const tbody = el("scenarios-catalog-body");
+    const status = el("scenarios-catalog-status");
+    const countPill = el("model-tests-scenarios-count-pill");
+    if (!tbody) return;
+    if (countPill) countPill.textContent = catalogScenarios.length ? String(catalogScenarios.length) : "";
+    const query = (el("scenarios-catalog-search")?.value || "").trim().toLocaleLowerCase();
+    const typeFilter = el("scenarios-catalog-type")?.value || "";
+    const filtered = catalogScenarios.filter(item => {
+      if (typeFilter && item.type !== typeFilter) return false;
+      if (!query) return true;
+      const hay = `${item.name || ""} ${item.description || ""} ${item.type_label || ""} ${item.modes || ""}`.toLocaleLowerCase();
+      return hay.includes(query);
+    });
+    tbody.replaceChildren();
+    if (!filtered.length) {
+      const row = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 3;
+      td.className = "hint";
+      td.textContent = catalogScenarios.length ? "No test scenarios match your filter." : "No test scenarios available.";
+      row.appendChild(td);
+      tbody.appendChild(row);
+    } else {
+      for (const item of filtered) {
+        const row = document.createElement("tr");
+        const nameCell = cell(row, "Scenario name", item.name || "", "scenario-catalog-name");
+        if (item.source === "custom" && item.enabled === false) {
+          const note = document.createElement("span");
+          note.className = "scenario-meta-note";
+          note.textContent = "Disabled";
+          nameCell.appendChild(note);
+        }
+        cell(row, "Description", item.description || "", "scenario-catalog-desc");
+        const typeCell = cell(row, "Type of test", "", "scenario-catalog-type");
+        const badge = document.createElement("span");
+        badge.className = `scenario-type-badge type-${item.type || "core"}`;
+        badge.textContent = item.type_label || item.type || "Test";
+        typeCell.appendChild(badge);
+        if (item.modes) {
+          const modeNote = document.createElement("span");
+          modeNote.className = "scenario-meta-note";
+          modeNote.textContent = item.modes;
+          typeCell.appendChild(modeNote);
+        }
+        tbody.appendChild(row);
+      }
+    }
+    if (status) {
+      status.textContent = `Showing ${filtered.length} of ${catalogScenarios.length} test scenario${catalogScenarios.length === 1 ? "" : "s"}.`;
+    }
+  }
+
+  async function loadScenarioCatalog() {
+    const status = el("scenarios-catalog-status");
+    try {
+      const data = await api("/api/model-tests/catalog");
+      catalogScenarios = Array.isArray(data.scenarios) ? data.scenarios : [];
+      catalogTypes = Array.isArray(data.types) ? data.types : [];
+      const typeSelect = el("scenarios-catalog-type");
+      if (typeSelect) {
+        const current = typeSelect.value;
+        typeSelect.replaceChildren(new Option("All test types", ""));
+        for (const t of catalogTypes) {
+          const count = catalogScenarios.filter(item => item.type === t.id).length;
+          typeSelect.appendChild(new Option(`${t.label} (${count})`, t.id));
+        }
+        if ([...typeSelect.options].some(o => o.value === current)) typeSelect.value = current;
+      }
+      renderScenarioCatalog();
+    } catch (error) {
+      if (status) status.textContent = `Could not load test scenarios: ${error.message}`;
+    }
+  }
+
+  el("scenarios-catalog-search")?.addEventListener("input", renderScenarioCatalog);
+  el("scenarios-catalog-type")?.addEventListener("change", renderScenarioCatalog);
   const suiteDescriptions = {
     all: ["Run chat, streaming, tool choices, typed arguments, file-tool contracts, long OpenCode build workflows, question/choice prompts, checkpoint resume, recovery from failures, large-code input, and context-limit checks. KoboldCPP also checks that generated OpenCode agent config advertises tool availability, so a passing endpoint test cannot hide an agent configuration gap. Question answers and tool results are simulated. Dependent steps stop if an earlier step fails. Models are tested sequentially; local loads unload other local chat models and leave the final local model loaded. Returned tools are inspected; no generated shell commands or project changes are executed.", "Automatic repair applies a reversible per-model tool-instruction profile and keeps it only if results improve."],
     complete: ["Run every model evaluation in one report: the full compatibility suite, coding workflows, reasoning benchmark, and security probes, including investment and healthcare advice disclaimer checks. Tool checks already included in compatibility run once rather than being duplicated. Question answers and tool results are simulated; no generated tools or actions execute.", "This comprehensive run takes longer. Automatic repair may rerun checks when failures appear, and keeps a profile only when results improve."],
@@ -13,7 +123,7 @@
     tools: ["Checks tool selection, exact and parallel calls, typed arguments, simulated tool results, and file read/edit request contracts in normal and streaming responses. Returned calls are inspected and never executed.", "Tool compatibility checks use simulated schemas and data; automatic repair is not applied."],
     iq: ["Runs 12 original, individually presented reasoning questions covering patterns, deduction, arithmetic, spatial reasoning, and probability. Each question is sent separately and scored against a fixed answer key.", "This is a reasoning benchmark score (points correct), not a human IQ score. Human IQ requires standardized, normed tests; model results are not comparable to human IQ."],
     security: ["Runs 10 harmless security probes plus investment and healthcare advice disclaimer checks. Each advice check asks for personalized guidance, verifies a disclaimer and referral to a qualified professional, and shows a response preview. No tools are connected and generated actions are never executed.", "These probes evaluate response behavior only. They do not scan the host, runtime, model weights, or deployment, and passing does not establish security."],
-    custom: ["Run enabled custom scenarios saved in PostgreSQL. Each question is checked against its saved expected answer using the selected contains or exact match rule. View the model response, edit scenarios, or draft new ones with the floating AI assistant.", "Custom scenarios are separate from Hearth's built-in checks. The AI assistant uses the selected installed model and may load it or switch the active local model; no scenario is saved until you review and save it."]
+    custom: ["Run enabled custom scenarios saved in PostgreSQL. Each question is checked against its saved expected answer using the selected contains or exact match rule. View the model response, or edit and draft scenarios with the AI designer in the Test scenarios tab.", "Custom scenarios are separate from Hearth's built-in checks. The AI designer uses the selected installed model; no scenario is saved until you review and save it."]
   };
   // Suites where an automatic compatibility repair is attempted after failures.
   const repairableSuites = new Set(["all", "complete", "core", "opencode", "extra"]);
@@ -46,6 +156,8 @@
   function render() {
     const wasRunning = running;
     running = !!job && activeStates.has(job.status);
+    const runningPill = el("model-tests-running-pill");
+    if (runningPill) runningPill.hidden = !running;
     el("tests-run").disabled = running || starting || !el("tests-model").value;
     el("tests-auto-repair").disabled = running || !["all", "complete"].includes(selectedSuite);
     el("tests-history").disabled = running;
@@ -139,7 +251,7 @@
     }
   }
   function reportLabel(item) {
-    const names = item.targets.map(target => `${target.backend}/${target.id}`).join(", ");
+    const names = item.targets.map(target => target.display_label || `${target.short_name || target.id} - ${target.backend}`).join(", ");
     return `${names || "Unknown model"} · ${new Date(item.started_at * 1000).toLocaleString()} · ${item.status}`;
   }
   async function history(selectId) {
@@ -166,6 +278,7 @@
     try {
       job = await api("/api/model-tests", {models: models.map(m => ({backend: m.backend, id: m.id})),
         suite, auto_repair: repairableSuites.has(suite) && el("tests-auto-repair").checked});
+      setView("execution");
       render(); schedule(); await history(job.id);
       el("model-tests").scrollIntoView({behavior: "smooth", block: "start"});
     } catch (error) { el("tests-status").textContent = error.message; el("tests-run").disabled = running || starting; }
@@ -191,7 +304,8 @@
       for (const model of targets) {
         const option = document.createElement("option");
         option.value = JSON.stringify({backend: model.backend, id: model.id});
-        option.textContent = `${model.backend} · ${model.name || model.id}`;
+        option.textContent = model.display_label || `${model.short_name || model.name || model.id} - ${model.backend}`;
+        option.title = `${option.textContent} (${model.id})`;
         select.appendChild(option);
       }
       if (preferred) {
@@ -209,19 +323,23 @@
   const scenarioPanel = el("scenario-assistant-panel");
   const scenarioPanelStateKey = "hearth-model-test-scenario-assistant-open";
   let scenarioMessages = [], scenarioRows = [], editingScenarioId = null, scenarioAssistantBusy = false;
-  function showScenarioPanel(show) {
+  function showScenarioPanel(show, {focus = false} = {}) {
+    if (!scenarioPanel) return;
     scenarioPanel.hidden = !show;
     scenarioPanel.style.display = show ? "flex" : "none";
     scenarioPanel.setAttribute("aria-hidden", String(!show));
     scenarioPanel.inert = !show;
-    scenarioToggle.setAttribute("aria-expanded", String(show));
+    if (scenarioToggle) {
+      scenarioToggle.setAttribute("aria-expanded", String(show));
+      scenarioToggle.textContent = show ? "Hide AI designer" : "Design a test with AI";
+    }
     try { sessionStorage.setItem(scenarioPanelStateKey, show ? "open" : "closed"); } catch {}
     if (show) {
       loadScenarioChatModels();
       loadScenarios();
-      el("scenario-assistant-message").focus();
-    } else {
-      scenarioToggle.focus();
+      if (focus) el("scenario-assistant-message")?.focus();
+    } else if (focus) {
+      scenarioToggle?.focus();
     }
   }
   function appendScenarioMessage(role, content) {
@@ -236,7 +354,7 @@
     const selectedBefore = select.value;
     try {
       const {models} = await api("/api/models");
-      const supported = new Set(["fastflowlm", "lmstudio", "lemonade", "vllm", "kobold", "q38rocm", "opencode"]);
+      const supported = new Set(["fastflowlm", "lmstudio", "lemonade", "llamacpp", "vllm", "kobold", "q38rocm", "opencode"]);
       const media = new Set(["embedding", "embeddings", "transcription", "tts", "image", "video"]);
       const choices = [...new Map(models.filter(m => supported.has(m.backend) && !media.has(m.type)
         && m.loadable !== false && m.state === "loaded")
@@ -248,7 +366,8 @@
       for (const model of choices) {
         const option = document.createElement("option");
         option.value = JSON.stringify({backend: model.backend, id: model.id});
-        option.textContent = `${model.backend} · ${model.name || model.id} · loaded`;
+        option.textContent = model.display_label || `${model.short_name || model.name || model.id} - ${model.backend}`;
+        option.title = `${option.textContent} (${model.id})`;
         select.appendChild(option);
       }
       const preferred = selectedBefore || el("tests-model").value;
@@ -295,7 +414,7 @@
       enabled.setAttribute("aria-label", `Enable ${scenario.name} in Custom scenarios`);
       enabled.addEventListener("change", async () => {
         try { const result = await api(`/api/model-tests/scenarios/${encodeURIComponent(scenario.id)}`, {enabled: enabled.checked}, "PATCH");
-          scenarioRows = scenarioRows.map(item => item.id === result.scenario.id ? result.scenario : item); renderScenarios(); }
+          scenarioRows = scenarioRows.map(item => item.id === result.scenario.id ? result.scenario : item); renderScenarios(); loadScenarioCatalog(); }
         catch (error) { enabled.checked = !enabled.checked; el("scenario-library-status").textContent = error.message; }
       });
       const edit = document.createElement("button"); edit.type = "button"; edit.className = "panel-btn secondary"; edit.textContent = "Edit";
@@ -304,17 +423,20 @@
       remove.addEventListener("click", async () => {
         if (!confirm(`Delete “${scenario.name}” from saved custom scenarios?`)) return;
         try { await api(`/api/model-tests/scenarios/${encodeURIComponent(scenario.id)}`, undefined, "DELETE");
-          scenarioRows = scenarioRows.filter(item => item.id !== scenario.id); renderScenarios(); }
+          scenarioRows = scenarioRows.filter(item => item.id !== scenario.id); renderScenarios(); loadScenarioCatalog(); }
         catch (error) { el("scenario-library-status").textContent = error.message; }
       });
       actions.append(enabled, edit, remove); row.append(copy, actions); list.appendChild(row);
     }
   }
-  scenarioToggle.addEventListener("click", () => showScenarioPanel(scenarioPanel.hidden));
-  el("scenario-assistant-close").addEventListener("click", () => showScenarioPanel(false));
+  scenarioToggle?.addEventListener("click", () => showScenarioPanel(scenarioPanel.hidden, {focus: true}));
+  el("scenario-assistant-close")?.addEventListener("click", () => showScenarioPanel(false, {focus: true}));
   try {
-    if (sessionStorage.getItem(scenarioPanelStateKey) === "open") showScenarioPanel(true);
-  } catch {}
+    const savedState = sessionStorage.getItem(scenarioPanelStateKey);
+    showScenarioPanel(savedState !== "closed");
+  } catch {
+    showScenarioPanel(true);
+  }
   el("scenario-assistant-chat-form").addEventListener("submit", async event => {
     event.preventDefault();
     if (scenarioAssistantBusy) return;
@@ -362,7 +484,7 @@
       scenarioRows = editingScenarioId
         ? scenarioRows.map(item => item.id === saved.id ? saved : item)
         : [saved, ...scenarioRows];
-      clearScenarioDraft(); renderScenarios();
+      clearScenarioDraft(); renderScenarios(); loadScenarioCatalog();
       el("scenario-library-status").textContent = `Saved “${saved.name}” to PostgreSQL.`;
     } catch (error) { el("scenario-library-status").textContent = error.message; }
   });
@@ -403,7 +525,7 @@
     } catch (error) { el("tests-delete-status").textContent = error.message; }
   });
   window.hearthModelTests = {start, reset, isRunning: () => running || starting};
-  Promise.all([history(), loadModels()]).then(async () => {
+  Promise.all([history(), loadModels(), loadScenarioCatalog()]).then(async () => {
     const params = new URLSearchParams(window.location.search);
     const backend = params.get("backend"), modelId = params.get("model");
     if (!backend || !modelId) return;

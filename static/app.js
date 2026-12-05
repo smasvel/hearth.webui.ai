@@ -1,5 +1,5 @@
 (() => {
-  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Ryzen AI", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", fastflowlm: "FastFlowLM", q38rocm: "q38rocm", wan22: "Video generation" };
+  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Lemonade", llamacpp: "llama.cpp", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", fastflowlm: "FastFlowLM", q38rocm: "q38rocm", wan22: "Wan 2.2" };
   const modelListEl = document.getElementById("model-list");
   const modelSelectEl = document.getElementById("model-select");
   let preferredChatModel = modelSelectEl.dataset.preferredModel || "";
@@ -60,11 +60,10 @@
   const helpToggleBtn = document.getElementById("help-toggle");
   const helpPanelEl = document.getElementById("help-panel");
   const copyCaCertBtn = document.getElementById("copy-ca-cert");
-  const copyConfigYamlBtn = document.getElementById("copy-config-yaml");
+  const copyLinuxTrustBtn = document.getElementById("copy-linux-trust");
   const copyMacTrustBtn = document.getElementById("copy-mac-trust");
   const copyWindowsTrustBtn = document.getElementById("copy-windows-trust");
   const copyOpencodeConfigBtn = document.getElementById("copy-opencode-config");
-  const copyTailscaleConfigYamlBtn = document.getElementById("copy-tailscale-config-yaml");
   const copyTailscaleOpencodeConfigBtn = document.getElementById("copy-tailscale-opencode-config");
   const copyTailscaleLinuxTrustBtn = document.getElementById("copy-tailscale-linux-trust");
   const copyTailscaleMacTrustBtn = document.getElementById("copy-tailscale-mac-trust");
@@ -195,11 +194,10 @@
   }
 
   wireCopyButton(copyCaCertBtn, document.getElementById("help-ca-cert"));
-  wireCopyButton(copyConfigYamlBtn, document.getElementById("help-config-yaml"));
+  wireCopyButton(copyLinuxTrustBtn, document.getElementById("help-linux-trust"));
   wireCopyButton(copyMacTrustBtn, document.getElementById("help-mac-trust"));
   wireCopyButton(copyWindowsTrustBtn, document.getElementById("help-windows-trust"));
   wireCopyButton(copyOpencodeConfigBtn, document.getElementById("help-opencode-config"));
-  wireCopyButton(copyTailscaleConfigYamlBtn, document.getElementById("help-tailscale-config-yaml"));
   wireCopyButton(copyTailscaleOpencodeConfigBtn, document.getElementById("help-tailscale-opencode-config"));
   wireCopyButton(copyTailscaleLinuxTrustBtn, document.getElementById("help-tailscale-linux-trust"));
   wireCopyButton(copyTailscaleMacTrustBtn, document.getElementById("help-tailscale-mac-trust"));
@@ -295,16 +293,24 @@
     statusText.textContent = text;
   }
 
+  function formatModelDropdownLabel(m) {
+    if (!m) return "";
+    if (m.display_label) return m.display_label;
+    const label = BACKEND_LABELS[m.backend] || m.backend || "Other";
+    const shortName = m.short_name || ((m.name && m.name !== m.id) ? m.name : m.id) || "Unnamed model";
+    return `${shortName} - ${label}`;
+  }
+
   async function fetchModels() {
     try {
       const res = await fetch("/api/models");
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "failed to list models");
       models = data.models || [];
-      renderHelpModelInventory(models);
       setStatus(true, `${models.length} model(s) on disk`);
       renderModelList();
       renderModelSelect();
+      renderHelpModelInventory(models);
       refreshHelp();
     } catch (err) {
       setStatus(false, err.message);
@@ -347,10 +353,12 @@
       row.className = `help-model-row${model.state === "loaded" ? " loaded" : ""}`;
       const name = document.createElement("strong");
       name.className = "help-model-name";
-      name.textContent = model.id || "Unnamed model";
-      const backend = BACKEND_LABELS[model.backend] || model.backend || "Other";
+      name.textContent = formatModelDropdownLabel(model) || model.id || "Unnamed model";
+      if (model.id) name.title = model.id;
       const status = model.state === "loaded" ? "loaded" : "available";
-      const parts = [backend, status, model.type].filter(Boolean);
+      const partCount = Number(model.part_count);
+      const partsLabel = Number.isInteger(partCount) && partCount > 1 ? `${partCount} parts` : "";
+      const parts = [status, model.type, partsLabel].filter(Boolean);
       const maxContext = Number(model.max_context_length);
       const activeContext = Number(model.loaded_context_length);
       const shownContext = Number(model.context_window_tokens || model.configured_context_length);
@@ -389,7 +397,7 @@
   }
 
   // Keep the Help panel current with what's actually downloaded/loadable. All of the help's
-  // machine-specific data (LAN IP, Caddy token/ports, CA cert, and the Continue / OpenCode
+  // machine-specific data (LAN IP, Caddy token/ports, CA cert, and the OpenCode
   // config blocks built from the live model list) is generated server-side at /api/help and
   // rendered into the page at load. After any model change (download / load / unload /
   // delete — all call fetchModels()) we re-fetch it so a newly downloaded model shows up in
@@ -409,9 +417,7 @@
       };
       set("help-flm-status", d.flm_status);
       set("help-opencode-config", d.opencode_config);
-      set("help-config-yaml", d.continue_yaml);
       set("help-ca-cert", d.ca_cert);
-      set("help-tailscale-config-yaml", d.tailscale_continue_yaml);
       set("help-tailscale-opencode-config", d.tailscale_opencode_config);
       for (const [name, command] of Object.entries(d.tailscale_ca_trust_commands || {})) {
         set(`help-tailscale-${name === "macos" ? "mac" : name}-trust`, command);
@@ -436,7 +442,8 @@
     // so a backend that doesn't report one (e.g. LM Studio has no on-disk size) just
     // shows fewer segments instead of stray separators.
     const size = formatModelSize(m.size_gb);
-    const metaParts = [m.publisher, m.quantization, m.type].filter(Boolean).map(escapeHtml);
+    const partsLabel = m.part_count && m.part_count > 1 ? `${m.part_count} file parts` : null;
+    const metaParts = [m.publisher, m.quantization, m.type, partsLabel].filter(Boolean).map(escapeHtml);
     const metaHtml = metaParts.join(" &middot; ")
       + (size ? ` &middot; <span class="model-size">${escapeHtml(size)}</span>` : "");
     card.innerHTML = `
@@ -516,6 +523,7 @@
     const groups = [
       { key: "lmstudio", label: "LM Studio" },
       { key: "lemonade", label: "Ryzen AI (NPU)" },
+      { key: "llamacpp", label: "llama.cpp" },
       { key: "vllm", label: "vLLM" },
       { key: "kobold", label: "KoboldCPP" },
       { key: "fastflowlm", label: "FastFlowLM (NPU)" },
@@ -549,8 +557,10 @@
     const previous = preferredChatModel || modelSelectEl.value;
     modelSelectEl.innerHTML = "";
     if (preferredChatModel && !loaded.some((m) => m.id === preferredChatModel)) {
-      const unavailable = new Option(`${preferredChatModel} · unavailable`, "", true, true);
+      const shortPreferred = String(preferredChatModel).replace(/^(?:llamacpp|koboldcpp|flm|opencode)\//i, "").split("/").pop();
+      const unavailable = new Option(`${shortPreferred || preferredChatModel} · unavailable`, "", true, true);
       unavailable.disabled = true;
+      unavailable.title = preferredChatModel;
       modelSelectEl.add(unavailable);
     } else if (!loaded.length) {
       modelSelectEl.add(new Option("No model loaded", ""));
@@ -558,11 +568,8 @@
     for (const m of loaded) {
       const opt = document.createElement("option");
       opt.value = m.id;
-      const label = BACKEND_LABELS[m.backend];
-      const displayName = (m.name && m.name !== m.id) ? m.name : m.id;
-      const typeLabel = (m.quantization || "").replace("remote opencode.ai (", "").replace(")", "");
-      opt.textContent = `${displayName} · ${typeLabel || label || m.backend}`;
-      opt.title = opt.textContent;
+      opt.textContent = formatModelDropdownLabel(m);
+      opt.title = `${opt.textContent} (${m.id})`;
       modelSelectEl.appendChild(opt);
     }
     if (loaded.some((m) => m.id === previous)) {
