@@ -213,7 +213,7 @@ CREATE TABLE IF NOT EXISTS model_test_catalog (
 CREATE INDEX IF NOT EXISTS idx_model_test_catalog_type
     ON model_test_catalog(test_type, sort_order, id);
 COMMENT ON TABLE model_test_catalog IS
-    'Built-in strictly unique, zero-clone executable model evaluation test scenarios (2,300+ checks across 23 domains including compatibility, workflows, reasoning, coding, extraction, tool calling, safety, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, image recognition & vision, software testing & QA, agentic workflows, and decision making), loaded from model_test_catalog_seed.sql during database creation.';
+    'Built-in strictly unique, zero-clone executable model evaluation test scenarios (4,623 checks across 23 domains including compatibility, workflows, reasoning, coding & 2,300 11-language program solutions covering SQL and data read/write, extraction, tool calling, safety, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, image recognition & vision, software testing & QA, agentic workflows, and decision making), loaded from model_test_catalog_seed.sql during database creation.';
 CREATE TABLE IF NOT EXISTS model_resource_warnings (
     backend TEXT NOT NULL,
     model_id TEXT NOT NULL,

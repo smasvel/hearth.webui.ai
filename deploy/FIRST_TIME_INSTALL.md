@@ -353,7 +353,7 @@ CSV attachment extraction is built into Hearth.
   PostgreSQL before starting the app; direct app starts do the same on first launch.
 - Starts PostgreSQL 18 with Compose, waiting for its readiness check.
 - Loads the application DDL from `hearth/storage/database_schema.sql` and seeds all
-  2,323 strictly unique built-in model evaluation scenarios from `hearth/storage/model_test_catalog_seed.sql`
+  4,623 strictly unique built-in model evaluation scenarios from `hearth/storage/model_test_catalog_seed.sql`
   into the new PostgreSQL database (`model_test_catalog`), leaving the users table empty
   on a new install. The DDL includes the per-user agent workflow setting, application
   settings and encrypted-secret tables, agent data, model metadata, model-test catalog
@@ -459,7 +459,7 @@ setup form is not shown.
 For manual setup, `.venv/bin/python tools/first_time_setup.py --help` lists setup
 options. The command starts PostgreSQL and applies `hearth/storage/database_schema.sql`
 plus `hearth/storage/model_test_catalog_seed.sql` (populating `model_test_catalog` with
-all 2,323 strictly unique built-in model test scenarios); the first browser visit creates the administrator.
+all 4,623 strictly unique built-in model test scenarios, and standalone-safe for direct `psql -f` loading); the first browser visit creates the administrator.
 
 Agent assignments, activity, sharing, runtime metadata, and per-assignment project
 workspace files are persisted in PostgreSQL, including shell tool status, inputs,
@@ -1135,7 +1135,7 @@ and `lmstudio-shim.service` after updating to activate this behavior.
 The **Model tests** page is organized into two primary tabs: **Execution & results**
 (suite selector, model runner, live test execution progress with pause/cancel/resume controls,
 repair summaries, and saved report results) and **Test scenarios** (a paginated, searchable,
-type- and mode-filterable catalog table listing 2,323 strictly unique, non-duplicated built-in
+type- and mode-filterable catalog table listing 4,623 strictly unique, non-duplicated built-in
 scenarios plus saved custom scenarios across 23 test domains with detailed descriptions and
 test types, alongside the inline **Design a test with AI** assistant and saved custom scenario
 library). Active runs can be paused cleanly after the current request finishes
@@ -1143,13 +1143,14 @@ library). Active runs can be paused cleanly after the current request finishes
 (for example after a Hearth restart), or errored run can be resumed (`Resume run`) from the
 exact next pending scenario while preserving all previously completed scenario results in the
 same report. Within **Execution & results**, **All tests** is selected by default and runs the
-complete non-duplicated 2,323-check benchmark across all 23 domains while displaying clickable
+complete non-duplicated 4,623-check benchmark across all 23 domains while displaying clickable
 live **Total**, **Completed**, **Passed**, and **Failed** metric cards (click **Failed**,
 **Passed**, or **Blocked** to filter the results table) plus a progress bar. Focused suite tabs
 cover **Compatibility** (core chat/tool/OpenCode protocol checks), core checks, OpenCode coding
 workflows, extra tool-behavior checks,
 tool calling, model reasoning, security testing, instruction & formatting, extended reasoning,
-code & debugging, extraction & grounding, extended tool calling, extended safety & injection,
+code & debugging (including 2,300 program-solution, SQL, and data read/write scenarios — 210 each across Python, Java, Node.js,
+JavaScript, Groovy, C, C++, Embedded C/firmware, .NET/C#, and Ruby plus 200 SQL language & database read/write scenarios), extraction & grounding, extended tool calling, extended safety & injection,
 languages & multi-turn (25 world languages), insurance, real estate, automotive, general knowledge,
 history, world religions, image recognition & vision (including inline PNG multimodal tests),
 software testing & QA, agentic workflows, decision making, and saved custom scenarios.

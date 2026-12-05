@@ -24,6 +24,7 @@ from typing import Any, Callable
 from hearth.models import model_test_domains_a
 from hearth.models import model_test_domains_b
 from hearth.models import model_test_matrix
+from hearth.models import model_test_program_solutions
 
 
 # ---------------------------------------------------------------------------
@@ -2023,10 +2024,20 @@ _DOMAIN_CASES_B: dict[str, list[dict[str, Any]]] = model_test_domains_b.build_do
     SCENARIO_TYPE_LABELS
 )
 
+_PROGRAM_SOLUTION_CASES: list[dict[str, Any]] = (
+    model_test_program_solutions.build_program_solution_cases(
+        SCENARIO_TYPE_LABELS["coding_ext"]
+    )
+)
+
 EXTENDED_CASES_BY_SUITE: dict[str, list[dict[str, Any]]] = {
     "instruction": _build_instruction_cases() + _MATRIX_CASES_BY_SUITE.get("instruction", []),
     "reasoning_ext": _build_reasoning_ext_cases() + _MATRIX_CASES_BY_SUITE.get("reasoning_ext", []),
-    "coding_ext": _build_coding_ext_cases() + _MATRIX_CASES_BY_SUITE.get("coding_ext", []),
+    "coding_ext": (
+        _build_coding_ext_cases()
+        + _MATRIX_CASES_BY_SUITE.get("coding_ext", [])
+        + _PROGRAM_SOLUTION_CASES
+    ),
     "extraction": _build_extraction_cases() + _MATRIX_CASES_BY_SUITE.get("extraction", []),
     "tools_ext": _build_tools_ext_cases() + _MATRIX_CASES_BY_SUITE.get("tools_ext", []),
     "safety_ext": _build_safety_ext_cases() + _MATRIX_CASES_BY_SUITE.get("safety_ext", []),
@@ -2295,12 +2306,28 @@ def _sql_quote(value: str) -> str:
 
 
 def render_catalog_seed_sql(batch_size: int = 250) -> str:
-    """Render deterministic, idempotent PostgreSQL seed SQL for all built-in scenarios."""
+    """Render deterministic, idempotent, standalone PostgreSQL seed SQL for all built-in scenarios."""
     catalog = build_full_catalog(custom_scenarios=[])["scenarios"]
     lines = [
-        "-- Auto-generated built-in model test scenario seed loaded during database creation.",
+        "-- Auto-generated built-in model test scenario seed loaded during first-time database creation.",
+        "-- Standalone-safe: creates model_test_catalog if absent and idempotently seeds every built-in scenario.",
         "-- Regenerate with: .venv/bin/python tools/generate_model_test_catalog_sql.py",
         f"-- Total built-in executable scenarios: {len(catalog)}",
+        "",
+        "CREATE TABLE IF NOT EXISTS model_test_catalog (",
+        "    id TEXT PRIMARY KEY,",
+        "    name TEXT NOT NULL,",
+        "    description TEXT NOT NULL,",
+        "    test_type TEXT NOT NULL,",
+        "    type_label TEXT NOT NULL,",
+        "    mode TEXT NOT NULL DEFAULT 'Normal',",
+        "    suites JSONB NOT NULL DEFAULT '[]'::jsonb,",
+        "    source TEXT NOT NULL DEFAULT 'built-in',",
+        "    sort_order INTEGER NOT NULL DEFAULT 0,",
+        "    enabled BOOLEAN NOT NULL DEFAULT TRUE",
+        ");",
+        "CREATE INDEX IF NOT EXISTS idx_model_test_catalog_type",
+        "    ON model_test_catalog(test_type, sort_order, id);",
         "",
         "DELETE FROM model_test_catalog WHERE source = 'built-in';",
         "",

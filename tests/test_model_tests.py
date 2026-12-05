@@ -1091,3 +1091,77 @@ class PauseAndResumeModelTests(unittest.TestCase):
                 self.assertEqual(pause_resp.status_code, 200)
                 self.assertEqual(pause_resp.get_json()['status'], 'pausing')
                 pause_mock.assert_called_once_with(job_id, owner_id='admin')
+
+    def test_program_solution_scenarios_cover_all_eleven_ecosystems_uniquely(self):
+        from collections import Counter
+        from hearth.models import model_test_bank
+
+        cases = [c for c in model_test_bank.EXTENDED_CASES_BY_SUITE['coding_ext'] if c['id'].startswith('prog-')]
+        counts = Counter(c['id'].split('-')[1] for c in cases)
+        self.assertEqual(
+            dict(sorted(counts.items())),
+            {'c': 210, 'cpp': 210, 'dotnet': 210, 'emb': 210, 'groovy': 210,
+             'java': 210, 'js': 210, 'node': 210, 'py': 210, 'ruby': 210, 'sql': 200},
+        )
+        self.assertEqual(len({c['id'] for c in cases}), 2300)
+        self.assertEqual(len({c['prompt'].strip().lower() for c in cases}), 2300)
+        self.assertEqual(len({c['description'].strip().lower() for c in cases}), 2300)
+        by_id = {c['id']: c for c in cases}
+        self.assertTrue(by_id['prog-py-lru-cache']['validator'](
+            "from collections import OrderedDict\nclass LRUCache:\n    def get(self, k): self.d.move_to_end(k)\n    def put(self, k, v): self.d.popitem(last=False)\n"
+        ))
+        self.assertFalse(by_id['prog-py-lru-cache']['validator']("unrelated answer"))
+        self.assertTrue(by_id['prog-emb-mmio-bits']['validator'](
+            "static inline void reg_set_bits(volatile uint32_t *reg, uint32_t m){ *reg |= m; }\n"
+            "static inline void reg_clear_bits(volatile uint32_t *reg, uint32_t m){ *reg &= ~m; }\n"
+        ))
+        self.assertTrue(by_id['prog-dotnet-span-csv']['validator'](
+            "int SumCsvIntegers(ReadOnlySpan<char> line){ int i = line.IndexOf(','); int.TryParse(line.Slice(0, i), out var v); return v; }"
+        ))
+        self.assertTrue(by_id['prog-sql-write-upsert-conflict']['validator'](
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, NOW()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at RETURNING *;"
+        ))
+        self.assertFalse(by_id['prog-sql-write-upsert-conflict']['validator']("unrelated answer"))
+        self.assertTrue(by_id['prog-py-rw-atomic-fsync']['validator'](
+            "import os, tempfile\ndef atomic_write_bytes(path, data):\n    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as f:\n        f.write(data); f.flush(); os.fsync(f.fileno()); tmp = f.name\n    os.replace(tmp, path)\n"
+        ))
+
+    def test_first_time_sql_seed_loads_all_builtin_scenarios(self):
+        import uuid
+        from psycopg import sql
+        from hearth.models import model_test_bank
+        from hearth.storage import database, model_test_scenario_store
+
+        expected_catalog = model_test_bank.build_full_catalog()['scenarios']
+        expected_ids = {s['id'] for s in expected_catalog}
+        self.assertEqual(len(expected_catalog), len(expected_ids))
+        self.assertGreaterEqual(len(expected_ids), 4623)
+
+        # 1. Standard first-time setup path via database.init_schema()
+        with database.temporary_schema():
+            rows = model_test_scenario_store.list_builtin_catalog()
+            self.assertEqual({r['id'] for r in rows}, expected_ids)
+            prog_rows = [r for r in rows if r['id'].startswith('prog-')]
+            self.assertEqual(len(prog_rows), 2300)
+            sql_rows = [r for r in rows if r['id'].startswith('prog-sql-')]
+            self.assertEqual(len(sql_rows), 200)
+
+        # 2. Standalone SQL execution on a completely empty schema (no database_schema.sql)
+        seed_sql = database.MODEL_TEST_CATALOG_SEED_PATH.read_text(encoding='utf-8')
+        bare_schema = 'hearth_seed_test_' + uuid.uuid4().hex
+        with database.connect(autocommit=True) as conn:
+            conn.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(bare_schema)))
+        try:
+            with database.connect() as conn:
+                conn.execute(sql.SQL('SET LOCAL search_path TO {}').format(sql.Identifier(bare_schema)))
+                conn.execute(seed_sql)
+                first_count = conn.execute('SELECT COUNT(*) AS c FROM model_test_catalog').fetchone()['c']
+                # Re-running the SQL seed must remain idempotent
+                conn.execute(seed_sql)
+                second_count = conn.execute('SELECT COUNT(*) AS c FROM model_test_catalog').fetchone()['c']
+            self.assertEqual(first_count, len(expected_ids))
+            self.assertEqual(second_count, len(expected_ids))
+        finally:
+            with database.connect(autocommit=True) as conn:
+                conn.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(bare_schema)))
