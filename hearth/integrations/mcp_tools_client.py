@@ -25,6 +25,7 @@ import re
 import threading
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
@@ -106,6 +107,88 @@ _PYTHON_INTENT_RE = re.compile(
 )
 CHAT_TOOL_RESULT_LIMIT = 1400
 CHAT_BROWSER_INSPECTION_LIMIT = 6000
+DUCKDUCKGO_BASE_URL = "https://duckduckgo.com/"
+
+_RESEARCH_BROWSER_TOOL_NAMES = {
+    "browser_navigate", "navigate",
+    "browser_navigate_back", "navigate_back",
+    "browser_tabs", "browse_tabs", "browser_snapshot", "browse_tab",
+    "browser_find", "find", "browser_wait_for", "wait_for",
+    "browser_click", "click", "browser_type", "type",
+    "browser_fill_form", "fill_form",
+}
+_PLAYWRIGHT_NAV_TOOLS = {"navigate", "browser_navigate", "browser_open", "go", "open"}
+_GOOGLE_SEARCH_HOST_RE = re.compile(r"^(?:(?:www|m|encrypted)\.)?google\.[a-z.]+$", re.IGNORECASE)
+_YANDEX_SEARCH_HOST_RE = re.compile(r"^(?:www\.)?yandex\.[a-z.]+$", re.IGNORECASE)
+_SEARCH_QUERY_PARAMS = ("q", "p", "query", "text", "wd", "s", "k")
+
+
+def duckduckgo_search_url(query: str | None) -> str:
+    """Return a DuckDuckGo search URL for Playwright browsing."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return DUCKDUCKGO_BASE_URL
+    return f"{DUCKDUCKGO_BASE_URL}?{urlencode({'q': cleaned})}"
+
+
+def enforce_duckduckgo_search_url(url: str) -> tuple[str, str | None]:
+    """Rewrite non-DuckDuckGo search engine URLs to DuckDuckGo for Playwright."""
+    if not isinstance(url, str) or not url.strip():
+        return url, None
+    raw = url.strip()
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return raw, None
+    if parsed.scheme not in ("http", "https"):
+        return raw, None
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    if not host or host == "duckduckgo.com" or host.endswith(".duckduckgo.com"):
+        return raw, None
+
+    is_other_search = (
+        (_GOOGLE_SEARCH_HOST_RE.match(host) and path in {"", "/", "/search", "/webhp", "/m", "/news"})
+        or (host in {"bing.com", "www.bing.com", "cn.bing.com"}
+            and path in {"", "/", "/search", "/news/search", "/videos/search", "/images/search", "/shop"})
+        or (host == "search.live.com"
+            or (host in {"live.com", "www.live.com"} and path in {"", "/", "/results.aspx", "/results", "/search"}))
+        or (host == "search.yahoo.com" or host.endswith(".search.yahoo.com"))
+        or (_YANDEX_SEARCH_HOST_RE.match(host) and (path in {"", "/", "/search"} or path.startswith("/search/")))
+        or (host in {"baidu.com", "www.baidu.com"} and path in {"", "/", "/s"})
+        or host == "search.brave.com"
+        or host in {"startpage.com", "www.startpage.com"}
+        or (host in {"ecosia.org", "www.ecosia.org"} and path in {"", "/", "/search"})
+        or (host in {"ask.com", "www.ask.com"} and path in {"", "/", "/web"})
+        or host in {"qwant.com", "www.qwant.com"}
+        or host == "search.aol.com"
+    )
+    if not is_other_search:
+        return raw, None
+
+    params = parse_qs(parsed.query, keep_blank_values=False)
+    extracted_query = ""
+    for key in _SEARCH_QUERY_PARAMS:
+        values = params.get(key)
+        if values and values[0].strip():
+            extracted_query = values[0].strip()
+            break
+    rewritten = duckduckgo_search_url(extracted_query)
+    notice = f"Hearth uses DuckDuckGo for Playwright searches; routed {host} to {rewritten}."
+    return rewritten, notice
+
+
+def select_research_browser_tools(tools: list[dict]) -> list[dict]:
+    """Return safe Playwright browser tools directly without regex pre-gating."""
+    selected = []
+    for tool in tools or []:
+        name = (tool.get("function") or {}).get("name", "")
+        if not name.startswith("playwright__"):
+            continue
+        short_name = name.split("__", 1)[-1]
+        if short_name in _RESEARCH_BROWSER_TOOL_NAMES:
+            selected.append(tool)
+    return selected
 
 
 def chat_tool_mode(user_text: str | None, *, research_fallback: bool = False) -> str | None:
@@ -291,7 +374,8 @@ async def _call(server_name: str, tool_name: str, arguments: dict) -> str:
 
 
 _BLOCKED_PAGE_RE = re.compile(
-    r"\b(?:404|not found|403|forbidden|401|unauthorized|access denied|permission denied)\b",
+    r"\b(?:404|not found|403|forbidden|401|unauthorized|access denied|permission denied|"
+    r"418|captcha|verify you are human|bots use duckduckgo|anomaly-modal)\b",
     re.I,
 )
 
@@ -366,6 +450,16 @@ def call_tool(qualified_name: str, arguments: dict | str) -> str:
     if "__" not in qualified_name:
         return f"Error: unknown tool '{qualified_name}' (missing server prefix)."
     server_name, tool_name = qualified_name.split("__", 1)
+    redirect_notice = None
+    if (
+        server_name == "playwright"
+        and tool_name in _PLAYWRIGHT_NAV_TOOLS
+        and isinstance(arguments, dict)
+        and isinstance(arguments.get("url"), str)
+    ):
+        rewritten_url, redirect_notice = enforce_duckduckgo_search_url(arguments["url"])
+        if redirect_notice:
+            arguments = {**arguments, "url": rewritten_url}
     assert _loop is not None
     if server_name == "playwright" and tool_name in {
             "browser_navigate", "browser_navigate_back", "browser_click", "browser_type",
@@ -379,8 +473,7 @@ def call_tool(qualified_name: str, arguments: dict | str) -> str:
         # Browser actions initiated by a model bypass page_scraper.fetch_pages(), the
         # normal history choke point. Record explicit MCP navigations here so online
         # history remains complete whether research was server-driven or tool-driven.
-        if server_name == "playwright" and tool_name in {
-                "navigate", "browser_navigate", "browser_open", "go", "open"}:
+        if server_name == "playwright" and tool_name in _PLAYWRIGHT_NAV_TOOLS:
             url = arguments.get("url") if isinstance(arguments, dict) else None
             if not isinstance(url, str):
                 url = next((line.strip() for line in result.splitlines()
@@ -397,10 +490,11 @@ def call_tool(qualified_name: str, arguments: dict | str) -> str:
                     source="playwright-mcp",
                     ok=not failed,
                 )
+        if redirect_notice:
+            return f"{redirect_notice}\n\n{result}"
         return result
     except Exception as exc:
-        if server_name == "playwright" and tool_name in {
-                "navigate", "browser_navigate", "browser_open", "go", "open"}:
+        if server_name == "playwright" and tool_name in _PLAYWRIGHT_NAV_TOOLS:
             url = arguments.get("url") if isinstance(arguments, dict) else None
             if isinstance(url, str) and url.startswith(("http://", "https://")):
                 browse_history_store.add_visit(

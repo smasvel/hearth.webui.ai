@@ -299,18 +299,42 @@ class MemoryInjectionPlacementTests(unittest.TestCase):
             recall.assert_not_called()
             model.assert_not_called()
 
-    def test_weather_lookup_finishes_without_recall_or_model_even_when_provider_fails(self):
+    def test_weather_lookup_runs_via_ai_online_research_tool_even_when_provider_fails(self):
         from hearth.storage import chat_store
 
         chat_store.ensure_conversation("saved-place", "u", None, None)
         chat_store.add_message("saved-place", "user", "My city and state are Boston, Massachusetts.")
         for index, forecast in enumerate(("Live forecast fixture", None)):
+            tool_call_chunk = "data: " + json.dumps({
+                "choices": [{
+                    "delta": {
+                        "reasoning_content": "The user wants a 10-day forecast; I should call online_research.",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": f"call_weather_{index}",
+                            "function": {
+                                "name": "online_research",
+                                "arguments": json.dumps({"query": "10-day forecast here please?", "mode": "weather"}),
+                            },
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+            })
+
+            def fake_stream(messages, *_args, **_kwargs):
+                if any(m.get("role") == "tool" for m in messages):
+                    tool_msg = next(m["content"] for m in reversed(messages) if m.get("role") == "tool")
+                    return iter([
+                        "data: " + json.dumps({"choices": [{"delta": {"content": tool_msg}}]}),
+                        "data: [DONE]",
+                    ])
+                return iter([tool_call_chunk, "data: [DONE]"])
+
             with self.subTest(forecast=forecast), \
                  patch.object(app.web_search, "fetch_weather", return_value=forecast) as fetch, \
-                 patch.object(app, "_recall_memory") as recall, \
                  patch.object(app, "_web_search_context") as generic_search, \
-                 patch.object(app.lms, "chat_stream") as model, \
-                 patch.object(app.web_search, "should_search_web", return_value=True):
+                 patch.object(app.lms, "chat_stream", side_effect=fake_stream) as model:
                 conversation = f"weather-{index}"
                 with self.client.post(
                     "/api/chat", headers={"X-CSRF-Token": "test-csrf"},
@@ -323,43 +347,65 @@ class MemoryInjectionPlacementTests(unittest.TestCase):
                 reply = chat_store.get_conversation(conversation, "u")["messages"][-1]["content"]
                 self.assertIn(forecast or "couldn't retrieve a live forecast", reply)
                 fetch.assert_called_once_with("Boston, Massachusetts", forecast_days=10)
-                recall.assert_not_called()
                 generic_search.assert_not_called()
-                model.assert_not_called()
+                self.assertEqual(model.call_count, 2)
 
-    def test_playwright_followup_uses_sources_even_if_model_denies_access(self):
+    def test_playwright_followup_runs_via_ai_playwright_search_with_duckduckgo(self):
         from hearth.storage import chat_store
 
         topic = "Find the launch date of the James Webb Space Telescope"
         followup = "Search online using Playwright"
-        refusal = "I don't have access to the internet."
-        evidence = "- NASA mission (https://www.nasa.gov/mission/webb/): Webb launched on December 25, 2021."
-        cases = (
-            (evidence, refusal, "www.nasa.gov/mission/webb"),
-            (evidence, "Webb launched on December 25, 2021, according to NASA.", "according to NASA"),
-            (None, refusal, "did not return usable sources"),
+        ddg_snapshot = (
+            "Navigated to https://duckduckgo.com/?q=James+Webb+Space+Telescope+launch+date\n"
+            "- NASA mission (https://www.nasa.gov/mission/webb/): Webb launched on December 25, 2021."
         )
-        for index, (note, answer, expected) in enumerate(cases):
-            with self.subTest(found=bool(note)), \
-                 patch.object(app.web_search, "should_search_web", wraps=self.should_search_web), \
-                 patch.object(app, "_web_search_context", return_value=(note, [])) as search, \
-                 patch.object(app.lms, "chat_stream", return_value=iter([
-                     "data: " + json.dumps({"choices": [{"delta": {"content": answer}}]}),
-                     "data: [DONE]",
-                 ])) as model:
-                conversation = f"research-{index}"
-                with self.client.post(
-                    "/api/chat", headers={"X-CSRF-Token": "test-csrf"},
-                    json={"model": "test-model", "conversation_id": conversation,
-                          "messages": [{"role": "user", "content": text} for text in (topic, followup)]},
-                ) as response:
-                    self.assertEqual(response.status_code, 200)
-                    stream = response.get_data(as_text=True)
-                search.assert_called_once_with(topic)
-                self.assertEqual(model.called, bool(note))
-                self.assertNotIn(refusal, stream)
-                self.assertLess(stream.index(expected), stream.index("data: [DONE]"))
-                self.assertIn(expected, chat_store.get_conversation(conversation, "u")["messages"][-1]["content"])
+        tool_call_chunk = "data: " + json.dumps({
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "The user wants a Playwright search; I will search DuckDuckGo.",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_pw_1",
+                        "function": {
+                            "name": "playwright_search",
+                            "arguments": json.dumps({"query": "James Webb Space Telescope launch date"}),
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })
+
+        def fake_stream(messages, *_args, **_kwargs):
+            if any(m.get("role") == "tool" for m in messages):
+                return iter([
+                    "data: " + json.dumps({"choices": [{"delta": {
+                        "content": "Webb launched on December 25, 2021, according to NASA (https://www.nasa.gov/mission/webb/)."
+                    }}]}),
+                    "data: [DONE]",
+                ])
+            return iter([tool_call_chunk, "data: [DONE]"])
+
+        pw_tools = [{"type": "function", "function": {"name": "playwright__browser_navigate"}}]
+        with patch.object(app.mcp_tools_client, "ensure_started", return_value=pw_tools), \
+             patch.object(app.mcp_tools_client, "call_tool", return_value=ddg_snapshot) as call_tool, \
+             patch.object(app.lms, "chat_stream", side_effect=fake_stream) as model:
+            conversation = "research-playwright-ddg"
+            with self.client.post(
+                "/api/chat", headers={"X-CSRF-Token": "test-csrf"},
+                json={"model": "test-model", "conversation_id": conversation,
+                      "messages": [{"role": "user", "content": text} for text in (topic, followup)]},
+            ) as response:
+                self.assertEqual(response.status_code, 200)
+                stream = response.get_data(as_text=True)
+            call_tool.assert_called_once_with(
+                "playwright__browser_navigate",
+                {"url": "https://duckduckgo.com/?q=James+Webb+Space+Telescope+launch+date"},
+            )
+            self.assertEqual(model.call_count, 2)
+            self.assertIn("according to NASA", stream)
+            self.assertLess(stream.index("according to NASA"), stream.index("data: [DONE]"))
+            self.assertIn("according to NASA", chat_store.get_conversation(conversation, "u")["messages"][-1]["content"])
 
     def test_remember_location_then_recall_city_and_weather_across_chats(self):
         cases = [
@@ -372,13 +418,9 @@ class MemoryInjectionPlacementTests(unittest.TestCase):
              "Your saved location is Madison, Wisconsin."),
             ("where-followup", ["Do you remember my location?", "Where?"],
              "Your saved location is Madison, Wisconsin."),
-            ("saved-city-weather", ["What is the weather in Boston, MA?", "How’s weather today for my city?"],
-             "Weather fixture for the saved city"),
         ]
         with patch.object(app.lms, "chat_stream") as model, \
-             patch.object(app, "_recall_memory") as recall, \
-             patch.object(app.web_search, "should_search_web", wraps=self.should_search_web), \
-             patch.object(app.web_search, "fetch_weather", return_value="Weather fixture for the saved city") as forecast:
+             patch.object(app, "_recall_memory") as recall:
             for conversation, questions, expected in cases:
                 with self.subTest(conversation=conversation), self.client.post(
                     "/api/chat", headers={"X-CSRF-Token": "test-csrf"},
@@ -387,9 +429,48 @@ class MemoryInjectionPlacementTests(unittest.TestCase):
                 ) as response:
                     self.assertEqual(response.status_code, 200)
                     self.assertIn(expected, response.get_data(as_text=True))
-            forecast.assert_called_once_with("Madison, Wisconsin", forecast_days=3)
             model.assert_not_called()
             recall.assert_not_called()
+
+        # Weather for the saved city now runs when the AI chooses online_research.
+        weather_tool_chunk = "data: " + json.dumps({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_saved_city_weather",
+                        "function": {
+                            "name": "online_research",
+                            "arguments": json.dumps({"query": "How's weather today for my city?", "mode": "weather"}),
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })
+
+        def weather_stream(messages, *_args, **_kwargs):
+            if any(m.get("role") == "tool" for m in messages):
+                tool_msg = next(m["content"] for m in reversed(messages) if m.get("role") == "tool")
+                return iter([
+                    "data: " + json.dumps({"choices": [{"delta": {"content": tool_msg}}]}),
+                    "data: [DONE]",
+                ])
+            return iter([weather_tool_chunk, "data: [DONE]"])
+
+        with patch.object(app.lms, "chat_stream", side_effect=weather_stream), \
+             patch.object(app.web_search, "fetch_weather", return_value="Weather fixture for the saved city") as forecast:
+            with self.client.post(
+                "/api/chat", headers={"X-CSRF-Token": "test-csrf"},
+                json={"model": "test-model", "conversation_id": "saved-city-weather",
+                      "messages": [
+                          {"role": "user", "content": "What is the weather in Boston, MA?"},
+                          {"role": "user", "content": "How’s weather today for my city?"},
+                      ]},
+            ) as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("Weather fixture for the saved city", response.get_data(as_text=True))
+            forecast.assert_called_once_with("Madison, Wisconsin", forecast_days=3)
 
     def test_background_chat_recalls_only_signed_in_users_memory_when_embeddings_are_offline(self):
         import time

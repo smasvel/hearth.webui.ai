@@ -378,6 +378,7 @@
         try {
           const event = JSON.parse(payload);
           if (event.error) throw new Error(event.error);
+          if (event.status) setStatus(event.status);
           if (event.summary) finalSummary = event.summary;
           const choice = (event.choices || [])[0] || {};
           const rawDelta = event.content || (choice.delta?.content || "") || "";

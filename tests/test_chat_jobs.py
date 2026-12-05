@@ -131,7 +131,11 @@ class BackgroundChatTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 response.get_data()
             run_tool.assert_not_called()
-            self.assertFalse(backend.call_args.kwargs.get("tools"))
+            advertised = {
+                (tool.get("function") or {}).get("name")
+                for tool in (backend.call_args.kwargs.get("tools") or [])
+            }
+            self.assertNotIn("python_repl__execute_python", advertised)
 
     def wait_until(self, predicate):
         deadline = time.monotonic() + 3

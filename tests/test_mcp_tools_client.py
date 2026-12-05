@@ -146,6 +146,81 @@ class PlaywrightNavigationTests(unittest.IsolatedAsyncioTestCase):
             query="Agent browser navigation", source="playwright-mcp", ok=True,
         )
 
+    def test_enforce_duckduckgo_rewrites_other_search_engines_and_preserves_normal_urls(self):
+        rewritten_cases = [
+            ("https://www.google.com/search?q=madison+weather", "https://duckduckgo.com/?q=madison+weather"),
+            ("https://google.co.uk/search?q=green+tea", "https://duckduckgo.com/?q=green+tea"),
+            ("https://www.google.com/", "https://duckduckgo.com/"),
+            ("https://www.bing.com/search?q=linux+kernel", "https://duckduckgo.com/?q=linux+kernel"),
+            ("https://search.live.com/results.aspx?q=public+library", "https://duckduckgo.com/?q=public+library"),
+            ("https://www.live.com/", "https://duckduckgo.com/"),
+            ("https://search.yahoo.com/search?p=python+docs", "https://duckduckgo.com/?q=python+docs"),
+            ("https://yandex.com/search/?text=rust+lang", "https://duckduckgo.com/?q=rust+lang"),
+            ("https://search.brave.com/search?q=hearth+webui", "https://duckduckgo.com/?q=hearth+webui"),
+        ]
+        for raw, expected in rewritten_cases:
+            with self.subTest(raw=raw):
+                rewritten, notice = mcp_tools_client.enforce_duckduckgo_search_url(raw)
+                self.assertEqual(rewritten, expected)
+                self.assertIsNotNone(notice)
+                self.assertIn("DuckDuckGo", notice)
+
+        untouched_cases = [
+            "https://duckduckgo.com/?q=already+ddg",
+            "https://docs.google.com/document/d/abc123",
+            "https://maps.google.com/?q=Madison",
+            "https://example.com/search?q=site-search",
+        ]
+        for raw in untouched_cases:
+            with self.subTest(untouched=raw):
+                rewritten, notice = mcp_tools_client.enforce_duckduckgo_search_url(raw)
+                self.assertEqual(rewritten, raw)
+                self.assertIsNone(notice)
+
+    @patch.object(mcp_tools_client.browse_history_store, "add_visit")
+    @patch.object(mcp_tools_client.asyncio, "run_coroutine_threadsafe")
+    @patch.object(mcp_tools_client, "ensure_started")
+    def test_call_tool_rewrites_google_and_live_navigation_to_duckduckgo(self, _started, submit, add_visit):
+        original_loop = mcp_tools_client._loop
+        self.addCleanup(setattr, mcp_tools_client, "_loop", original_loop)
+        mcp_tools_client._loop = Mock()
+        future = Mock()
+        future.result.return_value = "Navigated to https://duckduckgo.com/?q=local+library"
+        submit.return_value = future
+
+        result = mcp_tools_client.call_tool(
+            "playwright__browser_navigate", {"url": "https://www.google.com/search?q=local+library"}
+        )
+        submit.call_args.args[0].close()
+
+        self.assertIn("DuckDuckGo", result)
+        self.assertIn("https://duckduckgo.com/?q=local+library", result)
+        add_visit.assert_called_once_with(
+            url="https://duckduckgo.com/?q=local+library",
+            title="Playwright MCP navigation",
+            query="Agent browser navigation",
+            source="playwright-mcp",
+            ok=True,
+        )
+
+    def test_select_research_browser_tools_excludes_python_and_unsafe_tools(self):
+        names = [
+            "playwright__browser_navigate",
+            "playwright__browser_snapshot",
+            "playwright__browser_click",
+            "playwright__browser_run_code_unsafe",
+            "python_repl__execute_python",
+        ]
+        tools = [{"type": "function", "function": {"name": name}} for name in names]
+        selected_names = [
+            tool["function"]["name"]
+            for tool in mcp_tools_client.select_research_browser_tools(tools)
+        ]
+        self.assertEqual(
+            selected_names,
+            ["playwright__browser_navigate", "playwright__browser_snapshot", "playwright__browser_click"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

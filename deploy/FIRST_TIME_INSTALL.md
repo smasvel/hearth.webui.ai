@@ -563,25 +563,30 @@ they state that the provider did not give a reset time. A later successful reque
 the model's prior warning. This records provider signals; it does not automatically retry
 the assignment before the provider's stated time.
 
-Hearth chat exposes the configured Playwright browser and persistent Python MCP
-tools on KoboldCPP, FastFlowLM, opencode.ai, Lemonade, and LM Studio. The MCP servers
-start the first time chat needs them. Ordinary chat turns omit tool schemas; a turn
-that explicitly asks for browser or Python work receives only the relevant compact
-tool set, reducing local-model prompt prefill time. Tool-enabled requests use Hearth's
-local backend compatibility shims; keep the `lemonade-guard-shim`, `lmstudio-shim`, and
-`flm-tool-shim` user services running for those backends. Ask the model to use the
-browser for a specific page or task when you want a Playwright action. Hearth chat
-trims oversized FastFlowLM browser results so they fit more reliably within smaller
-model context windows. After navigation and requested page interactions, Hearth waits
-for content, lists and visits each open tab (including popups), captures snapshots, and
-returns an explicit confirmation to the model. The chat browser tools support navigation,
-inspection, and explicitly requested page interactions. Online research settings
-limit how many relevant pages Hearth can open per request. Organic results are relevance-filtered and
-domain-diversified before navigation, while ad and tracker requests are blocked. Set
-the limit to 0 for snippets only; pasted URLs still follow the separate direct-URL setting.
-For general online research, chat uses Hearth's supplied search evidence instead of making
-the model repeat the lookup through many browser tool calls. The tool-call round budget
-defaults to 100 and is configurable in Settings for specific multi-step browser tasks.
+Hearth chat and voice call let the selected AI model think through each request directly
+and choose its own path without intermediate pre-routing classifiers. When web search is
+enabled, Hearth exposes two compact tools directly to the model across KoboldCPP,
+FastFlowLM, opencode.ai, Lemonade, llama.cpp, vLLM, q38rocm, and LM Studio:
+`online_research` (fast DuckDuckGo web/news search, live weather, world time, and exchange
+rates with cited page text) and `playwright_search` (live DuckDuckGo search or direct
+public-URL inspection in Playwright Chromium, when browser access is enabled). When the
+model invokes `playwright_search`, Hearth lazily starts the Playwright MCP server and
+unlocks safe follow-up browser inspection and interaction tools (never exposing the host
+Python REPL to ordinary chat turns). Any Playwright search navigation automatically uses
+DuckDuckGo (`https://duckduckgo.com/?q=...`) — attempts to navigate Playwright to other
+search engines (Google, Bing, Live, Yahoo, etc.) are routed to DuckDuckGo automatically.
+Tool-enabled requests use Hearth's local backend compatibility shims; keep the
+`lemonade-guard-shim`, `lmstudio-shim`, and `flm-tool-shim` user services running for
+those backends. Hearth chat trims oversized FastFlowLM browser results so they fit more
+reliably within smaller model context windows. After navigation and requested page
+interactions, Hearth waits for content, lists and visits each open tab (including popups),
+captures snapshots, and returns an explicit confirmation to the model. Online research
+settings limit how many relevant pages Hearth can open per request and control whether
+search tools are available automatically or only on explicit user requests. Organic
+results are relevance-filtered and domain-diversified before navigation, while ad and
+tracker requests are blocked. Set the page limit to 0 for snippets only; pasted URLs still
+follow the separate direct-URL setting. The tool-call round budget defaults to 100 and is
+configurable in Settings for specific multi-step browser tasks.
 For local KoboldCPP, Hearth runs a persistent compatibility shim on 127.0.0.1:13308
 via the systemd user service `kobold-shim.service`. The service starts
 `python -m hearth.backends.kobold_tool_shim` and runs
@@ -1432,10 +1437,14 @@ kokoro-v1, which Hearth loads at startup and restores if Lemonade evicts it for
 inactivity. FFmpeg is required for audio processing.
 The phone button in the chat composer opens a floating, draggable voice call with an
 animated assistant. It listens continuously using voice-activity detection, transcribes
-each utterance with the configured local speech model, streams a short reply from the selected chat model,
-and speaks it aloud sentence by sentence. Spoken turns are saved into the active chat
-conversation, so they also appear in the typed transcript. Grant the browser microphone
-access when prompted; the call can be ended with the × button on the floating panel.
+each utterance with the configured local speech model, lets the selected chat model think
+silently (stripping reasoning and `<think>` blocks from speech) and optionally invoke
+`online_research` or DuckDuckGo-backed `playwright_search` when live facts are needed,
+streams a short spoken reply sentence by sentence, and displays live status updates
+(`Thinking…`, `Researching online…`, `Searching DuckDuckGo with Playwright…`). Spoken
+turns are saved into the active chat conversation, so they also appear in the typed
+transcript. Grant the browser microphone access when prompted; the call can be ended with
+the × button on the floating panel.
 
 Text-to-video uses Wan 2.2 TI2V-5B Q4 with the Vulkan `sd-cli` bundled in the Lemonade
 container. Install and start the Docker-based Lemonade backend, and keep its Hugging Face
