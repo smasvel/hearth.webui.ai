@@ -12,6 +12,14 @@ import re
 from typing import Any, Callable
 
 
+_OP_SPACE_RE = re.compile(r"\s*([=<>!+\-*/(),])\s*")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+
+
+def _norm_ops(text: str) -> str:
+    return _OP_SPACE_RE.sub(r"\1", _MULTI_SPACE_RE.sub(" ", text))
+
+
 def _v_code(
     required_all: tuple[str, ...] = (),
     required_any_groups: tuple[tuple[str, ...], ...] = (),
@@ -19,16 +27,22 @@ def _v_code(
 ) -> Callable[[str], bool]:
     """Validate that a code solution is non-trivial and contains required language/algorithm signals."""
     req_all = [token.lower() for token in required_all]
+    req_all_norm = [_norm_ops(tok) for tok in req_all]
     groups = [tuple(opt.lower() for opt in grp) for grp in required_any_groups]
+    groups_norm = [tuple(_norm_ops(opt) for opt in grp) for grp in groups]
 
     def check(text: str) -> bool:
         raw = (text or "").strip()
         if len(raw) < min_chars:
             return False
         low = raw.lower()
-        if not all(tok in low for tok in req_all):
+        low_norm = _norm_ops(low)
+        if not all((tok in low or tok_n in low_norm) for tok, tok_n in zip(req_all, req_all_norm)):
             return False
-        return all(any(opt in low for opt in grp) for grp in groups)
+        return all(
+            any((opt in low or opt_n in low_norm) for opt, opt_n in zip(grp, grp_n))
+            for grp, grp_n in zip(groups, groups_norm)
+        )
 
     return check
 

@@ -1126,6 +1126,18 @@ class PauseAndResumeModelTests(unittest.TestCase):
         self.assertTrue(by_id['prog-py-rw-atomic-fsync']['validator'](
             "import os, tempfile\ndef atomic_write_bytes(path, data):\n    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as f:\n        f.write(data); f.flush(); os.fsync(f.fileno()); tmp = f.name\n    os.replace(tmp, path)\n"
         ))
+        # Verify operator-spacing and quote-style tolerance in program-solution validators
+        self.assertTrue(by_id['prog-sql-tx-reclaim-stale-jobs']['validator'](
+            "UPDATE job_queue SET status='pending', worker_id=NULL, attempts=attempts+1 "
+            "WHERE status='running' AND lease_expires_at<NOW() AND attempts<max_attempts RETURNING id;"
+        ))
+        self.assertTrue(by_id['prog-node-cluster-primary']['validator'](
+            'import cluster from "node:cluster";\nif (cluster.isPrimary) { cluster.fork(); cluster.on("exit", () => cluster.fork()); }'
+        ))
+        self.assertTrue(by_id['prog-ruby-rw-binary-pack']['validator'](
+            'def write_frame(io, bytes)\n  io.write([bytes.bytesize].pack("N") + bytes)\nend\n'
+            'def read_frame(io)\n  hdr = io.read(4); return nil unless hdr; io.read(hdr.unpack1("N"))\nend'
+        ))
 
     def test_first_time_sql_seed_loads_all_builtin_scenarios(self):
         import uuid

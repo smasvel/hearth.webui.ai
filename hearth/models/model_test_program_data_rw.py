@@ -356,7 +356,7 @@ def _rw_ruby(label: str) -> list[dict[str, Any]]:
          ("def write_gz_lines", "def read_gz_lines", "zlib::gzipwriter", "zlib::gzipreader"), (("open(",),)),
         ("prog-ruby-rw-binary-pack", "Ruby data read/write: big-endian length-prefixed binary record I/O via Array#pack and String#unpack1.",
          "Write Ruby methods `write_frame(io, bytes)` using `[bytes.bytesize].pack('N')` and `read_frame(io)` reading 4 bytes with `unpack1('N')` (or `unpack('N').first`) and returning nil on EOF. Return code only.",
-         ("def write_frame", "def read_frame", "pack('n')", "bytesize"), (("unpack",),)),
+         ("def write_frame", "def read_frame", "bytesize"), (("pack('n')", 'pack("n")'), ("unpack",))),
         ("prog-ruby-rw-wal-crc32", "Ruby data read/write: append-only WAL file writer and replay reader with Zlib.crc32 check.",
          "Write Ruby methods `append_wal(path, payload)` and `replay_wal(path)` storing `[len, crc32]` (`pack('NN')`) + payload with `fsync` on append and verifying `Zlib.crc32` on replay. Return code only.",
          ("def append_wal", "def replay_wal", "zlib.crc32"), (("pack(",), ("unpack",))),

@@ -7119,11 +7119,12 @@ def api_voice_ask():
     tool_marker = re.compile(r"🔧\s*\*Calling[^\*]*\*")
 
     def generate():
-        browse_history_store.current_owner.set(user_id)
+        owner_token = browse_history_store.current_owner.set(user_id)
         parts = []
         used_tools = False
         max_tool_rounds = 4
         try:
+          try:
             options = _backend_thinking_kwargs(backend, served_model)
             if backend is zen:
                 options["session_id"] = conversation_id or uuid.uuid4().hex
@@ -7238,11 +7239,11 @@ def api_voice_ask():
                     loop_messages.append({
                         "role": "tool", "tool_call_id": tc_id, "content": tool_result,
                     })
-        except Exception as exc:
+          except Exception as exc:
             yield "data: " + json.dumps({"error": str(exc)}) + "\n\n"
-        answer = "".join(parts).strip()
-        final = answer
-        if answer:
+          answer = "".join(parts).strip()
+          final = answer
+          if answer:
             # The spoken reply is deliberately short; before it lands in the typed
             # transcript, ask the same model to review it and produce a clean final
             # answer. Falls back to the spoken text if the review call fails.
@@ -7265,13 +7266,15 @@ def api_voice_ask():
             except Exception as exc:
                 app.logger.warning("Voice answer review failed: %s", exc)
             yield "data: " + json.dumps({"summary": final}) + "\n\n"
-        if final and conversation_id and user_id:
+          if final and conversation_id and user_id:
             try:
                 chat_store.add_message(conversation_id, "assistant", final,
                                        model=model or None, backend="hearth-voice")
             except Exception:
                 pass
-        yield "data: [DONE]\n\n"
+          yield "data: [DONE]\n\n"
+        finally:
+          browse_history_store.current_owner.reset(owner_token)
 
     return Response(stream_with_context(generate()), mimetype="text/event-stream")
 
@@ -7758,7 +7761,7 @@ def api_chat():
         _SENTINEL = object()
 
         def worker():
-            browse_history_store.current_owner.set(user_id)
+            owner_token = browse_history_store.current_owner.set(user_id)
             assistant_parts: list[str] = []
             reasoning_parts: list[str] = []
             usage: dict | None = None
@@ -8192,6 +8195,7 @@ def api_chat():
                     )
                 _remember_exchange(user_id, conversation_id, last_user_message, assistant_text, model=model)
               finally:
+                browse_history_store.current_owner.reset(owner_token)
                 live_requests.finish(live_id, status=request_status, total_tokens=(usage or {}).get("completion_tokens"))
                 npu_request_lock.release(npu_handle)
                 result_queue.put(_SENTINEL)
