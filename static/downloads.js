@@ -28,6 +28,9 @@
   const npuSearchInput = document.getElementById("npu-search-input");
   const npuResultsEl = document.getElementById("npu-results");
 
+  const llamacppSearchForm = document.getElementById("llamacpp-search-form");
+  const llamacppSearchInput = document.getElementById("llamacpp-search-input");
+  const llamacppResultsEl = document.getElementById("llamacpp-results");
   const q38SearchForm = document.getElementById("q38-search-form");
   const q38SearchInput = document.getElementById("q38-search-input");
   const llamacppForm = document.getElementById("llamacpp-download-form");
@@ -268,6 +271,14 @@
       id, "q38rocm", btn, () => searchQ38(q38SearchInput.value.trim()), sizeGb,
     ),
     browseHint: "Browse q38rocm's supported local Vulkan GGUF.",
+  });
+
+  const searchLlamacpp = (q) => searchBackend(q, {
+    backend: "llamacpp", container: llamacppResultsEl, input: llamacppSearchInput, emptyIsCatalog: true,
+    onDownload: (id, _src, btn, sizeGb) => downloadStructuredCard(
+      id, "llamacpp", btn, () => searchLlamacpp(llamacppSearchInput.value.trim()), sizeGb,
+    ),
+    browseHint: "Browse supported llama.cpp GGUF models.",
   });
 
   llamacppForm?.addEventListener("submit", (event) => {
@@ -637,6 +648,11 @@
   q38SearchForm.addEventListener("submit", (e) => {
     e.preventDefault();
     searchQ38(q38SearchInput.value.trim());
+  searchLlamacpp(llamacppSearchInput.value.trim());
+  });
+  llamacppSearchForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    searchLlamacpp(llamacppSearchInput.value.trim());
   });
 
   vllmSearchForm.addEventListener("submit", (e) => {

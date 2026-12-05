@@ -176,16 +176,28 @@
           <div class="console-card span-all">
             <h2>llama.cpp — GGUF from Hugging Face</h2>
             <p class="hint">
-              Enter a Hugging Face file as <code>owner/repo::file.gguf</code>. Hearth streams it
-              into <code>~/.lmstudio/models</code>, where llama.cpp models are scanned. Load it
-              from Models after the download finishes.
+              Supported models appear below. You can also enter a Hugging Face file as
+              <code>owner/repo::file.gguf</code>. Hearth streams it into
+              <code>~/.lmstudio/models</code>, where llama.cpp models are scanned.
             </p>
-            <form id="llamacpp-download-form" class="download-form">
+            <form id="llamacpp-search-form" class="download-form">
               <div class="download-row">
-                <input id="llamacpp-download-input" class="panel-input" type="text" placeholder="e.g. lmstudio-community/Qwen3.5-4B-GGUF::Qwen3.5-4B-Q4_K_M.gguf" autocomplete="off" spellcheck="false" />
-                <button id="llamacpp-download-btn" class="panel-btn" type="submit">Download</button>
+                <input id="llamacpp-search-input" class="panel-input" type="text" placeholder="e.g. qwen4" autocomplete="off" />
+                <button id="llamacpp-search-btn" class="panel-btn" type="submit">Search</button>
               </div>
             </form>
+            <div id="llamacpp-results" class="result-grid">
+              <p class="hint">Loading llama.cpp supported models&hellip;</p>
+            </div>
+            <details style="margin-top:10px">
+              <summary class="hint">Download by Hugging Face file path</summary>
+              <form id="llamacpp-download-form" class="download-form" style="margin-top:8px">
+                <div class="download-row">
+                  <input id="llamacpp-download-input" class="panel-input" type="text" placeholder="owner/repo::file.gguf" autocomplete="off" spellcheck="false" />
+                  <button id="llamacpp-download-btn" class="panel-btn" type="submit">Download</button>
+                </div>
+              </form>
+            </details>
           </div>
 
           <div class="console-card span-all">
