@@ -12,19 +12,8 @@
   <div class="app">
     <main class="chat">
       <header class="chat-header">
-        <a href="{{ url_for('index') }}" class="icon-btn text-icon-btn" title="Back to chat">&larr; Chat</a>
-        <nav class="console-tabs">
-          {% if agentic_workflow_enabled %}<a class="console-tab" href="{{ url_for('agents_page') }}">Agents</a>{% endif %}
-          <a class="console-tab" href="{{ url_for('models_page') }}">Models</a>
-          <a class="console-tab" href="{{ url_for('model_tests_page') }}">Model tests</a>
-          <a class="console-tab" href="{{ url_for('downloads_page') }}">Downloads</a>
-          <a class="console-tab" href="{{ url_for('flm_converter_page') }}">Converter</a>
-          <a class="console-tab" href="{{ url_for('browse_history_page') }}">History</a>
-          <a class="console-tab" href="{{ url_for('metrics_page') }}">Metrics</a>
-          <a class="console-tab" href="{{ url_for('live_logs_page') }}">Live logs</a>
-          <a class="console-tab" href="{{ url_for('users_page') }}">Users</a>
-          <a class="console-tab active" href="{{ url_for('settings_page') }}">Settings</a>
-        </nav>
+        {% include '_main_nav.html' %}
+        {% include '_system_stats.html' %}
         <div class="chat-header-actions" style="margin-left: auto;">
           <span class="hint">{{ username }}</span>
           <form method="post" action="{{ url_for('logout') }}" class="logout-form">
@@ -116,12 +105,18 @@
                 </div>
 
                 <div class="settings-nav-group">
-                  <p class="settings-nav-heading">Remote hosted</p>
+                  <p class="settings-nav-heading">Remote &amp; model hubs</p>
                   <button type="button" class="settings-backend-pill" role="tab"
                           aria-selected="false" aria-controls="settings-backend-opencode"
                           data-backend-tab="opencode">
                     <span class="settings-backend-pill-name">opencode.ai</span>
                     <span class="settings-backend-pill-meta">Hosted model catalog</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-huggingface"
+                          data-backend-tab="huggingface">
+                    <span class="settings-backend-pill-name">Hugging Face</span>
+                    <span class="settings-backend-pill-meta">Gated &amp; private downloads</span>
                   </button>
                 </div>
               </aside>
@@ -465,6 +460,7 @@
                     <strong>Test connection saves the selected plan and key.</strong>
                     Get a key at <code class="inline-code">https://opencode.ai/console</code>.
                   </p>
+                  <p id="settings-opencode-status" class="hint"></p>
                   <div class="settings-field-grid">
                     <label class="settings-field">
                       <span class="settings-field-label">Account plan</span>
@@ -495,6 +491,42 @@
                     <button id="opencode-clear-key" class="panel-btn settings-btn-secondary" type="button">Remove stored key</button>
                   </div>
                   <p id="settings-test-opencode-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- Hugging Face -->
+                <div id="settings-backend-huggingface" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="huggingface" hidden>
+                  <div class="settings-card-head">
+                    <h2>Hugging Face (gated &amp; private models)</h2>
+                    <span class="settings-kind-badge remote">Model hub</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Store a Hugging Face <strong>Read</strong> access token encrypted in PostgreSQL
+                    (AES-256-GCM) so Hearth can search and download gated or private repositories
+                    (such as Meta Llama, Google Gemma, or private org repos) across llama.cpp,
+                    KoboldCPP, vLLM, and LM Studio. Create a token at
+                    <code class="inline-code">https://huggingface.co/settings/tokens</code> and accept
+                    the model's license on huggingface.co before downloading.
+                  </p>
+                  <p id="settings-hf-status" class="hint">Checking stored Hugging Face credential…</p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field span-2">
+                      <span class="settings-field-label">Hugging Face access token</span>
+                      <input id="settings-hf-token" class="panel-input" type="password"
+                             placeholder="Paste hf_… access token (leave blank to keep stored token)"
+                             autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <p class="hint">
+                    The stored token is encrypted in the database, never returned in plaintext to the
+                    browser, and only sent over HTTPS to <code class="inline-code">huggingface.co</code>.
+                    <strong>Save &amp; verify token</strong> stores the token and checks your account live.
+                  </p>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-hf" class="panel-btn" type="button">Save &amp; verify token</button>
+                    <button id="hf-clear-token" class="panel-btn settings-btn-secondary" type="button">Remove stored token</button>
+                  </div>
+                  <p id="settings-test-hf-result" class="hint settings-test-result"></p>
                 </div>
               </div>
             </div>
@@ -566,7 +598,7 @@
                 </div>
                 <p class="hint settings-card-intro">
                   Ceilings Hearth enforces on its own chat requests. Clear a field to restore its
-                  built-in default. Does not affect OpenCode or Continue, which talk to backends directly.
+                  built-in default. Does not affect OpenCode, which talks to backends directly.
                 </p>
                 <div class="settings-field-grid">
                   <label class="settings-field">
@@ -618,13 +650,47 @@
             <div class="console-grid">
               <div class="console-card span-all">
                 <div class="settings-card-head">
+                  <h2>opencode.ai API key (hosted models)</h2>
+                  <span class="settings-kind-badge remote">Remote hosted</span>
+                </div>
+                <p class="hint settings-card-intro">
+                  Connects Hearth to the opencode.ai hosted model catalog. The API key is stored
+                  encrypted in PostgreSQL and only sent to opencode.ai.
+                  <strong>Test &amp; save key</strong> saves the selected plan and verifies the key.
+                  Get a key at <code class="inline-code">https://opencode.ai/console</code>.
+                </p>
+                <p id="settings-opencode-client-status" class="hint"></p>
+                <div class="settings-field-grid">
+                  <label class="settings-field">
+                    <span class="settings-field-label">Account plan</span>
+                    <select id="settings-opencode-client-plan" class="panel-input" aria-label="opencode.ai account plan (OpenCode tab)">
+                      <option value="go">OpenCode Go (subscription)</option>
+                      <option value="payg">Pay-as-you-go (Console credits)</option>
+                    </select>
+                  </label>
+                  <label class="settings-field">
+                    <span class="settings-field-label">opencode.ai API key</span>
+                    <input id="settings-opencode-client-key" class="panel-input" type="password"
+                           placeholder="Paste your opencode.ai API key" autocomplete="off" spellcheck="false" />
+                  </label>
+                </div>
+                <div class="settings-card-actions">
+                  <button id="settings-opencode-client-test" class="panel-btn" type="button">Test &amp; save key</button>
+                  <button id="settings-opencode-client-clear" class="panel-btn settings-btn-secondary" type="button">Remove stored key</button>
+                  <button id="settings-open-opencode-backend" class="panel-btn settings-btn-secondary" type="button">Advanced URL override &rarr;</button>
+                </div>
+                <p id="settings-opencode-client-result" class="hint settings-test-result"></p>
+              </div>
+
+              <div class="console-card span-all">
+                <div class="settings-card-head">
                   <h2>Default LAN model (OpenCode)</h2>
                   <span class="settings-kind-badge">Client config</span>
                 </div>
                 <p class="hint settings-card-intro">
-                  Default model written into OpenCode's generated config (Help page), grouped by serving
-                  backend with each backend's reported compute path. Every model remains selectable in
-                  OpenCode/Continue either way.
+                  Default model written into OpenCode's generated <code class="inline-code">opencode.jsonc</code>
+                  config (Help page), grouped by serving backend. Every model remains selectable in
+                  OpenCode either way.
                 </p>
                 <div class="settings-field-grid single-col">
                   <label class="settings-field">
@@ -842,6 +908,7 @@
     </main>
   </div>
 
+  {% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}
   <script src="{{ asset('settings.js') }}"></script>
   <script src="{{ asset('model_select_search.js') }}"></script>
 </body>

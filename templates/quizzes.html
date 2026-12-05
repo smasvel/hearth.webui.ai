@@ -12,8 +12,8 @@
   <div class="app">
     <main class="chat">
       <header class="chat-header">
-        <a href="{{ url_for('index') }}" class="icon-btn text-icon-btn" title="Back to chat">&larr; Chat</a>
-        <h2 class="console-title">Quiz Builder</h2>
+        {% include '_main_nav.html' %}
+        {% include '_system_stats.html' %}
         <div class="chat-header-actions" style="margin-left: auto;">
           <span class="hint">{{ username }}</span>
           <form method="post" action="{{ url_for('logout') }}" class="logout-form">
@@ -72,6 +72,7 @@
     </div>
   </template>
 
+  {% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}
   <script src="{{ asset('quizzes.js') }}"></script>
 </body>
 </html>

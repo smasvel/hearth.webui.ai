@@ -8,6 +8,13 @@
   const allSearchInput = document.getElementById("all-search-input");
   const allResultsEl = document.getElementById("all-results");
 
+  const hfSearchForm = document.getElementById("hf-search-form");
+  const hfSearchInput = document.getElementById("hf-search-input");
+  const hfFormatFilterEl = document.getElementById("hf-format-filter");
+  const hfSortSelectEl = document.getElementById("hf-sort-select");
+  const hfSupportedOnlyEl = document.getElementById("hf-supported-only");
+  const hfResultsEl = document.getElementById("hf-results");
+
   const vllmSearchForm = document.getElementById("vllm-search-form");
   const vllmSearchInput = document.getElementById("vllm-search-input");
   const vllmResultsEl = document.getElementById("vllm-results");
@@ -89,7 +96,7 @@
 
   function trackDownload(backend, modelId) {
     currentDownload = { backend, model_id: modelId };
-    cancelBtn.classList.toggle("hidden", !["lmstudio", "vllm", "fastflowlm"].includes(backend));
+    cancelBtn.classList.toggle("hidden", !["lmstudio", "vllm", "fastflowlm", "llamacpp", "q38rocm"].includes(backend));
     cancelBtn.disabled = false;
   }
 
@@ -190,6 +197,33 @@
     }
   }
 
+  async function searchHuggingFace(query) {
+    if (!hfResultsEl) return;
+    hfResultsEl.innerHTML = `<p class="hint">Searching Hugging Face&hellip;</p>`;
+    const params = new URLSearchParams({
+      backend: "huggingface",
+      q: query || "",
+      format: hfFormatFilterEl?.value || "all",
+      sort: hfSortSelectEl?.value || "downloads",
+    });
+    if (hfSupportedOnlyEl?.checked) params.set("supported_only", "1");
+    try {
+      const res = await fetch(`/api/models/search?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "search failed");
+      const hostSummaryEl = document.getElementById("hf-host-profile-summary");
+      if (hostSummaryEl && data.host_profile?.summary) {
+        hostSummaryEl.textContent = data.host_profile.summary;
+      }
+      renderResults(data.results || [], {
+        container: hfResultsEl,
+        onDownload: downloadHfModel,
+      });
+    } catch (err) {
+      hfResultsEl.innerHTML = `<p class="hint">Could not search Hugging Face: ${escapeHtml(err.message)}</p>`;
+    }
+  }
+
   async function searchAll(query) {
     allResultsEl.innerHTML = `<p class="hint">Searching all backends&hellip;</p>`;
     try {
@@ -284,12 +318,42 @@
   llamacppForm?.addEventListener("submit", (event) => {
     event.preventDefault();
     const query = llamacppInput.value.trim();
-    if (!/^[^/\s]+\/[^/\s]+::[^/\s]+\.gguf$/i.test(query)) {
-      window.alert("Use owner/repo::file.gguf, for example lmstudio-community/Qwen3.5-4B-GGUF::Qwen3.5-4B-Q4_K_M.gguf");
+    const isRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(query);
+    const isFile = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+::[^\s]+\.gguf$/i.test(query);
+    const isHfUrl = /^https?:\/\/(?:www\.)?(?:huggingface\.co|hf\.co)\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i.test(query);
+    if (!isRepo && !isFile && !isHfUrl) {
+      window.alert("Use owner/repo, a Hugging Face URL, or owner/repo::file.gguf.");
       return;
     }
-    downloadStructuredCard(query, "llamacpp", llamacppBtn, () => {}, null);
+    downloadStructuredCard(query, "llamacpp", llamacppBtn, () => searchLlamacpp(llamacppSearchInput.value.trim()), null);
   });
+
+  function stripShardName(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    if (s.includes("::")) {
+      const idx = s.indexOf("::");
+      return `${s.slice(0, idx)}::${stripShardName(s.slice(idx + 2))}`;
+    }
+    return s.replace(/-\d{3,5}-of-\d{3,5}(\.gguf)?$/i, "");
+  }
+
+  function formatStructuredProgress(payload) {
+    if (!payload) return "";
+    if (payload.done) return "Download complete.";
+    const totalFiles = Number(payload.total_files || 0);
+    const fileIdx = payload.file_index;
+    const partPct = payload.file_percent != null && totalFiles > 1 ? ` · ${payload.file_percent}%` : "";
+    const totalBytes = payload.bytes_total
+      ? ` — ${totalFiles > 1 ? "Total: " : ""}${formatBytes(payload.bytes_downloaded)} / ${formatBytes(payload.bytes_total)}`
+      : (payload.bytes_downloaded ? ` — ${formatBytes(payload.bytes_downloaded)}` : "");
+    if (totalFiles > 1) {
+      const fileLabel = payload.file ? ` (${payload.file}${partPct})` : "";
+      return `Part ${fileIdx ?? "?"}/${totalFiles}${fileLabel}${totalBytes}`;
+    }
+    const base = payload.file || "";
+    return `${base}${totalBytes}`.trim();
+  }
 
   function formatDate(iso) {
     if (!iso) return null;
@@ -351,7 +415,8 @@
       if (r.downloads != null) metaParts.push(`${formatCount(r.downloads)} downloads`);
       if (r.source === "huggingface") metaParts.push("Hugging Face");
       if (r.format) metaParts.push(r.format);
-      if (r.compatibility) metaParts.push(r.compatibility);
+      if (r.part_count && r.part_count > 1) metaParts.push(`${r.part_count} file parts (auto-downloaded together)`);
+      if (r.compatibility && r.compatibility !== r.support_reason) metaParts.push(r.compatibility);
       const contextTokens = Number(r.max_context_length || r.context_window_tokens || r.context_length || r.max_position_embeddings || 0);
       if (Number.isSafeInteger(contextTokens) && contextTokens > 0) metaParts.push(`max ${contextTokens.toLocaleString()} tokens`);
       const metaHtml = metaParts.map(escapeHtml).join(" &middot; ");
@@ -360,6 +425,20 @@
         ? `<div class="model-desc">${escapeHtml(r.description)}</div>`
         : "";
 
+      const isSupported = r.supported !== false;
+      const supportBadge = isSupported
+        ? `<span class="badge supported">supported</span>`
+        : `<span class="badge unsupported">not supported</span>`;
+      const showSupportedNote = r.support_reason && (
+        r.source === "huggingface"
+        || (r.supported_backends && r.supported_backends.length > 1)
+      );
+      const supportNoteHtml = r.support_reason && !isSupported
+        ? `<div class="model-support-note unsupported">${escapeHtml(r.support_reason)}</div>`
+        : (showSupportedNote
+          ? `<div class="model-support-note supported">${escapeHtml(r.support_reason)}</div>`
+          : "");
+
       // "staff pick" is now a distinct visible badge, not buried as plain text inside the
       // comma-separated meta line — the whole point of flagging a suggested/curated model is
       // to make it easy to spot at a glance for someone who doesn't know what to pick yet.
@@ -367,16 +446,31 @@
       const toolSupport = r.supports_tool_calling === true
         ? "yes"
         : r.supports_tool_calling === false ? "no" : "unknown";
-      const toolBadge = `<span class="badge" title="${r.supports_tool_calling === true || r.supports_tool_calling === false ? "Reported by model catalog metadata." : "The catalog does not report tool calling support."}">tool calling: ${toolSupport}</span>`;
+      const toolBadgeClass = r.supports_tool_calling === true
+        ? "badge supported"
+        : r.supports_tool_calling === false ? "badge not-loaded" : "badge";
+      const toolBadgeTitle = r.supports_tool_calling === true
+        ? "Tool calling supported (detected from chat template, catalog metadata, or model family)."
+        : r.supports_tool_calling === false
+          ? "No native tool calling (non-chat model or chat template without tools)."
+          : "Catalog and model metadata do not report tool calling support.";
+      const toolBadge = `<span class="${toolBadgeClass}" title="${toolBadgeTitle}">tool calling: ${toolSupport}</span>`;
+      const partsBadge = r.part_count && r.part_count > 1
+        ? `<span class="badge" title="This model is split into ${r.part_count} file parts. All parts are downloaded automatically in the background as a single model.">${r.part_count} file parts</span>`
+        : "";
+      const displayName = r.catalog_name || r.display_name || stripShardName(r.id) || r.id || "";
       card.innerHTML = `
         <div class="model-card-top">
           <div>
-            <div class="model-name">${escapeHtml(r.catalog_name || r.id || "")}</div>
-            ${r.catalog_name ? `<div class="hint">${escapeHtml(r.id || "")}</div>` : ""}
+            <div class="model-name">${escapeHtml(displayName)}</div>
+            ${r.catalog_name ? `<div class="hint">${escapeHtml(stripShardName(r.id) || "")}</div>` : ""}
             <div class="model-meta">${metaHtml}</div>
             ${descHtml}
+            ${supportNoteHtml}
           </div>
           <div class="model-card-badges">
+            ${supportBadge}
+            ${partsBadge}
             ${pickBadge}
             ${toolBadge}
             <span class="badge ${r.downloaded ? "loaded" : "not-loaded"}">${r.downloaded ? "downloaded" : "not downloaded"}</span>
@@ -394,17 +488,43 @@
         sourceLink.textContent = "Model source";
         actions.appendChild(sourceLink);
       }
-      if (r.downloaded) {
+      if (!isSupported) {
+        const unsupportedBtn = document.createElement("button");
+        unsupportedBtn.type = "button";
+        unsupportedBtn.disabled = true;
+        unsupportedBtn.textContent = "Not supported";
+        actions.appendChild(unsupportedBtn);
+      } else if (r.downloaded) {
         const note = document.createElement("span");
         note.className = "hint";
         note.textContent = "Already downloaded — manage it from the Models panel.";
         actions.appendChild(note);
       } else {
+        let backendSelect = null;
+        if (Array.isArray(r.supported_backends) && r.supported_backends.length > 1) {
+          backendSelect = document.createElement("select");
+          backendSelect.className = "panel-input hf-backend-select";
+          backendSelect.setAttribute("aria-label", `Target backend for ${r.id || "model"}`);
+          const labelMap = r.supported_backend_labels || {};
+          for (const be of r.supported_backends) {
+            const opt = document.createElement("option");
+            opt.value = be;
+            opt.textContent = labelMap[be] || be;
+            if (be === (r.default_backend || r.backend)) opt.selected = true;
+            backendSelect.appendChild(opt);
+          }
+          actions.appendChild(backendSelect);
+        }
         const btn = document.createElement("button");
+        btn.type = "button";
         btn.textContent = "Download";
-        btn.addEventListener("click", () => onDownload(
-          r.download_query || r.id, r.source || "local", btn, r.size_gb, r.backend, r
-        ));
+        btn.addEventListener("click", () => {
+          const chosenBackend = backendSelect ? backendSelect.value : r.backend;
+          const query = chosenBackend === "lmstudio" && r.source_url
+            ? r.source_url
+            : (r.download_query || r.id);
+          onDownload(query, r.source || "local", btn, r.size_gb, chosenBackend, r);
+        });
         actions.appendChild(btn);
       }
       container.appendChild(card);
@@ -417,6 +537,20 @@
     const text = [result.parameter_size, result.id, result.description].filter(Boolean).join(" ");
     const match = text.match(/(?:^|[^\d])(\d+(?:\.\d+)?)\s*(?:billion\b|b\b)/i);
     return match ? Number(match[1]) : null;
+  }
+
+  function downloadHfModel(query, source, btn, sizeGb, backend, result) {
+    const refresh = () => searchHuggingFace(hfSearchInput?.value.trim() || "");
+    if (backend === "lemonade") {
+      return downloadCatalogModel(result.id, "huggingface", btn, sizeGb);
+    }
+    if (backend === "lmstudio") {
+      return downloadFreeformCard(result.source_url || query, "lmstudio", btn, refresh, sizeGb);
+    }
+    if (backend === "vllm") {
+      return downloadVllmModel(result.id, "huggingface", btn, sizeGb);
+    }
+    return downloadStructuredCard(result.id, backend || "llamacpp", btn, refresh, sizeGb);
   }
 
   function downloadAllBackendModel(query, source, btn, sizeGb, backend, result) {
@@ -464,11 +598,7 @@
         const pct = payload.percent || 0;
         progressBar.style.width = `${pct}%`;
         progressPct.textContent = `${pct}%`;
-        const bytesText = payload.bytes_total
-          ? ` — ${formatBytes(payload.bytes_downloaded)} / ${formatBytes(payload.bytes_total)}`
-          : "";
-        progressDetail.textContent =
-          `${payload.file || ""} (file ${payload.file_index ?? "?"}/${payload.total_files ?? "?"})${bytesText}`;
+        progressDetail.textContent = formatStructuredProgress(payload);
       });
       if (sawError) throw new Error(sawError);
       await searchCatalog(searchInput.value.trim());
@@ -540,11 +670,12 @@
   // backend, and refreshes the originating grid when done.
   async function downloadStructuredCard(query, backend, triggerBtn, refresh, sizeGb) {
     if (busy) return;
-    if (!window.confirm(`Download ${query} (${formatSize(sizeGb)})? This may take a while depending on size and your connection.`)) return;
+    const cleanLabel = stripShardName(query) || query;
+    if (!window.confirm(`Download ${cleanLabel} (${formatSize(sizeGb)})? This may take a while depending on size and your connection.`)) return;
     busy = true;
     if (triggerBtn) triggerBtn.disabled = true;
     trackDownload(backend, query);
-    startProgress(`Downloading ${query}…`);
+    startProgress(`Downloading ${cleanLabel}…`);
     try {
       const res = await fetch("/api/models/download", {
         method: "POST",
@@ -564,12 +695,14 @@
           progressDetail.textContent = "Download complete.";
           return;
         }
+        if (payload.model_name) {
+          const partSuffix = payload.total_files > 1 ? ` (${payload.total_files} parts)` : "";
+          progressTitle.textContent = `Downloading ${payload.model_name}${partSuffix}…`;
+        }
         const pct = payload.percent ?? 0;
         progressBar.style.width = `${pct}%`;
         progressPct.textContent = payload.percent != null ? `${pct}%` : "";
-        progressDetail.textContent = payload.bytes_total
-          ? `${formatBytes(payload.bytes_downloaded)} / ${formatBytes(payload.bytes_total)}`
-          : (payload.file || "");
+        progressDetail.textContent = formatStructuredProgress(payload);
       });
       if (sawError) throw new Error(sawError);
       if (refresh) await refresh();
@@ -625,6 +758,14 @@
     searchCatalog(searchInput.value.trim());
   });
 
+  hfSearchForm?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    searchHuggingFace(hfSearchInput.value.trim());
+  });
+  for (const el of [hfFormatFilterEl, hfSortSelectEl, hfSupportedOnlyEl].filter(Boolean)) {
+    el.addEventListener("change", () => searchHuggingFace(hfSearchInput?.value.trim() || ""));
+  }
+
   allSearchForm.addEventListener("submit", (e) => {
     e.preventDefault();
     searchAll(allSearchInput.value.trim());
@@ -648,7 +789,6 @@
   q38SearchForm.addEventListener("submit", (e) => {
     e.preventDefault();
     searchQ38(q38SearchInput.value.trim());
-  searchLlamacpp(llamacppSearchInput.value.trim());
   });
   llamacppSearchForm.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -669,6 +809,7 @@
   // (installed first). LM Studio / Kobold have no catalog — they wait for a search term.
   searchFastflow("");
   searchQ38(q38SearchInput.value.trim());
+  searchLlamacpp(llamacppSearchInput.value.trim());
 
   // Shared by both "exact name" forms (LM Studio's fuzzy resolve, and Ryzen AI NPU's
   // exact-tag registration) — both go through /api/models/download and only ever yield
@@ -761,7 +902,9 @@
   let observingRemoteBackend = null;
 
   function renderFromSnapshot(entry) {
-    const label = entry.source === "huggingface" ? `${entry.model_id} (auto-picking a quantization)…` : `${entry.model_id}…`;
+    const cleanName = entry.progress?.model_name || stripShardName(entry.model_id) || entry.model_id;
+    const partSuffix = entry.progress?.total_files > 1 ? ` (${entry.progress.total_files} parts)` : "";
+    const label = entry.source === "huggingface" ? `${cleanName}${partSuffix}…` : `${cleanName}${partSuffix}…`;
     progressWrap.classList.remove("hidden");
     trackDownload(entry.backend, entry.model_id);
     progressTitle.textContent = `Downloading ${label}`;
@@ -770,10 +913,7 @@
       const pct = p.percent || 0;
       progressBar.style.width = `${pct}%`;
       progressPct.textContent = p.done ? "100%" : `${pct}%`;
-      const bytesText = p.bytes_total ? ` — ${formatBytes(p.bytes_downloaded)} / ${formatBytes(p.bytes_total)}` : "";
-      progressDetail.textContent = p.done
-        ? "Download complete."
-        : `${p.file || ""} (file ${p.file_index ?? "?"}/${p.total_files ?? "?"})${bytesText}`;
+      progressDetail.textContent = formatStructuredProgress(p);
       progressLog.classList.add("hidden");
     } else {
       progressBar.style.width = "100%";
@@ -804,6 +944,8 @@
             kobold: () => searchKobold(koboldSearchInput.value.trim()),
             fastflowlm: () => searchFastflow(npuSearchInput.value.trim()),
             lmstudio: () => searchLmstudio(lmSearchInput.value.trim()),
+            llamacpp: () => searchLlamacpp(llamacppSearchInput.value.trim()),
+            q38rocm: () => searchQ38(q38SearchInput.value.trim()),
           };
           (refreshers[observingRemoteBackend] || (() => searchCatalog(searchInput.value.trim())))();
           observingRemoteBackend = null;
@@ -844,4 +986,83 @@
       gettingStartedBanner.classList.add("hidden");
     });
   }
+
+  // Inline Hugging Face token management (encrypted in PostgreSQL via /api/settings).
+  const hfAuthToggleBtn = document.getElementById("hf-auth-toggle-btn");
+  const hfAuthDrawer = document.getElementById("hf-auth-drawer");
+  const hfAuthForm = document.getElementById("hf-auth-form");
+  const hfAuthTokenInput = document.getElementById("hf-auth-token-input");
+  const hfAuthSaveBtn = document.getElementById("hf-auth-save-btn");
+  const hfAuthClearBtn = document.getElementById("hf-auth-clear-btn");
+  const hfAuthFeedback = document.getElementById("hf-auth-feedback");
+  const hfAuthStatusText = document.getElementById("hf-auth-status-text");
+
+  function renderHfAuthPill(status) {
+    if (!hfAuthStatusText) return;
+    if (status && status.configured) {
+      const userPart = status.username ? ` (@${status.username})` : "";
+      const hintPart = status.token_hint ? ` · ${status.token_hint}` : "";
+      hfAuthStatusText.textContent = `Connected${userPart}${hintPart}`;
+      if (hfAuthToggleBtn) hfAuthToggleBtn.textContent = "Manage token";
+    } else {
+      hfAuthStatusText.textContent = "Public only (gated models locked)";
+      if (hfAuthToggleBtn) hfAuthToggleBtn.textContent = "Add HF token";
+    }
+  }
+
+  hfAuthToggleBtn?.addEventListener("click", () => {
+    if (!hfAuthDrawer) return;
+    const willOpen = hfAuthDrawer.classList.contains("hidden");
+    hfAuthDrawer.classList.toggle("hidden", !willOpen);
+    if (willOpen) hfAuthTokenInput?.focus();
+  });
+
+  hfAuthForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const token = (hfAuthTokenInput?.value || "").trim();
+    if (hfAuthSaveBtn) hfAuthSaveBtn.disabled = true;
+    if (hfAuthFeedback) hfAuthFeedback.textContent = token ? "Saving and verifying token…" : "Verifying stored token…";
+    try {
+      const res = await fetch("/api/settings/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: "huggingface", token }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (hfAuthFeedback) hfAuthFeedback.textContent = data.message || (data.ok ? "Verified." : "Verification failed.");
+      renderHfAuthPill({ configured: data.configured, username: data.username, token_hint: data.token_hint });
+      if (data.ok && hfAuthTokenInput) {
+        hfAuthTokenInput.value = "";
+        if (hfSearchInput?.value.trim()) searchHuggingFace(hfSearchInput.value.trim());
+      }
+    } catch (err) {
+      if (hfAuthFeedback) hfAuthFeedback.textContent = `Error: ${err.message}`;
+    } finally {
+      if (hfAuthSaveBtn) hfAuthSaveBtn.disabled = false;
+    }
+  });
+
+  hfAuthClearBtn?.addEventListener("click", async () => {
+    if (hfAuthClearBtn) hfAuthClearBtn.disabled = true;
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ huggingface_token_clear: true }),
+      });
+      if (!res.ok) {
+        const fail = await res.json().catch(() => ({}));
+        throw new Error(fail.error || `HTTP ${res.status}`);
+      }
+      renderHfAuthPill({ configured: false, username: "", token_hint: "" });
+      if (hfAuthTokenInput) hfAuthTokenInput.value = "";
+      if (hfAuthFeedback) hfAuthFeedback.textContent = "Stored Hugging Face token removed.";
+      if (hfSearchInput?.value.trim()) searchHuggingFace(hfSearchInput.value.trim());
+    } catch (err) {
+      if (hfAuthFeedback) hfAuthFeedback.textContent = `Error: ${err.message}`;
+    } finally {
+      if (hfAuthClearBtn) hfAuthClearBtn.disabled = false;
+    }
+  });
 })();

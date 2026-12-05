@@ -3,6 +3,7 @@ import json
 import os
 import time
 
+from hearth.core import model_names
 from hearth.storage import database
 
 
@@ -98,6 +99,20 @@ def init_db():
             ALTER TABLE model_configured_context
             DROP CONSTRAINT IF EXISTS model_configured_context_pkey
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS model_display_names (
+                backend TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                short_name TEXT NOT NULL,
+                display_label TEXT NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (backend, model_id)
+            )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_model_display_names_ci
+            ON model_display_names (backend, lower(model_id))
+        """)
 
 
 def downloaded_backend(model_id):
@@ -126,7 +141,11 @@ def mark_model_downloaded(backend, model_id):
     """Record which backend a model was downloaded under, so the backend can be
     identified even when the live catalog is unreachable (e.g. Lemonade is down).
     Re-downloading also clears a prior per-model deletion marker."""
-    payload = json.dumps({"downloaded": True})
+    payload = json.dumps({
+        "downloaded": True,
+        "short_name": model_names.short_model_name(model_id, backend=backend),
+        "display_label": model_names.dropdown_label(model_id, backend),
+    })
     now = time.time()
     with database.connect() as conn:
         conn.execute(
@@ -135,6 +154,7 @@ def mark_model_downloaded(backend, model_id):
                ON CONFLICT (backend, model_id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at""",
             (backend, model_id, payload, now),
         )
+    upsert_model_display_names([(backend, model_id, None)])
 
 
 def mark_model_deleted(backend, model_id):
@@ -152,13 +172,26 @@ def mark_model_deleted(backend, model_id):
 
 def save_registry(backend, values):
     now = time.time()
+    display_rows = []
     with database.connect() as conn:
         conn.execute("DELETE FROM model_registry WHERE backend = %s", (backend,))
         for model_id, payload in values.items():
+            mid = str(model_id)
+            if isinstance(payload, dict):
+                enriched = dict(payload)
+                enriched["short_name"] = model_names.short_model_name(mid, raw_name=payload.get("name"), backend=backend)
+                enriched["display_label"] = model_names.dropdown_label(mid, backend, raw_name=payload.get("name"))
+                raw_name = payload.get("name")
+            else:
+                enriched = payload
+                raw_name = None
             conn.execute(
                 "INSERT INTO model_registry(backend, model_id, payload, updated_at) VALUES (%s, %s, %s, %s)",
-                (backend, str(model_id), json.dumps(payload), now),
+                (backend, mid, json.dumps(enriched), now),
             )
+            display_rows.append((backend, mid, raw_name))
+    if display_rows:
+        upsert_model_display_names(display_rows)
 
 
 def migrate_registry_file(backend, path):
@@ -409,3 +442,137 @@ def record_model_load_event(backend, model_id, event, status, error=None):
             "INSERT INTO model_load_events (backend, model_id, event, status, error, recorded_at) VALUES (%s, %s, %s, %s, %s, %s)",
             (backend, model_id, event, status, error, now),
         )
+
+
+def upsert_model_display_names(entries):
+    """Persist canonical short_name and '<short_name> - <backend>' display_label in PostgreSQL.
+
+    Each item in `entries` is `(backend, model_id, raw_name)` (or `(backend, model_id)`).
+    """
+    rows = []
+    seen = set()
+    now = time.time()
+    for item in entries or ():
+        backend = str(item[0] or "").strip()
+        model_id = str(item[1] or "").strip()
+        raw_name = item[2] if len(item) > 2 else None
+        if not backend or not model_id:
+            continue
+        ci_key = (backend, model_id.casefold())
+        if ci_key in seen:
+            continue
+        seen.add(ci_key)
+        short = model_names.short_model_name(model_id, raw_name=raw_name, backend=backend)
+        label = model_names.dropdown_label(model_id, backend, raw_name=raw_name)
+        rows.append((backend, model_id, short, label, now))
+    if not rows:
+        return 0
+    with database.connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS model_display_names (
+                backend TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                short_name TEXT NOT NULL,
+                display_label TEXT NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (backend, model_id)
+            )
+        """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_model_display_names_ci
+            ON model_display_names (backend, lower(model_id))
+        """)
+        for backend, model_id, short, label, ts in rows:
+            conn.execute(
+                """INSERT INTO model_display_names (backend, model_id, short_name, display_label, updated_at)
+                   VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (backend, lower(model_id)) DO UPDATE SET
+                       model_id = EXCLUDED.model_id,
+                       short_name = EXCLUDED.short_name,
+                       display_label = EXCLUDED.display_label,
+                       updated_at = EXCLUDED.updated_at""",
+                (backend, model_id, short, label, ts),
+            )
+    return len(rows)
+
+
+def get_model_display_names():
+    """Return `{(backend, model_id.casefold()): {'short_name': ..., 'display_label': ...}}`."""
+    try:
+        with database.connect() as conn:
+            rows = conn.execute(
+                "SELECT backend, model_id, short_name, display_label FROM model_display_names"
+            ).fetchall()
+    except Exception:
+        return {}
+    return {
+        (row["backend"], str(row["model_id"]).casefold()): {
+            "short_name": row["short_name"],
+            "display_label": row["display_label"],
+        }
+        for row in rows
+    }
+
+
+def backfill_model_display_names(live_models=None):
+    """Populate/refresh PostgreSQL `model_display_names` and `model_registry` payloads
+    from live inventory and all existing database model tables."""
+    entries = []
+    for m in live_models or ():
+        be = m.get("backend") or m.get("providerID")
+        mid = m.get("id")
+        if be and mid:
+            entries.append((be, mid, m.get("name")))
+
+    with database.connect() as conn:
+        # 1. Existing model_registry rows (also enrich JSON payload with short_name & display_label).
+        reg_rows = conn.execute("SELECT backend, model_id, payload FROM model_registry").fetchall()
+        now = time.time()
+        for row in reg_rows:
+            be, mid = row["backend"], row["model_id"]
+            try:
+                payload = json.loads(row["payload"]) if row["payload"] else {}
+            except (TypeError, ValueError):
+                payload = {}
+            raw_name = payload.get("name") if isinstance(payload, dict) else None
+            entries.append((be, mid, raw_name))
+            if isinstance(payload, dict):
+                short = model_names.short_model_name(mid, raw_name=raw_name, backend=be)
+                label = model_names.dropdown_label(mid, be, raw_name=raw_name)
+                if payload.get("short_name") != short or payload.get("display_label") != label:
+                    payload["short_name"] = short
+                    payload["display_label"] = label
+                    conn.execute(
+                        "UPDATE model_registry SET payload = %s, updated_at = %s WHERE backend = %s AND model_id = %s",
+                        (json.dumps(payload), now, be, mid),
+                    )
+
+        # 2. Other model metadata tables (configured contexts, load successes, warnings).
+        for table in ("model_configured_context", "model_load_successes", "model_resource_warnings"):
+            try:
+                for row in conn.execute(f"SELECT DISTINCT backend, model_id FROM {table}").fetchall():
+                    entries.append((row["backend"], row["model_id"], None))
+            except Exception:
+                pass
+
+        # 3. Historical model_test_runs targets.
+        try:
+            for row in conn.execute("SELECT payload FROM model_test_runs").fetchall():
+                data = json.loads(row["payload"])
+                for tgt in data.get("targets") or ():
+                    if isinstance(tgt, dict) and tgt.get("backend") and tgt.get("id"):
+                        entries.append((tgt["backend"], tgt["id"], tgt.get("name")))
+        except Exception:
+            pass
+
+        # 4. Existing agent_tasks models.
+        try:
+            for row in conn.execute("SELECT payload FROM agent_tasks").fetchall():
+                data = json.loads(row["payload"])
+                mdl = data.get("model") if isinstance(data, dict) else None
+                if isinstance(mdl, dict) and mdl.get("providerID") and mdl.get("id"):
+                    entries.append((mdl["providerID"], mdl["id"], mdl.get("name")))
+        except Exception:
+            pass
+
+    return upsert_model_display_names(entries)

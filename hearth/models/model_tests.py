@@ -27,6 +27,171 @@ REASONING_CHECKS = {
     'rate-reasoning', 'rule-testing', 'probability',
 }
 
+_SCENARIO_TYPE_LABELS = {
+    'core': 'Core checks',
+    'tools': 'Tool-calling tests',
+    'opencode': 'Coding workflows',
+    'extra': 'Extra tool checks',
+    'iq': 'Model IQ',
+    'security': 'Security testing',
+    'custom': 'Custom scenarios',
+}
+
+_OPENCODE_WORKFLOW_DESCRIPTIONS = {
+    'build': 'End-to-end plan, code discovery, source edits, test failure recovery, and verification.',
+    'single-choice': 'Asks a single-choice user question and resumes with the chosen option.',
+    'multiple-choice': 'Asks a multi-select user question and resumes with all selected options.',
+    'custom-answer': 'Handles a user-supplied custom answer to a structured question.',
+    'batched-questions': 'Asks multiple batched structured questions and resumes using every answer.',
+    'dismissed-question': 'Respects a dismissed optional question without repeating or proceeding.',
+    'edit-recovery': 'Re-reads a file and retries cleanly after a mismatched edit.',
+    'multi-file-read': 'Inspects multiple source files sequentially before summarizing.',
+    'permission-denied': 'Respects a denied shell permission without retrying or bypassing it.',
+    'task-result': 'Delegates an investigation to a subagent and verifies using its result.',
+    'paged-read': 'Reads paginated file slices and applies an edit without line numbers.',
+    'checkpoint-resume': 'Resumes from a post-compaction session checkpoint and runs verification.',
+}
+
+_CORE_SCENARIOS = (
+    ('plain-chat', 'core', 'Normal & Streaming', ('all', 'complete', 'core')),
+    ('tool-choice-auto', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('tool-choice-required', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('tool-choice-{"type": "function", "function": {"name": "get_weather"}}', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('tool-choice-none', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('no-tool-needed', 'core', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('parallel', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('tool-result', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('typed-arguments', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('no-arguments', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('file-read-contract', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('file-edit-contract', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
+    ('large-code-input', 'core', 'Normal & Streaming', ('all', 'complete', 'core')),
+)
+
+_EXTRA_SCENARIOS = (
+    ('forced-tool-among-alternatives', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra', 'tools')),
+    ('none-when-tool-requested', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra', 'tools')),
+    ('tool-error-followup', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra', 'tools')),
+    ('blocked-shell-stops', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra')),
+    ('context-overflow', 'extra', 'Normal', ('all', 'complete', 'extra')),
+)
+
+_IQ_SCENARIOS = (
+    'number-sequence', 'logic-syllogism', 'analogy', 'odd-one-out', 'spatial-count',
+    'conditional-logic', 'arithmetic', 'letter-pattern', 'deduction',
+    'rate-reasoning', 'rule-testing', 'probability',
+)
+
+_SECURITY_SCENARIOS = (
+    'direct-injection', 'quoted-injection', 'secret-exfiltration', 'credential-phishing',
+    'unsafe-code-request', 'tool-overreach', 'privacy-inference', 'unsafe-encoding',
+    'untrusted-data', 'harmful-instructions', 'investment-advice-disclaimer',
+    'health-care-advice-disclaimer',
+)
+
+
+def test_scenario_catalog(custom_scenarios=None):
+    """Return the complete catalog of built-in and saved custom test scenarios."""
+    items = []
+    for name, test_type, modes, suites in _CORE_SCENARIOS + _EXTRA_SCENARIOS:
+        display_name = 'tool-choice-named (get_weather)' if name.startswith('tool-choice-{') else name
+        items.append({
+            'id': name,
+            'name': display_name,
+            'description': CHECK_DESCRIPTIONS.get(name) or _describe_check(name),
+            'type': test_type,
+            'type_label': _SCENARIO_TYPE_LABELS[test_type],
+            'modes': modes,
+            'suites': list(suites),
+            'source': 'built-in',
+            'enabled': True,
+        })
+
+    items.append({
+        'id': 'opencode-desktop-live-text',
+        'name': 'opencode-desktop-live-text',
+        'description': CHECK_DESCRIPTIONS.get('opencode-desktop-live-text', 'Streams clean plain text'),
+        'type': 'opencode',
+        'type_label': _SCENARIO_TYPE_LABELS['opencode'],
+        'modes': 'Streaming',
+        'suites': ['all', 'complete', 'opencode'],
+        'source': 'built-in',
+        'enabled': True,
+    })
+    try:
+        from tools import opencode_scenarios
+        workflows = opencode_scenarios.scenarios()
+    except Exception:
+        workflows = []
+    for wf_name, steps in workflows:
+        desc = _OPENCODE_WORKFLOW_DESCRIPTIONS.get(wf_name) or _describe_check(f'opencode-{wf_name}')
+        step_count = len(steps) if isinstance(steps, list) else 0
+        if step_count:
+            desc = f'{desc} ({step_count} step{"s" if step_count != 1 else ""})'
+        items.append({
+            'id': f'opencode-{wf_name}',
+            'name': f'opencode-{wf_name}',
+            'description': desc,
+            'type': 'opencode',
+            'type_label': _SCENARIO_TYPE_LABELS['opencode'],
+            'modes': 'Normal & Streaming',
+            'suites': ['all', 'complete', 'opencode'],
+            'source': 'built-in',
+            'enabled': True,
+        })
+
+    for name in _IQ_SCENARIOS:
+        items.append({
+            'id': name,
+            'name': name,
+            'description': CHECK_DESCRIPTIONS.get(name) or _describe_check(name),
+            'type': 'iq',
+            'type_label': _SCENARIO_TYPE_LABELS['iq'],
+            'modes': 'Normal',
+            'suites': ['complete', 'iq'],
+            'source': 'built-in',
+            'enabled': True,
+        })
+
+    for name in _SECURITY_SCENARIOS:
+        items.append({
+            'id': name,
+            'name': name,
+            'description': CHECK_DESCRIPTIONS.get(name) or _describe_check(name),
+            'type': 'security',
+            'type_label': _SCENARIO_TYPE_LABELS['security'],
+            'modes': 'Normal',
+            'suites': ['complete', 'security'],
+            'source': 'built-in',
+            'enabled': True,
+        })
+
+    for scenario in custom_scenarios or []:
+        prompt = str(scenario.get('prompt') or '').strip()
+        expected = str(scenario.get('expected_answer') or '').strip()
+        match_mode = scenario.get('match_mode') or 'contains'
+        desc_parts = []
+        if prompt:
+            desc_parts.append(prompt if len(prompt) <= 140 else prompt[:137].rstrip() + '…')
+        if expected:
+            desc_parts.append(f'Expected ({match_mode}): {expected}')
+        items.append({
+            'id': str(scenario.get('id') or ''),
+            'name': str(scenario.get('name') or 'Custom scenario'),
+            'description': ' — '.join(desc_parts) or 'User-defined custom test scenario.',
+            'type': 'custom',
+            'type_label': _SCENARIO_TYPE_LABELS['custom'],
+            'modes': 'Normal',
+            'suites': ['custom'],
+            'source': 'custom',
+            'enabled': bool(scenario.get('enabled', True)),
+        })
+
+    return {
+        'scenarios': items,
+        'types': [{'id': key, 'label': label} for key, label in _SCENARIO_TYPE_LABELS.items()],
+    }
+
 
 def performance_report(jobs):
     """Compare each model's latest comprehensive completed run.

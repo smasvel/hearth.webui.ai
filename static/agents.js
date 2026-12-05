@@ -64,12 +64,13 @@
     const value=modelValue(model);
     let option=[...select.options].find(item=>item.value===value);
     if(!option) {
-      option=new Option(`Saved model: ${model.id} (not currently available)`,value);
+      const shortId=String(model.id).replace(/^(?:llamacpp|koboldcpp|flm|opencode)\//i,'').split('/').pop();
+      option=new Option(`${shortId || model.id} - ${model.providerID} (unavailable)`,value);
       option.dataset.savedModel='true';
       select.add(option,0);
     }
     option.disabled=false;
-    option.title=`Saved from ${model.providerID}; it is no longer in the current model list.`;
+    option.title=`Saved from ${model.providerID} (${model.id}); it is no longer in the current model list.`;
     return value;
   }
   function agentDate(value) {
@@ -680,14 +681,15 @@
   if(el('agent-model') || el('agent-resume-model') || el('agent-edit-model')) api('/api/agent-tasks/models').then(({models})=>{
     for(const m of models) {
       const value=modelValue(m);
+      const label=m.display_label || m.name || `${m.short_name || m.id} - ${m.providerID}`;
       for(const select of [el('agent-model'),el('agent-resume-model'),el('agent-edit-model')].filter(Boolean)) {
         let option=[...select.options].find(item=>item.value===value);
-        if(!option) { option=node('option',m.name,select); option.value=value; }
-        option.textContent=m.name+(m.usable === false ? ' — needs larger context' : '');
-        option.disabled=m.usable === false; option.title=m.reason || '';
+        if(!option) { option=node('option',label,select); option.value=value; }
+        option.textContent=label+(m.usable === false ? ' — needs larger context' : '');
+        option.disabled=m.usable === false; option.title=m.reason || `${label} (${m.id})`;
         if(select===el('agent-edit-model') && task?.model && value===modelValue(task.model)) {
           option.disabled=false;
-          if(m.usable===false)option.textContent=m.name+' — saved model (needs larger context)';
+          if(m.usable===false)option.textContent=label+' — saved model (needs larger context)';
           delete option.dataset.savedModel;
         }
       }

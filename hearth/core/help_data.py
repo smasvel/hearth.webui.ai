@@ -1,18 +1,17 @@
 """Runtime generation of the Help panel's machine-specific data.
 
-Everything the Help panel needs that is specific to *this* machine — the LAN IP, the Caddy
-bearer token and proxy ports, the Caddy CA root certificate, and the Continue / OpenCode
-config blocks — is derived here from live sources at request time, so the help never goes
-stale by hand:
+Everything the Help panel needs that is specific to *this* machine — the LAN/Tailscale IP,
+the Caddy bearer token and proxy ports, the Caddy CA root certificate, and the OpenCode
+(`opencode.jsonc`) config blocks — is derived here from live sources at request time, so the
+help never goes stale by hand:
 
-  * LAN IP        — a UDP socket's local address (no packets actually sent)
-  * token + ports — parsed from /etc/caddy/Caddyfile (world-readable)
-  * CA root cert  — Caddy's admin API (GET :2019/pki/ca/local -> root_certificate);
-                    the root isn't in the served TLS chain, but the admin API has it
-  * models        — the same live LM Studio / Lemonade / vLLM lists the Models panel uses
-
-The two config blocks (Continue YAML, OpenCode JSON) are then generated from those values +
-the current model inventory, so a freshly downloaded model appears automatically.
+  * LAN/Tailscale IP — a UDP socket's local address (no packets sent) + Tailscale status
+  * token + ports    — parsed from /etc/caddy/Caddyfile (world-readable)
+  * CA root cert     — Caddy's admin API (GET :2019/pki/ca/local -> root_certificate);
+                       the root isn't in the served TLS chain, but the admin API has it
+  * models           — live LM Studio / Lemonade / vLLM / KoboldCPP / FastFlowLM / llama.cpp
+                       and optional opencode.ai inventory (with split GGUFs collapsed and
+                       canonical `<short model name> - <backend>` display labels)
 """
 
 from __future__ import annotations
@@ -37,6 +36,8 @@ from hearth.backends import opencode_client as zen
 from hearth.storage import settings_store
 from hearth.storage import model_metadata_store
 from hearth.backends import flm_context
+from hearth.backends import gguf_shards
+from hearth.core import model_names
 
 CADDYFILE = "/etc/caddy/Caddyfile"
 CADDY_ADMIN = "http://localhost:2019"
@@ -411,7 +412,22 @@ def _all_models() -> list[dict]:
                 out.append(m)
         except Exception:
             pass
-    return out
+    return gguf_shards.collapse_split_model_entries(out)
+
+
+def _single_model_id(mid: str) -> str:
+    """Return a single canonical model id with any split-GGUF shard suffix stripped."""
+    if not mid:
+        return mid
+    leaf = mid.rpartition("/")[2]
+    if gguf_shards.is_shard_name(leaf):
+        return gguf_shards.strip_shard_suffix(mid)
+    return mid
+
+
+def _opencode_model_display_name(be: str, mid: str, network_label: str) -> str:
+    """Human-readable `<short model name> - <backend>` display name for OpenCode JSONC entries."""
+    return model_names.dropdown_label(_single_model_id(mid), be)
 
 
 def _pick_default(chat_by_be: dict, loaded_by_be: dict, override: str | None = None) -> str | None:
@@ -426,16 +442,18 @@ def _pick_default(chat_by_be: dict, loaded_by_be: dict, override: str | None = N
     capable curated model, then to the first available, when nothing is loaded yet."""
     if override:
         be, _, model_id = override.partition("/")
-        if model_id in chat_by_be.get(be, []):
-            return override
-    for be in ("lemonade", "vllm", "kobold", "fastflowlm", "lmstudio"):
+        clean_override = _single_model_id(model_id)
+        candidates = [_single_model_id(m) for m in chat_by_be.get(be, [])]
+        if clean_override in candidates:
+            return f"{be}/{clean_override}"
+    for be in ("lemonade", "vllm", "kobold", "fastflowlm", "lmstudio", "llamacpp"):
         if loaded_by_be.get(be):
-            return f"{be}/{loaded_by_be[be][0]}"
+            return f"{be}/{_single_model_id(loaded_by_be[be][0])}"
     if "qwen3.6-moe-35b-a3b" in chat_by_be.get("lemonade", []):
         return "lemonade/qwen3.6-moe-35b-a3b"
-    for be in ("lemonade", "vllm", "kobold", "fastflowlm", "lmstudio"):
+    for be in ("lemonade", "vllm", "kobold", "fastflowlm", "lmstudio", "llamacpp"):
         if chat_by_be.get(be):
-            return f"{be}/{chat_by_be[be][0]}"
+            return f"{be}/{_single_model_id(chat_by_be[be][0])}"
     return None
 
 
@@ -505,10 +523,17 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
     provider = {}
     for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp"):
         models = {}
-        for mid in chat_by_be.get(be, []):
+        seen_ids: set[str] = set()
+        for raw_mid in chat_by_be.get(be, []):
+            mid = _single_model_id(raw_mid)
+            if not mid or mid in seen_ids:
+                continue
+            seen_ids.add(mid)
             ctx = _advertised_context(be, mid, ctx_by_model, context_settings["fallback"])
+            if (be, mid) not in ctx_by_model and (be, raw_mid) in ctx_by_model:
+                ctx = _advertised_context(be, raw_mid, ctx_by_model, context_settings["fallback"])
             models[mid] = {
-                "name": f"{mid} ({_LABELS[be]}, {network_label})",
+                "name": _opencode_model_display_name(be, mid, network_label),
                 "limit": {"context": ctx, "output": _advertised_output(be, ctx, mid)},
             }
             if be == "kobold":
@@ -550,7 +575,7 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
 
         provider[be] = {
             "npm": "@ai-sdk/openai-compatible",
-            "name": f"{_LABELS[be]} ({network_label} via Caddy)",
+            "name": f"{model_names.backend_label(be)} ({network_label} via Caddy)",
             # headers.X-Hearth-Client isn't a secret, just a label - Caddy redacts Authorization
             # from its own access log (deliberate secret-scrubbing default), so the actual token
             # can't be used to attribute metrics rows to "opencode" after the fact. Caddy logs
@@ -575,7 +600,7 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
                 context = 65536
             output = item.get("output_tokens_limit")
             entry = {
-                "name": f"{item.get('name') or item['id']} (opencode.ai)",
+                "name": model_names.dropdown_label(item["id"], "opencode", raw_name=item.get("name")),
                 "limit": {"context": context, "output": max(2048, min(output or 16384, context // 4))},
             }
             console_models[item["id"].removeprefix("opencode/")] = entry

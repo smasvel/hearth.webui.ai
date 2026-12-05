@@ -86,7 +86,7 @@ class SettingsPageOrganizationTests(unittest.TestCase):
 
         expected_backends = [
             "lmstudio", "lemonade", "fastflowlm", "q38rocm",
-            "llamacpp", "kobold", "vllm", "opencode",
+            "llamacpp", "kobold", "vllm", "opencode", "huggingface",
         ]
         self.assertEqual(dom.backend_tabs, expected_backends)
         self.assertEqual(list(dom.backend_panels.keys()), expected_backends)
@@ -94,7 +94,7 @@ class SettingsPageOrganizationTests(unittest.TestCase):
         for other in expected_backends[1:]:
             self.assertTrue(dom.backend_panels[other], f"backend panel {other} should start hidden")
         self.assertIn("Local backends", html)
-        self.assertIn("Remote hosted", html)
+        self.assertIn("Remote &amp; model hubs", html)
 
     def test_every_js_referenced_id_exists_and_inputs_are_labeled(self):
         _, dom = self._render_settings()

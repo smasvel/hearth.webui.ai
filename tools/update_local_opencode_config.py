@@ -16,8 +16,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hearth.core import help_data
-from hearth.backends import q38rocm_client
+from hearth.core import help_data, model_names
+from hearth.backends import gguf_shards, q38rocm_client
 
 CONFIG_PATH = Path.home() / '.config/opencode/opencode.jsonc'
 
@@ -40,26 +40,49 @@ def _generated_config() -> dict:
             'name': 'q38rocm (this desktop)',
             'options': {'baseURL': q38rocm_client.base_url().rstrip('/') + '/v1',
                         'apiKey': q38rocm_client.api_key() or 'q38rocm-local'},
-            'models': {model: {'name': model + ' (local RADV Vulkan)',
+            'models': {model: {'name': model_names.dropdown_label(model, 'q38rocm'),
                                'limit': {'context': q38rocm_client.configured_context(),
                                          'output': q38rocm_client.configured_context() // 2}}},
         }
     return config
 
 
+def _canonical_model_id(mid: str) -> str:
+    leaf = mid.rpartition('/')[2]
+    return gguf_shards.strip_shard_suffix(mid) if gguf_shards.is_shard_name(leaf) else mid
+
+
 def merge(existing: dict, generated: dict) -> dict:
-    """Refresh model entries only; leave every local setting and credential intact."""
-    providers = existing.setdefault('providers', {})
+    """Refresh model entries only; leave every local setting and credential intact.
+
+    Collapses split GGUF shard entries (`-00001-of-0000N`) into one single model
+    name and drops stale/split-shard keys from Hearth-managed providers.
+    """
+    block_key = 'providers' if 'providers' in existing or 'provider' not in existing else 'provider'
+    providers = existing.setdefault(block_key, {})
     for name, source in (generated.get('provider') or {}).items():
         target = providers.setdefault(name, {})
-        models = target.setdefault('models', {})
-        for model_id, entry in (source.get('models') or {}).items():
+        existing_by_canonical = {}
+        for old_id, old_entry in (target.get('models') or {}).items():
+            if isinstance(old_entry, dict):
+                existing_by_canonical.setdefault(_canonical_model_id(old_id), old_entry)
+        reconciled = {}
+        for raw_id, entry in (source.get('models') or {}).items():
+            model_id = _canonical_model_id(raw_id)
+            if model_id in reconciled:
+                continue
             refreshed = {key: entry[key] for key in ('name', 'limit', 'capabilities')
                          if key in entry}
-            if models.get(model_id):
-                models[model_id].update(refreshed)
-            else:
-                models[model_id] = refreshed
+            merged_entry = dict(existing_by_canonical.get(model_id) or {})
+            merged_entry.update(refreshed)
+            reconciled[model_id] = merged_entry
+        target['models'] = reconciled
+    old_model = existing.get('model')
+    if isinstance(old_model, str) and '/' in old_model:
+        prov, _, mid = old_model.partition('/')
+        clean_mid = _canonical_model_id(mid)
+        if clean_mid in ((providers.get(prov) or {}).get('models') or {}):
+            existing['model'] = f'{prov}/{clean_mid}'
     return existing
 
 

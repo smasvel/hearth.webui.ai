@@ -11,16 +11,16 @@
 | Area | Capabilities |
 |---|---|
 | Chat | Streaming, saved conversations, remembered model selection, attachments, Markdown, inline charts, and HTML previews |
-| Model management | Search supported catalogs and Hugging Face, download and upload supported models, load or unload local models, and configure per-model context and reasoning preferences |
+| Model management | Device-aware OS/hardware compatibility checks, universal Hugging Face search (including encrypted Hugging Face credentials for gated/private repos), automatic tool-calling detection, multi-part GGUF downloads with aggregate progress, consistent `<short model name> - <backend>` labels, model upload, load/unload, and per-model context and reasoning preferences |
 | Model evaluation | Compatibility and tool-use checks, reasoning and safety evaluations, saved reports, and user-managed test scenarios |
 | Coding agents | OpenCode tasks, live progress, workspace checkpoints, verification commands, schedules, and reusable skills |
 | Research and memory | Web search and browser-based page retrieval, searchable browse history, and cross-chat recall using local embeddings |
 | Voice and translation | Accurate local speech recognition with faster-whisper, spoken replies, a floating hands-free voice call with an animated assistant, and supported local text, image, and video translation workflows |
 | Image and video | Local image generation through Lemonade and Anima-Turbo; text-to-video with Wan 2.2 through Lemonade's bundled sd.cpp runtime |
 | Hosted models | Optional opencode.ai catalog access for chat and agent assignments |
-| Coding clients | Authenticated OpenAI-compatible endpoints and generated configurations for OpenCode, Continue, and compatible clients |
-| Monitoring and learning | Live logs, request metrics, system stats, quizzes, and DMV practice tests |
-| Administration | User accounts and roles, backend settings, service controls, and host security reports |
+| Coding clients | Authenticated OpenAI-compatible endpoints and generated OpenCode (`opencode.jsonc`) configurations for LAN and Tailscale access |
+| Monitoring and learning | Live logs, request metrics, admin-only header CPU/RAM/disk/temperature stats, quizzes, and DMV practice tests |
+| Administration | Tabbed feature and backend settings, encrypted database credentials, user accounts and roles, service controls, and host security reports |
 
 Feature availability depends on the configured runtime, installed models, and host
 hardware. See the [installation guide](deploy/FIRST_TIME_INSTALL.md) for prerequisites
@@ -40,7 +40,8 @@ runtime or optional hosted provider.
 
 | Backend | Typical use | Notes |
 |---|---|---|
-| [LM Studio](https://lmstudio.ai) | Local chat and GGUF models | CPU or GPU execution supported by the installed runtime |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | Local GGUF chat models (`llama-server`) | Single-model handling for multi-part GGUFs and live-log proxy shim |
+| [LM Studio](https://lmstudio.ai) | Local chat, GGUF, and Apple Silicon MLX models | CPU or GPU execution supported by the installed runtime |
 | [Lemonade](https://github.com/lemonade-sdk/lemonade) | Local chat, speech, image, and video models | Supports compatible CPU, GPU, and Ryzen AI NPU recipes |
 | [vLLM](https://github.com/vllm-project/vllm) | Local model serving | Connect Hearth to a configured vLLM OpenAI-compatible endpoint |
 | [KoboldCPP](https://github.com/LostRuins/koboldcpp) | Local GGUF chat models | CPU or GPU execution supported by the installed build |
@@ -54,7 +55,7 @@ Check each model's license and hardware requirements before downloading. See the
 ### Observed local model speeds
 
 These are peak successful generation speeds recorded by this Hearth installation
-through **November 18, 2026**, on an AMD Ryzen AI 9 HX 470 system with Radeon 890M
+through **December 5, 2026**, on an AMD Ryzen AI 9 HX 470 system with Radeon 890M
 graphics, 12 CPU cores / 24 threads, and 43.7 GiB RAM. They are observations from
 different prompts, context sizes, quantizations, and backend settings. Samples count
 successful local measurements.
@@ -81,9 +82,20 @@ successful local measurements.
 | Lemonade | `Ornith-1.5-9B-GGUF` | 16.40 | 531 |
 | Lemonade | `PhillyLabs-KAT-Coder-V2.5-Dev-35B-A3B-ABLITERATED-UNCENSORED-PHILADELPHIA-CLASS` | 14.90 | 575 |
 | Lemonade | `PhillyLabs-Qwen3.8-27B-ABLITERATED-UNCENSORED-PHILADELPHIA-CLASS` | 2.30 | 259 |
+| llama.cpp | `Qwen4-35B-A3B-Q4_K_M` | 7.87 | 20 |
 | LM Studio | `mimo-v2.6-distill-qwen-9b` | 7.11 | 200 |
 | LM Studio | `qwen3.8-2b-distill` | 29.70 | 479 |
 | q38rocm | `Qwen3.8-27B-Q3_K_M` | 2.80 | 538 |
+
+#### Qwen4-35B-A3B-Q4_K_M token metrics (`llama.cpp`)
+
+Recorded on **December 5, 2026** through `llama-server` (`--parallel 1`, 65,536-token context window) across 20 successful metered requests (`819,306` total tokens processed; max single turn `59,846` tokens):
+
+| Source | Samples | Peak (tokens/s) | Median (tokens/s) | Average (tokens/s) | Prompt tokens (total / max) | Completion tokens (total / max) |
+|---|---:|---:|---:|---:|---:|---:|
+| Hearth Chat | 3 | 7.70 | 7.00 | 7.20 | 2,316 / 1,326 | 1,005 / 576 |
+| OpenCode | 17 | 7.87 | 7.33 | 5.99 | 797,115 / 59,675 | 18,870 / 3,489 |
+| **Combined** | **20** | **7.87** | **7.30** | **6.17** | **799,431 / 59,675** | **19,875 / 3,489** |
 
 ## Screenshots
 
@@ -131,9 +143,11 @@ to status and completed results. Controls, schedules, and private workspace file
 remain available to the owner. You can draft a task from Chat and see its status
 and results in the linked conversation.
 
-For desktop or LAN coding clients, Hearth can generate OpenCode and Continue
-configurations for supported model endpoints. The gateway uses authentication and TLS.
-Hosts and clients configured for Tailscale can use it for remote access.
+For desktop or LAN coding clients, Hearth generates OpenCode (`opencode.jsonc`)
+configurations for supported model endpoints using standardized
+`<short model name> - <backend>` labels and single canonical model names. The gateway
+uses authentication and TLS. Hosts and clients configured for Tailscale can use it for
+remote access.
 
 ## OpenCode context compaction
 

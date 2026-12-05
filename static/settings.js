@@ -1,6 +1,6 @@
 (() => {
-  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Ryzen AI / Lemonade", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", q38rocm: "q38rocm (Vulkan/ROCmFPX)", fastflowlm: "FastFlowLM" };
-  const BACKEND_ORDER = ["fastflowlm", "q38rocm", "lemonade", "lmstudio", "kobold", "vllm", "opencode"];
+  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Lemonade", llamacpp: "llama.cpp", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", q38rocm: "q38rocm", fastflowlm: "FastFlowLM" };
+  const BACKEND_ORDER = ["fastflowlm", "q38rocm", "llamacpp", "lemonade", "lmstudio", "kobold", "vllm", "opencode"];
 
   const settingsForm = document.getElementById("settings-form");
   const settingsSaveBar = document.querySelector(".settings-save-bar");
@@ -298,6 +298,19 @@
   const settingsOpencodeUrlEl = document.getElementById("settings-opencode-url");
   const settingsOpencodePlanEl = document.getElementById("settings-opencode-plan");
   const settingsOpencodeKeyEl = document.getElementById("settings-opencode-key");
+  const settingsOpencodeStatusEl = document.getElementById("settings-opencode-status");
+  const settingsOpencodeClientPlanEl = document.getElementById("settings-opencode-client-plan");
+  const settingsOpencodeClientKeyEl = document.getElementById("settings-opencode-client-key");
+  const settingsOpencodeClientStatusEl = document.getElementById("settings-opencode-client-status");
+  const settingsOpencodeClientTestBtn = document.getElementById("settings-opencode-client-test");
+  const settingsOpencodeClientClearBtn = document.getElementById("settings-opencode-client-clear");
+  const settingsOpencodeClientResultEl = document.getElementById("settings-opencode-client-result");
+  const settingsOpenOpencodeBackendBtn = document.getElementById("settings-open-opencode-backend");
+  const settingsHfTokenEl = document.getElementById("settings-hf-token");
+  const settingsHfStatusEl = document.getElementById("settings-hf-status");
+  const settingsTestHfBtn = document.getElementById("settings-test-hf");
+  const hfClearTokenBtn = document.getElementById("hf-clear-token");
+  const settingsTestHfResultEl = document.getElementById("settings-test-hf-result");
   const settingsKoboldUrlEl = document.getElementById("settings-kobold-url");
   const settingsKoboldKeyEl = document.getElementById("settings-kobold-key");
   const settingsKoboldGpuLayersEl = document.getElementById("settings-kobold-gpu-layers");
@@ -420,11 +433,9 @@
       for (const m of backendModels) {
         const opt = document.createElement("option");
         opt.value = `${m.backend}/${m.id}`;
-        // `quantization` is normalized by each client to the actual compute path when
-        // known (NPU, GPU, CPU). This prevents an "-NPU" marketing/model name from being
-        // mistaken for NPU execution when Lemonade reports a llamacpp/GPU recipe.
-        const compute = m.backend === "fastflowlm" ? "NPU" : (m.quantization || "device unknown");
-        opt.textContent = `${m.id} — ${compute}${m.state === "loaded" ? " · loaded" : ""}`;
+        const baseLabel = m.display_label || `${m.short_name || m.id} - ${BACKEND_LABELS[m.backend] || m.backend}`;
+        opt.textContent = `${baseLabel}${m.state === "loaded" ? " (loaded)" : ""}`;
+        opt.title = `${baseLabel} (${m.id})`;
         group.appendChild(opt);
       }
       settingsDefaultModelEl.appendChild(group);
@@ -459,6 +470,10 @@
     settingsOpencodePlanEl.value = data.opencode_api_plan === "payg" ? "payg" : "go";
     settingsOpencodeUrlEl.value = data.opencode_api_base_url || opencodePlanDefaults[settingsOpencodePlanEl.value];
     settingsOpencodeKeyEl.value = data.opencode_api_key || "";
+    if (settingsOpencodeClientPlanEl) settingsOpencodeClientPlanEl.value = settingsOpencodePlanEl.value;
+    if (settingsOpencodeClientKeyEl) settingsOpencodeClientKeyEl.value = settingsOpencodeKeyEl.value;
+    updateOpencodeStatus(Boolean((data.opencode_api_key || "").trim()), settingsOpencodePlanEl.value);
+    updateHfStatus(data);
     settingsKoboldUrlEl.value = data.kobold_base_url || "";
     settingsKoboldKeyEl.value = data.kobold_api_key || "";
     settingsKoboldGpuLayersEl.value = data.kobold_gpu_layers || "";
@@ -574,6 +589,7 @@
           // only send a non-empty key; sending the empty field must not erase
           // a stored credential (explicit removal uses opencode_api_clear)
           ...(settingsOpencodeKeyEl.value.trim() ? {opencode_api_key: settingsOpencodeKeyEl.value.trim()} : {}),
+          ...(settingsHfTokenEl && settingsHfTokenEl.value.trim() ? {huggingface_token: settingsHfTokenEl.value.trim()} : {}),
           kobold_base_url: settingsKoboldUrlEl.value.trim(),
           kobold_api_key: settingsKoboldKeyEl.value.trim(),
           kobold_gpu_layers: settingsKoboldGpuLayersEl.value.trim(),
@@ -675,47 +691,163 @@
       api_key: settingsVllmKeyEl.value.trim(),
     })
   );
-  settingsTestOpencodeBtn.addEventListener("click", async () => {
+  function updateOpencodeStatus(configured, plan) {
+    const planLabel = plan === "payg" ? "Pay-as-you-go" : "OpenCode Go";
+    const text = configured
+      ? `API key stored (${planLabel}). Encrypted in PostgreSQL.`
+      : "No opencode.ai API key stored — enter a key and click Test & save key to enable hosted models.";
+    const cls = configured ? "hint settings-test-result test-result-ok" : "hint";
+    for (const el of [settingsOpencodeStatusEl, settingsOpencodeClientStatusEl]) {
+      if (!el) continue;
+      el.textContent = text;
+      el.className = cls;
+    }
+  }
+
+  function syncOpencodePlanFrom(sourceEl, targetEl) {
+    if (!sourceEl) return;
+    sourceEl.addEventListener("change", () => {
+      if (targetEl && targetEl.value !== sourceEl.value) targetEl.value = sourceEl.value;
+      const curUrl = settingsOpencodeUrlEl.value.trim();
+      if (!curUrl || Object.values(opencodePlanDefaults).includes(curUrl)) {
+        settingsOpencodeUrlEl.value = opencodePlanDefaults[sourceEl.value] || opencodePlanDefaults.go;
+      }
+    });
+  }
+  syncOpencodePlanFrom(settingsOpencodePlanEl, settingsOpencodeClientPlanEl);
+  syncOpencodePlanFrom(settingsOpencodeClientPlanEl, settingsOpencodePlanEl);
+
+  function syncOpencodeKeyFrom(sourceEl, targetEl) {
+    if (!sourceEl || !targetEl) return;
+    sourceEl.addEventListener("input", () => {
+      if (targetEl.value !== sourceEl.value) targetEl.value = sourceEl.value;
+    });
+  }
+  syncOpencodeKeyFrom(settingsOpencodeKeyEl, settingsOpencodeClientKeyEl);
+  syncOpencodeKeyFrom(settingsOpencodeClientKeyEl, settingsOpencodeKeyEl);
+
+  settingsOpenOpencodeBackendBtn?.addEventListener("click", () => {
+    selectSection("backends");
+    selectBackend("opencode");
+    settingsOpencodeUrlEl?.focus();
+  });
+
+  async function testAndSaveOpencode(btn, resultEl) {
     // opencode.ai is configured by the key alone, so testing is configuring:
     // persist what the admin typed (the backend stores it encrypted) and then
     // verify against the live model list. Without this, a successful test left
     // the key unsaved and every picker silently stayed Console-empty.
-    const btn = settingsTestOpencodeBtn;
     btn.disabled = true;
-    settingsTestOpencodeResultEl.textContent = "Saving plan and key…";
-    settingsTestOpencodeResultEl.className = "hint settings-test-result";
+    resultEl.textContent = "Saving plan and key…";
+    resultEl.className = "hint settings-test-result";
+    const plan = settingsOpencodePlanEl.value;
+    const apiKey = settingsOpencodeKeyEl.value.trim();
     try {
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           opencode_api_base_url: settingsOpencodeUrlEl.value.trim(),
-          opencode_api_plan: settingsOpencodePlanEl.value,
-          opencode_api_key: settingsOpencodeKeyEl.value.trim(),
+          opencode_api_plan: plan,
+          opencode_api_key: apiKey,
         }),
       });
       if (!res.ok) {
         const fail = await res.json().catch(() => ({}));
         throw new Error(fail.error || `Saving failed (${res.status})`);
       }
+      if (apiKey) updateOpencodeStatus(true, plan);
     } catch (err) {
-      settingsTestOpencodeResultEl.textContent = err.message;
-      settingsTestOpencodeResultEl.className = "hint settings-test-result test-result-fail";
+      resultEl.textContent = err.message;
+      resultEl.className = "hint settings-test-result test-result-fail";
       btn.disabled = false;
       return;
     }
     try {
-      await runTest(btn, settingsTestOpencodeResultEl, "opencode", {
+      await runTest(btn, resultEl, "opencode", {
         base_url: opencodeOverrideToSend(),
-        plan: settingsOpencodePlanEl.value,
-        api_key: settingsOpencodeKeyEl.value.trim(),
+        plan,
+        api_key: apiKey,
       });
     } finally {
       btn.disabled = false;
     }
+  }
+
+  settingsTestOpencodeBtn.addEventListener("click", () =>
+    testAndSaveOpencode(settingsTestOpencodeBtn, settingsTestOpencodeResultEl)
+  );
+  settingsOpencodeClientTestBtn?.addEventListener("click", () =>
+    testAndSaveOpencode(settingsOpencodeClientTestBtn, settingsOpencodeClientResultEl)
+  );
+  function updateHfStatus(data) {
+    if (!settingsHfStatusEl) return;
+    if (data && data.huggingface_token_configured) {
+      const who = data.huggingface_username ? ` as @${data.huggingface_username}` : "";
+      const hint = data.huggingface_token_hint ? ` (${data.huggingface_token_hint})` : "";
+      settingsHfStatusEl.textContent = `Stored token active${who}${hint}. Encrypted in PostgreSQL.`;
+      settingsHfStatusEl.className = "hint settings-test-result test-result-ok";
+    } else {
+      settingsHfStatusEl.textContent = "No Hugging Face token stored — public models only (gated/private repos require a token).";
+      settingsHfStatusEl.className = "hint";
+    }
+    if (settingsHfTokenEl) settingsHfTokenEl.value = "";
+  }
+
+  settingsTestHfBtn?.addEventListener("click", async () => {
+    const token = (settingsHfTokenEl?.value || "").trim();
+    settingsTestHfBtn.disabled = true;
+    settingsTestHfResultEl.textContent = token ? "Saving and verifying Hugging Face token…" : "Verifying stored Hugging Face token…";
+    settingsTestHfResultEl.className = "hint settings-test-result";
+    try {
+      const res = await fetch("/api/settings/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: "huggingface", token }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      settingsTestHfResultEl.textContent = data.message || (data.ok ? "Verified." : "Verification failed.");
+      settingsTestHfResultEl.className = `hint settings-test-result ${data.ok ? "test-result-ok" : "test-result-fail"}`;
+      updateHfStatus({
+        huggingface_token_configured: data.configured,
+        huggingface_token_hint: data.token_hint,
+        huggingface_username: data.username,
+      });
+    } catch (err) {
+      settingsTestHfResultEl.textContent = `Error: ${err.message}`;
+      settingsTestHfResultEl.className = "hint settings-test-result test-result-fail";
+    } finally {
+      settingsTestHfBtn.disabled = false;
+    }
   });
-  opencodeClearKeyBtn.addEventListener("click", async () => {
-    opencodeClearKeyBtn.disabled = true;
+
+  hfClearTokenBtn?.addEventListener("click", async () => {
+    hfClearTokenBtn.disabled = true;
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ huggingface_token_clear: true }),
+      });
+      if (!res.ok) {
+        const fail = await res.json().catch(() => ({}));
+        throw new Error(fail.error || `Removal failed (${res.status})`);
+      }
+      const data = await res.json();
+      updateHfStatus(data);
+      settingsTestHfResultEl.textContent = "Stored Hugging Face token removed from the database.";
+      settingsTestHfResultEl.className = "hint settings-test-result";
+    } catch (err) {
+      settingsTestHfResultEl.textContent = err.message;
+      settingsTestHfResultEl.className = "hint settings-test-result test-result-fail";
+    } finally {
+      hfClearTokenBtn.disabled = false;
+    }
+  });
+
+  async function clearOpencodeKey(btn, resultEl) {
+    btn.disabled = true;
     try {
       const res = await fetch("/api/settings", {
         method: "POST",
@@ -727,15 +859,24 @@
         throw new Error(fail.error || `Removal failed (${res.status})`);
       }
       settingsOpencodeKeyEl.value = "";
-      settingsTestOpencodeResultEl.textContent = "Stored opencode.ai key removed; opencode.ai models disappear immediately.";
-      settingsTestOpencodeResultEl.className = "hint settings-test-result";
+      if (settingsOpencodeClientKeyEl) settingsOpencodeClientKeyEl.value = "";
+      updateOpencodeStatus(false, settingsOpencodePlanEl.value);
+      resultEl.textContent = "Stored opencode.ai key removed; opencode.ai models disappear immediately.";
+      resultEl.className = "hint settings-test-result";
     } catch (err) {
-      settingsTestOpencodeResultEl.textContent = err.message;
-      settingsTestOpencodeResultEl.className = "hint settings-test-result test-result-fail";
+      resultEl.textContent = err.message;
+      resultEl.className = "hint settings-test-result test-result-fail";
     } finally {
-      opencodeClearKeyBtn.disabled = false;
+      btn.disabled = false;
     }
-  });
+  }
+
+  opencodeClearKeyBtn.addEventListener("click", () =>
+    clearOpencodeKey(opencodeClearKeyBtn, settingsTestOpencodeResultEl)
+  );
+  settingsOpencodeClientClearBtn?.addEventListener("click", () =>
+    clearOpencodeKey(settingsOpencodeClientClearBtn, settingsOpencodeClientResultEl)
+  );
   settingsTestKoboldBtn.addEventListener("click", () =>
     runTest(settingsTestKoboldBtn, settingsTestKoboldResultEl, "kobold", {
       base_url: settingsKoboldUrlEl.value.trim(),

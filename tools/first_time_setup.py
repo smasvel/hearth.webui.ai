@@ -113,6 +113,7 @@ def initialize_application_storage():
     model_metadata_store.import_test_runs(database.DATA_DIR / 'model-test-runs')
     model_metadata_store.migrate_registry_file('kobold', Path.home() / '.config/koboldcpp/models.json')
     model_metadata_store.migrate_registry_file('vllm', Path.home() / '.config/vllm/models.json')
+    model_metadata_store.backfill_model_display_names()
     # Persist the Flask signing key before deleting any legacy file copy. New installs
     # generate it here; direct app starts retain the same idempotent startup fallback.
     env_path = ROOT / '.env'

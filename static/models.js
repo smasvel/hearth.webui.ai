@@ -99,6 +99,7 @@
   const GROUPS = [
     { key: "lmstudio", label: "LM Studio" },
     { key: "lemonade", label: "Ryzen AI (NPU)" },
+    { key: "llamacpp", label: "llama.cpp" },
     { key: "vllm", label: "vLLM" },
 
     { key: "opencode", label: "opencode.ai (remote)" },
@@ -170,7 +171,7 @@
     let loadedHtml = "";
     if (loaded.length) {
       loadedHtml = `<div class="model-loaded-now"><span class="hint">Loaded now:</span> ` +
-        loaded.map((m) => `<span class="model-loaded-pill" title="${esc(m.backend)}">${esc(m.id)} <span class="hint">· ${esc(LABEL[m.backend] || m.backend)}</span></span>`).join(" ") +
+        loaded.map((m) => `<span class="model-loaded-pill" title="${esc(m.id)}">${esc(m.display_label || `${m.short_name || m.id} - ${LABEL[m.backend] || m.backend}`)}</span>`).join(" ") +
         `</div>`;
     }
     summaryEl.innerHTML =
@@ -189,8 +190,9 @@
     const externallyManaged = m.externally_managed === true;
     const isBusy = m.id === busyModelId || m.download_state === "downloading";
     const size = fmtSize(m.size_gb);
+    const partsLabel = m.part_count && m.part_count > 1 ? `${m.part_count} file parts` : "";
     const backendLabel = loaded && m.backend !== "opencode" ? LABEL[m.backend] || m.backend : "";
-    const metaParts = [backendLabel, m.publisher, m.quantization, m.type, size].filter(Boolean);
+    const metaParts = [backendLabel, m.publisher, m.quantization, m.type, partsLabel, size].filter(Boolean);
     const meta = metaParts.map(esc).join(" · ");
     const c = document.createElement("div");
     c.className = "model-card2" + (loaded ? " loaded" : "") + (isBusy ? " busy" : "");

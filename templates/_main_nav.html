@@ -1,0 +1,24 @@
+{% set _ep = request.endpoint or '' %}
+{% set _is_agents = _ep in ('agents_page', 'agents_new_page', 'agents_schedules_page', 'agents_skills_page', 'agent_task_page') %}
+<div class="main-nav-wrap">
+  <nav class="console-tabs main-nav-tabs" aria-label="Main navigation">
+    <a class="console-tab{{ ' active' if _ep == 'index' else '' }}" href="{{ url_for('index') }}"{% if _ep == 'index' %} aria-current="page"{% endif %}>Chat</a>
+    {% if agentic_workflow_enabled %}
+    <a class="console-tab{{ ' active' if _is_agents else '' }}" href="{{ url_for('agents_page') }}"{% if _is_agents %} aria-current="page"{% endif %}>Agents</a>
+    {% endif %}
+    {% if is_admin %}
+    <a class="console-tab{{ ' active' if _ep == 'models_page' else '' }}" href="{{ url_for('models_page') }}"{% if _ep == 'models_page' %} aria-current="page"{% endif %}>Models</a>
+    <a class="console-tab{{ ' active' if _ep == 'model_tests_page' else '' }}" href="{{ url_for('model_tests_page') }}"{% if _ep == 'model_tests_page' %} aria-current="page"{% endif %}>Model tests</a>
+    <a class="console-tab{{ ' active' if _ep == 'downloads_page' else '' }}" href="{{ url_for('downloads_page') }}"{% if _ep == 'downloads_page' %} aria-current="page"{% endif %}>Downloads</a>
+    <a class="console-tab{{ ' active' if _ep == 'flm_converter_page' else '' }}" href="{{ url_for('flm_converter_page') }}"{% if _ep == 'flm_converter_page' %} aria-current="page"{% endif %}>Converter</a>
+    <a class="console-tab{{ ' active' if _ep == 'browse_history_page' else '' }}" href="{{ url_for('browse_history_page') }}"{% if _ep == 'browse_history_page' %} aria-current="page"{% endif %}>History</a>
+    <a class="console-tab{{ ' active' if _ep == 'metrics_page' else '' }}" href="{{ url_for('metrics_page') }}"{% if _ep == 'metrics_page' %} aria-current="page"{% endif %}>Metrics</a>
+    <a class="console-tab{{ ' active' if _ep == 'live_logs_page' else '' }}" href="{{ url_for('live_logs_page') }}"{% if _ep == 'live_logs_page' %} aria-current="page"{% endif %}>Live logs</a>
+    <a class="console-tab{{ ' active' if _ep == 'quizzes_page' else '' }}" href="{{ url_for('quizzes_page') }}"{% if _ep == 'quizzes_page' %} aria-current="page"{% endif %}>Quizzes</a>
+    <a class="console-tab{{ ' active' if _ep == 'users_page' else '' }}" href="{{ url_for('users_page') }}"{% if _ep == 'users_page' %} aria-current="page"{% endif %}>Users</a>
+    <a class="console-tab{{ ' active' if _ep == 'settings_page' else '' }}" href="{{ url_for('settings_page') }}"{% if _ep == 'settings_page' %} aria-current="page"{% endif %}>Settings</a>
+    {% endif %}
+    <a class="console-tab{{ ' active' if _ep == 'dmv_page' else '' }}" href="{{ url_for('dmv_page') }}"{% if _ep == 'dmv_page' %} aria-current="page"{% endif %}>DMV</a>
+  </nav>
+</div>
+<script src="{{ asset('nav_tabs.js') }}" defer></script>

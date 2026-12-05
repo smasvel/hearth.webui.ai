@@ -10,6 +10,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 from hearth.backends import flm_context
+from hearth.core import model_names
 
 AGENT = 'hearth-worker'
 SYSTEM = '''You are Hearth's persistent project agent. Work toward the assigned goal until
@@ -92,16 +93,24 @@ class OpenCode:
         return response.json() if response.content else {}
 
     def models(self):
-        local = {'fastflowlm', 'lemonade', 'lmstudio', 'vllm', 'kobold', 'q38rocm', 'opencode'}
+        local = {'fastflowlm', 'lemonade', 'lmstudio', 'vllm', 'kobold', 'q38rocm', 'llamacpp', 'opencode'}
         models = []
         for x in self.call('GET', '/api/model')['data']:
             if x.get('providerID') not in local:
                 continue
-            context = flm_context.context_limit(x['id']) if x['providerID'] == 'fastflowlm' else (x.get('limit') or {}).get('context')
+            be = x['providerID']
+            mid = x['id']
+            raw_name = x.get('name', mid)
+            context = flm_context.context_limit(mid) if be == 'fastflowlm' else (x.get('limit') or {}).get('context')
             usable = not isinstance(context, int) or context >= 16384
-            models.append({'providerID': x['providerID'], 'id': x['id'], 'name': x.get('name', x['id']),
+            short = model_names.short_model_name(mid, raw_name=raw_name, backend=be)
+            label = model_names.dropdown_label(mid, be, raw_name=raw_name)
+            models.append({
+                'providerID': be, 'id': mid,
+                'name': label, 'short_name': short, 'display_label': label,
                 'context': context, 'usable': usable,
-                'reason': '' if usable else 'This OpenCode worker needs at least 16K context; this model has '+str(context)+'.'})
+                'reason': '' if usable else 'This OpenCode worker needs at least 16K context; this model has '+str(context)+'.',
+            })
         return models
 
 

@@ -31,7 +31,8 @@ from urllib.parse import urlsplit
 
 import psutil
 import requests
-from hearth.backends import backend_broker_client
+from hearth.backends import backend_broker_client, gguf_shards
+from hearth.integrations import hf_auth
 from hearth.models import model_test_profiles
 from hearth.storage import model_metadata_store
 
@@ -144,14 +145,12 @@ def _save_registry(reg: dict) -> None:
 
 
 def _id_for_path(gguf_path: str) -> str:
-    base = os.path.basename(gguf_path)
-    if base.lower().endswith(".gguf"):
-        base = base[:-5]
+    base = gguf_shards.strip_shard_suffix(os.path.basename(gguf_path))
     return f"{_ID_PREFIX}{base}"
 
 
 def _register(gguf_path: str) -> str:
-    """Add a GGUF file to the registry, returning its model id."""
+    """Add a GGUF file (or multi-part shard set) to the registry as a single model id."""
     reg = _load_registry()
     model_id = _id_for_path(gguf_path)
     reg[model_id] = {"path": gguf_path, "size_gb": _file_size_gb(gguf_path)}
@@ -161,6 +160,9 @@ def _register(gguf_path: str) -> str:
 
 def _file_size_gb(path: str) -> float | None:
     try:
+        total = sum(p.stat().st_size for p in gguf_shards.local_shard_group(Path(path)) if p.is_file())
+        if total:
+            return round(total / 1e9, 2)
         return round(os.path.getsize(path) / 1e9, 2)
     except OSError:
         return None
@@ -266,33 +268,42 @@ def list_models() -> list[dict]:
     identically. Fail-soft: a stopped service just yields nothing loaded."""
     reg = _load_registry()
     served_id = current_served_model()
+    served_canonical = gguf_shards.strip_shard_suffix(served_id) if served_id else None
     # Make sure whatever's currently served is represented even if not yet registered
     # (e.g. the model the service booted with before this app ever wrote the registry) —
     # and PERSIST it, so a later load/delete can resolve its GGUF path.
-    if served_id and served_id not in reg:
+    if served_canonical and served_canonical not in reg and served_id not in reg:
         env_path = _read_env_path()
-        reg[served_id] = {"path": env_path, "size_gb": _file_size_gb(env_path) if env_path else None}
+        reg[served_canonical] = {"path": env_path, "size_gb": _file_size_gb(env_path) if env_path else None}
         if env_path:
             _save_registry(reg)
     models = []
     for model_id, meta in reg.items():
         path = meta.get("path")
-        saved = model_metadata_store.get_model_configured_context("kobold", model_id)
+        canonical_id = gguf_shards.strip_shard_suffix(model_id)
+        is_loaded = bool(served_id and (model_id == served_id or canonical_id == served_canonical))
+        saved = model_metadata_store.get_model_configured_context("kobold", canonical_id)
         active_context = (_read_env_context() if path and _read_env_path()
                           and os.path.realpath(path) == os.path.realpath(_read_env_path()) else None)
-        models.append({
-            "id": model_id,
+        group = gguf_shards.local_shard_group(Path(path)) if path else []
+        part_count = max(len(group), gguf_shards.local_shard_count(Path(path))) if path else 1
+        entry = {
+            "id": canonical_id,
             "publisher": "koboldcpp",
             "type": "llm",
-            "state": "loaded" if model_id == served_id else "not-loaded",
-            "size_gb": meta.get("size_gb"),
+            "state": "loaded" if is_loaded else "not-loaded",
+            "size_gb": _file_size_gb(path) if path and part_count > 1 else meta.get("size_gb"),
+            "part_count": part_count,
             "configured_context_length": saved or active_context,
             "max_context_length": _gguf_max_context(path),
             # Real --contextsize of the running unit, only for the served model (koboldcpp
             # serves one at a time) — see _read_env_context.
-            "loaded_context_length": _read_env_context() if model_id == served_id else None,
-        })
-    return models
+            "loaded_context_length": _read_env_context() if is_loaded else None,
+        }
+        if part_count > 1:
+            entry["part_files"] = [p.name for p in group]
+        models.append(entry)
+    return gguf_shards.collapse_split_model_entries(models)
 
 
 def _read_env_path() -> str | None:
@@ -536,19 +547,40 @@ def download_model(query: str):
     Picks the smallest GGUF matching the quant hint, or the smallest overall."""
     from huggingface_hub import HfApi, hf_hub_download
 
-    repo, _, quant = query.partition(":")
+    raw_query = (query or "").strip()
+    if raw_query.startswith(("http://", "https://")):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(raw_query)
+        if parsed.netloc.lower() in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2:
+                raw_query = f"{parts[0]}/{parts[1]}"
+
+    repo, _, quant = raw_query.partition(":")
     repo = repo.strip()
     quant = quant.strip().lower()
     if not repo:
         raise KoboldError("A Hugging Face GGUF repo id is required.")
 
-    api = HfApi()
+    hf_token = hf_auth.get_token()
+    api = HfApi(token=hf_token)
     try:
-        files = [f for f in api.list_repo_files(repo) if f.lower().endswith(".gguf")]
+        all_gguf = [
+            f for f in api.list_repo_files(repo, token=hf_token)
+            if f.lower().endswith(".gguf") and "mmproj" not in f.lower()
+        ]
     except Exception as exc:
+        msg = str(exc)
+        if "401" in msg or "403" in msg or "gated" in msg.lower():
+            raise KoboldError(
+                f"Hugging Face denied access to '{repo}'. Add or verify your Hugging Face token "
+                "in Settings → Backends → Hugging Face and accept the model license on huggingface.co."
+            ) from exc
         raise KoboldError(f"Couldn't list '{repo}': {exc}") from exc
-    if not files:
+    if not all_gguf:
         raise KoboldError(f"No .gguf files found in '{repo}'.")
+
+    files = [f for f in all_gguf if not gguf_shards.is_secondary_shard(f)] or all_gguf
     candidates = [f for f in files if quant in f.lower()] if quant else files
     if not candidates:
         raise KoboldError(f"No GGUF matching quant '{quant}' in '{repo}'. Available: {', '.join(sorted(files))[:300]}")
@@ -561,33 +593,125 @@ def download_model(query: str):
                 break
     target = sorted(candidates, key=len)[0]
 
-    yield {"file": target, "file_index": 1, "total_files": 1, "percent": 0}
-    try:
-        local_path = hf_hub_download(repo_id=repo, filename=target)
-    except Exception as exc:
-        raise KoboldError(f"Download of '{repo}/{target}' failed: {exc}") from exc
+    # If target is part of a split shard set, download every shard so KoboldCPP can load it.
+    targets = gguf_shards.expand_shard_paths(target)
+    model_name = gguf_shards.strip_shard_suffix(Path(target).name)
+    part_names = [Path(f).name for f in targets]
+
+    expected_sizes: dict[str, int] = {}
+    if len(targets) > 1:
+        tree_url = f"https://huggingface.co/api/models/{repo}/tree/main"
+        try:
+            tree_resp = requests.get(
+                tree_url,
+                params={"recursive": "true"},
+                headers=hf_auth.auth_headers(url=tree_url),
+                timeout=8,
+            )
+            tree_resp.raise_for_status()
+            wanted = set(targets)
+            for item in tree_resp.json():
+                if item.get("type") == "file" and item.get("path") in wanted:
+                    sz = int(item.get("size") or (item.get("lfs") or {}).get("size") or 0)
+                    if sz > 0:
+                        expected_sizes[item["path"]] = sz
+        except (requests.RequestException, ValueError, TypeError):
+            expected_sizes = {}
+
+    total_files = len(targets)
+    known_total_bytes = sum(expected_sizes.get(f, 0) for f in targets) if len(expected_sizes) == total_files else 0
+    completed_bytes = 0
+    local_path = None
+    for idx, fname in enumerate(targets, start=1):
+        base_pct = (
+            round(completed_bytes * 100.0 / known_total_bytes, 1)
+            if known_total_bytes > 0
+            else round((idx - 1) * 100.0 / total_files, 1)
+        )
+        yield {
+            "model_name": model_name,
+            "part_files": part_names,
+            "file": Path(fname).name,
+            "file_index": idx,
+            "total_files": total_files,
+            "file_percent": 0.0,
+            "percent": base_pct,
+            "bytes_downloaded": completed_bytes,
+            "bytes_total": known_total_bytes,
+        }
+        try:
+            downloaded = hf_hub_download(repo_id=repo, filename=fname, token=hf_token)
+        except Exception as exc:
+            msg = str(exc)
+            if "401" in msg or "403" in msg or "gated" in msg.lower():
+                raise KoboldError(
+                    f"Hugging Face denied access to '{repo}/{fname}'. Add or verify your Hugging Face token "
+                    "in Settings → Backends → Hugging Face and accept the model license on huggingface.co."
+                ) from exc
+            raise KoboldError(f"Download of '{repo}/{fname}' failed: {exc}") from exc
+        part_size = 0
+        try:
+            part_size = os.path.getsize(downloaded)
+        except OSError:
+            part_size = expected_sizes.get(fname, 0)
+        completed_bytes += part_size
+        if idx == 1:
+            local_path = downloaded
+        after_pct = (
+            round(min(100.0, completed_bytes * 100.0 / max(known_total_bytes, completed_bytes)), 1)
+            if known_total_bytes > 0
+            else round(idx * 100.0 / total_files, 1)
+        )
+        yield {
+            "model_name": model_name,
+            "part_files": part_names,
+            "file": Path(fname).name,
+            "file_index": idx,
+            "total_files": total_files,
+            "file_percent": 100.0,
+            "percent": after_pct,
+            "bytes_downloaded": completed_bytes,
+            "bytes_total": known_total_bytes or (completed_bytes if idx == total_files else 0),
+        }
     _register(local_path)
-    yield {"file": target, "file_index": 1, "total_files": 1, "percent": 100, "path": local_path}
+    yield {
+        "model_name": model_name,
+        "part_files": part_names,
+        "file": Path(target).name,
+        "file_index": total_files,
+        "total_files": total_files,
+        "file_percent": 100.0,
+        "percent": 100,
+        "bytes_downloaded": completed_bytes,
+        "bytes_total": completed_bytes,
+        "path": local_path,
+    }
 
 
 def delete_model(model_id: str) -> None:
-    """Remove a GGUF from disk and the registry. If it's the currently-served model, stop
-    the service first so we're not deleting a file out from under a running process."""
+    """Remove a GGUF (and all split shard parts) from disk and the registry. If it's the
+    currently-served model, stop the service first so we're not deleting a file out from
+    under a running process."""
     reg = _load_registry()
-    meta = reg.get(model_id)
+    canonical_id = gguf_shards.strip_shard_suffix(model_id)
+    key = model_id if model_id in reg else canonical_id
+    meta = reg.get(key)
     path = meta.get("path") if meta else None
-    if current_served_model() == model_id:
+    served = current_served_model()
+    if served and (served == model_id or gguf_shards.strip_shard_suffix(served) == canonical_id):
         try:
             _systemctl("stop")
         except KoboldError:
             pass
     if path and os.path.exists(path):
         try:
-            os.remove(path)
+            for target in gguf_shards.local_shard_group(Path(path)):
+                if target.exists():
+                    target.unlink()
         except OSError as exc:
             raise KoboldError(f"Couldn't delete GGUF file: {exc}") from exc
-    if model_id in reg:
-        del reg[model_id]
+    if key in reg:
+        del reg[key]
         _save_registry(reg)
 
 

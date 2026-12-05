@@ -54,6 +54,10 @@ class LlamaCppClientTests(unittest.TestCase):
         with self.assertRaises(llamacpp.LlamaCppError):
             next(llamacpp.download_model("owner/repo"))
 
+    def test_systemd_unit_defaults_to_single_parallel_slot(self):
+        unit = Path("deploy/systemd/llamacpp.service").read_text(encoding="utf-8")
+        self.assertIn('--parallel "${LLAMACPP_PARALLEL:-1}"', unit)
+
 
 if __name__ == "__main__":
     unittest.main()

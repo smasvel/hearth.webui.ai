@@ -3,20 +3,9 @@
 <meta name="csrf-token" content="{{ csrf_token }}" /><script src="{{ asset('csrf.js') }}"></script>
 <title>Agents — Hearth</title><link rel="stylesheet" href="{{ asset('style.css') }}" /></head>
 <body class="agents-page"><div class="app"><main class="chat"><header class="chat-header">
-<a class="icon-btn text-icon-btn" href="{{ url_for('index') }}">← Chat</a>
-<nav class="console-tabs">
-  <a class="console-tab active" href="{{ url_for('agents_page') }}">Agents</a>
-  <a class="console-tab" href="{{ url_for('models_page') }}">Models</a>
-  <a class="console-tab" href="{{ url_for('model_tests_page') }}">Model tests</a>
-  <a class="console-tab" href="{{ url_for('downloads_page') }}">Downloads</a>
-  <a class="console-tab" href="{{ url_for('flm_converter_page') }}">Converter</a>
-  <a class="console-tab" href="{{ url_for('browse_history_page') }}">History</a>
-  <a class="console-tab" href="{{ url_for('metrics_page') }}">Metrics</a>
-  <a class="console-tab" href="{{ url_for('live_logs_page') }}">Live logs</a>
-  <a class="console-tab" href="{{ url_for('users_page') }}">Users</a>
-  <a class="console-tab" href="{{ url_for('settings_page') }}">Settings</a>
-</nav>
-<span class="hint" style="margin-left:auto">{{ username }}</span></header>
+{% include '_main_nav.html' %}
+{% include '_system_stats.html' %}
+<div class="chat-header-actions" style="margin-left:auto;"><span class="hint">{{ username }}</span><form method="post" action="{{ url_for('logout') }}" class="logout-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}" /><button type="submit" class="logout-button hint">Sign out</button></form></div></header>
 <div class="console-body agent-app" data-page="{{ page }}" data-task-id="{{ initial_task_id }}">
 <nav class="agent-nav" aria-label="Agent pages"><a class="agent-nav-link {{ 'active' if page == 'list' else '' }}" href="{{ url_for('agents_page') }}"><span>◷</span>Assignments</a><a class="agent-nav-link {{ 'active' if page == 'new' else '' }}" href="{{ url_for('agents_new_page') }}"><span>＋</span>New agent</a><a class="agent-nav-link {{ 'active' if page == 'skills' else '' }}" href="{{ url_for('agents_skills_page') }}"><span>◈</span>Skills</a><a class="agent-nav-link {{ 'active' if page == 'schedules' else '' }}" href="{{ url_for('agents_schedules_page') }}"><span>↻</span>Schedules</a></nav>
 {% if page == 'list' %}<header class="agent-page-heading"><div><p class="agent-eyebrow">MY AGENTS</p><h1>What are you working on?</h1><p class="hint">Your agents keep working and report back here.</p></div><a class="panel-btn agent-primary-link" href="{{ url_for('agents_new_page') }}">＋ Start a task</a></header>
@@ -132,4 +121,4 @@
 <form id="agent-steer" class="agent-form"><label>Additional instructions<textarea id="agent-steering" class="panel-input" rows="2" maxlength="10000" required></textarea></label><button class="panel-btn" type="submit" id="agent-send-instructions">Send instructions</button></form><div id="agent-prompts"></div>
 <div id="agent-private-activity"><div class="agent-latest-heading"><h2>Activity in the agent container</h2><span id="agent-live-indicator" class="agent-live-indicator" hidden><i></i> Live updates</span><time id="agent-latest-time" class="hint"></time></div><div id="agent-activity-feed" class="agent-activity-feed" aria-live="polite"></div><h3>Conversation and tool logs</h3><div id="agent-messages" class="agent-output agent-conversation" aria-live="polite"></div>
 <details><summary>Full activity</summary><pre id="agent-activity" class="agent-output"></pre></details></div></section>{% endif %}
-<p id="agent-network" role="status"></p></div></main></div><script src="{{ asset('agents.js') }}"></script><script src="{{ asset('model_select_search.js') }}"></script></body></html>
+<p id="agent-network" role="status"></p></div></main></div>{% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}<script src="{{ asset('agents.js') }}"></script><script src="{{ asset('model_select_search.js') }}"></script></body></html>

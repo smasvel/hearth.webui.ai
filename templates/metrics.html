@@ -12,19 +12,8 @@
   <div class="app">
     <main class="chat">
       <header class="chat-header">
-        <a href="{{ url_for('index') }}" class="icon-btn text-icon-btn" title="Back to chat">&larr; Chat</a>
-        <nav class="console-tabs">
-          {% if agentic_workflow_enabled %}<a class="console-tab" href="{{ url_for('agents_page') }}">Agents</a>{% endif %}
-          <a class="console-tab" href="{{ url_for('models_page') }}">Models</a>
-          <a class="console-tab" href="{{ url_for('model_tests_page') }}">Model tests</a>
-          <a class="console-tab" href="{{ url_for('downloads_page') }}">Downloads</a>
-          <a class="console-tab" href="{{ url_for('flm_converter_page') }}">Converter</a>
-          <a class="console-tab" href="{{ url_for('browse_history_page') }}">History</a>
-          <a class="console-tab active" href="{{ url_for('metrics_page') }}">Metrics</a>
-          <a class="console-tab" href="{{ url_for('live_logs_page') }}">Live logs</a>
-          <a class="console-tab" href="{{ url_for('users_page') }}">Users</a>
-          <a class="console-tab" href="{{ url_for('settings_page') }}">Settings</a>
-        </nav>
+        {% include '_main_nav.html' %}
+        {% include '_system_stats.html' %}
         <div class="chat-header-actions" style="margin-left:auto;">
           <select id="range" class="panel-input" style="width:auto;">
             <option value="1">Last hour</option>
@@ -170,6 +159,7 @@
     <button id="metrics-scroll-top" type="button" title="Scroll to top" aria-label="Scroll to top">↑</button>
     <button id="metrics-scroll-bottom" type="button" title="Scroll to bottom" aria-label="Scroll to bottom">↓</button>
   </nav>
+  {% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}
   <script src="{{ asset('metrics.js') }}"></script>
 </body>
 </html>

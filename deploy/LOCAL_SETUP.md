@@ -50,7 +50,7 @@ LM Studio and KoboldCPP have working GPU inference; FastFlowLM has working NPU
 inference with its system service's unlimited memory-lock allowance.
 
 Enabled user services: `ai-webui`, `lmstudio`,
-`lemonade-guard-shim`, `lmstudio-shim`, and `flm-tool-shim`. User lingering is enabled.
+`lemonade-guard-shim`, `lmstudio-shim`, `llamacpp-shim`, and `flm-tool-shim`. User lingering is enabled.
 Lemonade runs in the `lemonade-server` Docker container. `kobold`, `vllm` and the
 system `flm` service start when selected, rather than loading all chat models
 at once. The final selected default is `lmstudio/qwen/qwen3.5-4b` with a

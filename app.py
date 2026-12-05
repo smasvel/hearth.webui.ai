@@ -23,6 +23,9 @@ from urllib.parse import unquote, urlsplit
 
 import psutil
 import requests
+from hearth.core import host_profile
+from hearth.integrations import hf_auth
+from hearth.integrations import hf_search
 from hearth.integrations import public_model_catalog
 from dotenv import dotenv_values, load_dotenv, unset_key
 from flask import Flask, Response, copy_current_request_context, g, jsonify, redirect, render_template, request, send_file, send_from_directory, session, stream_with_context, url_for
@@ -42,6 +45,7 @@ from hearth.compat import question_tool_compat
 from hearth.backends import flm_context
 from hearth.content import dmv_questions
 from hearth.core import help_data
+from hearth.core import model_names
 from hearth.storage import metrics_store
 from hearth.core import live_requests
 from hearth.core import caddy_metrics
@@ -49,6 +53,7 @@ from hearth.content import quiz_content
 from hearth.core import session_cookie
 from hearth.storage import quiz_store
 from hearth.backends import flm_conversion
+from hearth.backends import gguf_shards
 from hearth.backends import media_intent
 from hearth.backends import video_generation
 from hearth.backends import lemonade_client as lemonade
@@ -387,7 +392,7 @@ def _asset_helper():
     return {
         "asset": asset,
         "csrf_token": _login_csrf_token(),
-        "is_admin": session.get("role") == "admin",
+        "is_admin": bool(session.get("logged_in")) and session.get("role") == "admin",
         "agentic_workflow_enabled": session.get("agentic_workflow_enabled", False),
     }
 
@@ -1537,7 +1542,7 @@ def index():
     return render_template(
         "index.html",
         username=session.get("username"),
-        is_admin=session.get("role") == "admin",
+        is_admin=bool(session.get("logged_in")) and session.get("role") == "admin",
         help=help_data.build(app_port=APP_PORT),
         chat_model=users_store.get_chat_model(session["user_id"]),
     )
@@ -1843,7 +1848,12 @@ def api_restart_hearth():
 @app.get("/downloads")
 @admin_required
 def downloads_page():
-    return render_template("downloads.html", username=session.get("username"))
+    return render_template(
+        "downloads.html",
+        username=session.get("username"),
+        host_profile=host_profile.detect_host_profile().to_dict(),
+        hf_auth=hf_auth.status_summary(),
+    )
 
 
 @app.get("/flm-converter")
@@ -2593,7 +2603,7 @@ def api_list_models():
                'vllm': vllm, 'kobold': kobold}
     local_backends = {name for name, client in clients.items()
                       if urlsplit(client.base_url()).hostname in ('localhost', '127.0.0.1', '::1')}
-    annotated = model_resource_warnings.annotate(models, local_backends)
+    annotated = model_resource_warnings.annotate(gguf_shards.collapse_split_model_entries(models), local_backends)
     try:
         successful_loads = model_metadata_store.successful_model_loads()
     except Exception:
@@ -2615,6 +2625,30 @@ def api_list_models():
             status = _model_load_status.get(key)
             if status:
                 model["load_status"] = dict(status)
+    # Attach canonical short model names and "<short model name> - <backend>" dropdown labels,
+    # keeping PostgreSQL's model_display_names table synchronized.
+    db_names = model_metadata_store.get_model_display_names()
+    to_persist = []
+    for model in annotated:
+        be = model.get("backend") or ""
+        mid = str(model.get("id") or "")
+        raw_name = model.get("name")
+        short = model_names.short_model_name(mid, raw_name=raw_name, backend=be)
+        label = model_names.dropdown_label(mid, be, raw_name=raw_name)
+        cached = db_names.get((be, mid.casefold()))
+        if not cached or cached.get("short_name") != short or cached.get("display_label") != label:
+            to_persist.append((be, mid, raw_name))
+        model["short_name"] = short
+        model["display_label"] = label
+        if not isinstance(model.get("supports_tool_calling"), bool):
+            detected_tools = hf_search.detect_tool_calling(model)
+            if detected_tools is not None:
+                model["supports_tool_calling"] = detected_tools
+    if to_persist:
+        try:
+            model_metadata_store.upsert_model_display_names(to_persist)
+        except Exception:
+            pass
     return jsonify({"models": annotated})
 
 
@@ -3082,11 +3116,27 @@ def api_agent_models():
         # is actually loaded so the picker can choose the loaded coding model rather
         # than stopping at the first unrelated loaded model.
         loaded = [m for m in inventory if m.get('state') == 'loaded' or m.get('loaded_instances')]
+        to_persist = []
         for model in configured:
+            be = model.get('providerID') or ''
+            mid = str(model.get('id') or '')
+            raw_name = model.get('short_name') or model.get('name')
+            short = model_names.short_model_name(mid, raw_name=raw_name, backend=be)
+            label = model_names.dropdown_label(mid, be, raw_name=raw_name)
+            model['short_name'] = short
+            model['display_label'] = label
+            model['name'] = label
+            if be and mid:
+                to_persist.append((be, mid, raw_name))
             if any(model.get('id') == entry.get('id') and
                    (not entry.get('backend') or model.get('providerID') == entry.get('backend'))
                    for entry in loaded):
                 model['loaded'] = True
+        if to_persist:
+            try:
+                model_metadata_store.upsert_model_display_names(to_persist)
+            except Exception:
+                pass
         return jsonify({'models': configured})
     except Exception as exc:
         return jsonify({'error': str(exc)}), 503
@@ -4061,8 +4111,22 @@ def api_agent_skills_import_url():
 @app.get('/api/model-tests')
 @admin_required
 def api_model_tests_list():
-    return jsonify({'jobs': [{k: v for k, v in job.items() if k not in ('results', 'repairs')}
-                             for job in _model_test_registry.list() if job.get("owner_id") == session["user_id"]]})
+    jobs = []
+    for job in _model_test_registry.list():
+        if job.get("owner_id") != session["user_id"]:
+            continue
+        item = {k: v for k, v in job.items() if k not in ('results', 'repairs')}
+        if isinstance(item.get("targets"), list):
+            item["targets"] = [
+                {
+                    **t,
+                    "display_label": model_names.dropdown_label(t.get("id", ""), t.get("backend"), raw_name=t.get("name")),
+                }
+                if isinstance(t, dict) else t
+                for t in item["targets"]
+            ]
+        jobs.append(item)
+    return jsonify({'jobs': jobs})
 
 
 def _validate_model_test_scenario(body):
@@ -4092,6 +4156,13 @@ def _validate_model_test_scenario(body):
 @admin_required
 def api_model_test_scenarios_list():
     return jsonify({'scenarios': model_test_scenario_store.list_scenarios(owner_id=session["user_id"])})
+
+
+@app.get('/api/model-tests/catalog')
+@admin_required
+def api_model_test_catalog():
+    custom = model_test_scenario_store.list_scenarios(owner_id=session["user_id"])
+    return jsonify(model_tests.test_scenario_catalog(custom_scenarios=custom))
 
 
 @app.post('/api/model-tests/scenarios')
@@ -5001,6 +5072,7 @@ def api_prepare_wan22_model():
 _MODEL_BACKEND_INFO = {
     "lmstudio": ("LM Studio", "GGUF", "CPU / Vulkan GPU"),
     "lemonade": ("Ryzen AI / Lemonade", "GGUF or FLM", "CPU / GPU / NPU by recipe"),
+    "llamacpp": ("llama.cpp", "GGUF", "CPU / Vulkan GPU"),
     "vllm": ("vLLM", "Hugging Face weights", "CPU on this system"),
     "kobold": ("KoboldCPP", "GGUF", "CPU / Vulkan GPU"),
     "fastflowlm": ("FastFlowLM", "FLM NPU", "AMD Ryzen AI NPU"),
@@ -5017,16 +5089,8 @@ def _hf_repo_from_result(result: dict) -> str | None:
 
 
 def _model_supports_tool_calling(result: dict) -> bool | None:
-    """Only explicit capability metadata establishes support, never model names or
-    catalog labels (which are often inaccurate, e.g. K2-Horizon claims tool-calling
-    but only produces reasoning text)."""
-    explicit = result.get("supports_tool_calling")
-    if isinstance(explicit, bool):
-        return explicit
-    # Catalog labels like "tool-calling" are unreliable — a model may advertise
-    # the capability but not actually support OpenAI-format tool calls. Return
-    # None (unknown) so the UI shows "untested" rather than a false positive.
-    return None
+    """Detect tool-calling support from explicit metadata, Jinja chat_template, labels/tags, or family."""
+    return hf_search.detect_tool_calling(result)
 
 
 def _model_max_context_length(result: dict) -> int | None:
@@ -5040,9 +5104,15 @@ def _model_max_context_length(result: dict) -> int | None:
     return None
 
 
-def _normalize_model_results(results: list[dict], backend: str) -> list[dict]:
+def _normalize_model_results(
+    results: list[dict],
+    backend: str,
+    profile: host_profile.HostProfile | None = None,
+) -> list[dict]:
     """Give every backend result the same complete, linkable metadata contract."""
     label, model_format, compatibility = _MODEL_BACKEND_INFO[backend]
+    host = profile or host_profile.detect_host_profile()
+    backend_compat = host.backend_status(backend)
     normalized = []
     seen_ids = set()
     for raw in results:
@@ -5061,13 +5131,58 @@ def _normalize_model_results(results: list[dict], backend: str) -> list[dict]:
         else:
             # A result without a verifiable source is unsafe to present as downloadable.
             continue
+
+        supported = bool(result.get("supported", True))
+        support_reason = result.get("support_reason")
+        if backend_compat and not backend_compat["supported"]:
+            supported = False
+            support_reason = backend_compat["reason"]
+        elif supported:
+            size_gb = result.get("size_gb")
+            if isinstance(size_gb, (int, float)) and size_gb > 0:
+                if backend == "vllm":
+                    cap = host.vllm_max_load_gb()
+                    if size_gb > cap:
+                        supported = False
+                        mode_desc = "vLLM GPU" if host.vllm_gpu else "vLLM CPU"
+                        support_reason = (
+                            f"Model size ({size_gb:.1f} GB) exceeds this device's "
+                            f"{mode_desc} max loading size ({cap:.1f} GB)."
+                        )
+                elif backend in ("llamacpp", "lemonade", "lmstudio", "kobold", "q38rocm"):
+                    max_load = host.max_load_gb()
+                    if size_gb > max_load:
+                        supported = False
+                        support_reason = (
+                            f"GGUF size ({size_gb:.1f} GB) exceeds this device's max loading size "
+                            f"({max_load:.1f} GB on {host.os_label}, {host.gpu_label})."
+                        )
+            if supported and not support_reason:
+                support_reason = (
+                    backend_compat["reason"]
+                    if backend_compat
+                    else f"Supported on {label} ({compatibility})."
+                )
+
+        raw_id = str(result.get("id") or "")
+        clean_display = result.get("display_name") or result.get("name") or gguf_shards.strip_shard_suffix(raw_id)
+        parsed_id_shard = gguf_shards.parse_shard(raw_id.split("::")[-1]) if "::" in raw_id else gguf_shards.parse_shard(raw_id.rpartition("/")[2])
+        part_count = int(result.get("part_count") or (parsed_id_shard[2] if parsed_id_shard else 1))
+
         result.update({
             "backend": backend,
             "backend_label": label,
+            "display_name": clean_display,
+            "part_count": part_count,
+            "supported": supported,
+            "support_status": "supported" if supported else "unsupported",
+            "supported_backends": (result.get("supported_backends") or [backend]) if supported else [],
+            "default_backend": (result.get("default_backend") or backend) if supported else None,
+            "support_reason": support_reason,
             "supports_tool_calling": _model_supports_tool_calling(result),
             "max_context_length": _model_max_context_length(result),
-            "format": result.get("format") if backend == "q38rocm" else model_format,
-            "compatibility": compatibility,
+            "format": result.get("format") if backend in ("q38rocm", "llamacpp") and result.get("format") else model_format,
+            "compatibility": backend_compat["mode"] if backend_compat else compatibility,
             "source_url": source_url,
             # LM Studio needs a full HF URL to bypass fuzzy catalog resolution.
             "download_query": source_url if backend == "lmstudio" else result.get("id"),
@@ -5103,7 +5218,22 @@ def _search_models_for_backend(backend: str, query: str) -> list[dict]:
     if backend == "q38rocm":
         return _normalize_model_results(q38rocm.search_catalog(query), backend)
     if backend == "llamacpp":
-        return _normalize_model_results(llamacpp.search_catalog(query), backend)
+        results = list(llamacpp.search_catalog(query))
+        try:
+            broader = lemonade.search_huggingface(query, strict_format="gguf")
+            known_repos = {
+                (item.get("repo_id") or str(item.get("id") or "").split("::", 1)[0]).casefold()
+                for item in results
+            }
+            for item in broader:
+                rid = str(item.get("id") or "")
+                if rid and rid.casefold() not in known_repos:
+                    results.append(item)
+                    known_repos.add(rid.casefold())
+        except lemonade.LemonadeError:
+            pass
+        lemonade.fill_result_sizes(results)
+        return _normalize_model_results(results, backend)
     if backend == "lemonade":
         try:
             results = lemonade.search_catalog(query, limit=500 if not query else 40)
@@ -5156,14 +5286,33 @@ def api_search_models():
     backend = request.args.get("backend", "lemonade")
     query = (request.args.get("q") or "").strip()
     tools_only = request.args.get("tools_only", "").lower() in ("1", "true", "yes")
+    sort_by = (request.args.get("sort") or "downloads").strip()
+    format_filter = (request.args.get("format") or "all").strip().lower()
+    supported_only = request.args.get("supported_only", "").lower() in ("1", "true", "yes")
 
     def filtered(results):
         return [r for r in results if r.get("supports_tool_calling") is True] if tools_only else results
 
     valid = tuple(_MODEL_BACKEND_INFO)
-    if backend != "all" and backend not in valid:
-        return jsonify({"error": f"'backend' must be 'all' or one of: {', '.join(valid)}"}), 400
+    if backend not in ("all", "huggingface") and backend not in valid:
+        return jsonify({"error": f"'backend' must be 'all', 'huggingface', or one of: {', '.join(valid)}"}), 400
     try:
+        if backend == "huggingface":
+            profile = host_profile.detect_host_profile()
+            hf_results = hf_search.search_any(
+                query,
+                sort=sort_by,
+                format_filter=format_filter,
+                supported_only=False,
+                profile=profile,
+            )
+            gguf_cards = [r for r in hf_results if r.get("supported") and r.get("format") == "GGUF"]
+            if gguf_cards:
+                lemonade.fill_result_sizes(gguf_cards, max_load_gb=profile.max_load_gb())
+            hf_search.apply_host_size_limits(hf_results, profile=profile)
+            if supported_only:
+                hf_results = [r for r in hf_results if r.get("supported")]
+            return jsonify({"results": filtered(hf_results), "host_profile": profile.to_dict()})
         if backend == "all":
             results = []
             backend_errors = []
@@ -5180,9 +5329,16 @@ def api_search_models():
                         backend_errors.append(name)
             order = {name: i for i, name in enumerate(valid)}
             results.sort(key=lambda r: (order.get(r["backend"], 99), -(r.get("downloads") or 0)))
-            return jsonify({"results": filtered(results), "backend_errors": backend_errors})
-        return jsonify({"results": filtered(_search_models_for_backend(backend, query))})
-    except (lemonade.LemonadeError, vllm.VLLMError) as exc:
+            return jsonify({
+                "results": filtered(results),
+                "backend_errors": backend_errors,
+                "host_profile": host_profile.detect_host_profile().to_dict(),
+            })
+        return jsonify({
+            "results": filtered(_search_models_for_backend(backend, query)),
+            "host_profile": host_profile.detect_host_profile().to_dict(),
+        })
+    except (lemonade.LemonadeError, vllm.VLLMError, hf_search.HFSearchError) as exc:
         return jsonify({"error": str(exc)}), 502
 
 
@@ -5359,7 +5515,7 @@ def api_cancel_download():
     body = request.get_json(silent=True) or {}
     backend = (body.get("backend") or "").strip()
     model_id = (body.get("model_id") or "").strip()
-    if backend not in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "q38rocm") or not model_id:
+    if backend not in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "q38rocm", "llamacpp") or not model_id:
         return jsonify({"error": "A valid 'backend' and 'model_id' are required."}), 400
     key = f"{backend}:{model_id}"
     with _active_downloads_lock:
@@ -5710,6 +5866,18 @@ def api_test_settings():
             (body.get("base_url") or "").strip() or q38rocm.base_url(),
             body.get("api_key") or q38rocm.api_key(),
         )
+    elif target == "huggingface":
+        candidate = (body.get("token") or "").strip()
+        tok = candidate or hf_auth.get_token()
+        ok, message, hf_user = hf_auth.verify_token(tok)
+        if ok:
+            if candidate:
+                settings_store.set("huggingface_token", candidate)
+            if hf_user:
+                settings_store.set("huggingface_username", hf_user)
+            hf_search.clear_cache()
+        status = hf_auth.status_summary()
+        return jsonify({"ok": ok, "message": message, **status})
     elif target == "fastflowlm":
         ok, message = _test_fastflowlm(
             (body.get("base_url") or "").strip() or fastflowlm.base_url(),
@@ -5745,7 +5913,7 @@ def api_test_settings():
         ok, message = _test_caddy(port, caddy["bearer_token"], path, host=ts_ip)
     else:
         return jsonify({
-        "error": "'target' must be lmstudio, lemonade, vllm, opencode, kobold, q38rocm, fastflowlm, "
+        "error": "'target' must be lmstudio, lemonade, vllm, opencode, kobold, q38rocm, fastflowlm, huggingface, "
                      "or a caddy_*/tailscale_* variant",
         }), 400
     return jsonify({"ok": ok, "message": message})
@@ -5767,6 +5935,7 @@ def _settings_snapshot() -> dict:
     so they never drift out of sync (a real risk before, when both hand-built the dict)."""
     compaction = help_data.compaction_settings()
     context_settings = help_data.opencode_context_settings()
+    hf_status = hf_auth.status_summary()
     return {
         "lmstudio_base_url": lms.base_url(),
         "lmstudio_api_key": lms.api_key() or "",
@@ -5777,6 +5946,9 @@ def _settings_snapshot() -> dict:
         "opencode_api_key": zen.api_key() or "",
         "opencode_api_base_url": (settings_store.get("opencode_api_base_url") or ""),
         "opencode_api_plan": zen.plan(),
+        "huggingface_token_configured": hf_status["configured"],
+        "huggingface_token_hint": hf_status["token_hint"],
+        "huggingface_username": hf_status["username"],
         "kobold_base_url": kobold.base_url(),
         "kobold_api_key": kobold.api_key() or "",
         "q38rocm_base_url": q38rocm.base_url(),
@@ -5878,6 +6050,15 @@ def api_update_settings():
             settings_store.set(key, (body.get(key) or "").strip())
     if body.get("opencode_api_clear") is True:
         settings_store.set("opencode_api_key", None)
+    if "huggingface_token" in body:
+        hf_candidate = (body.get("huggingface_token") or "").strip()
+        if hf_candidate:
+            settings_store.set("huggingface_token", hf_candidate)
+            hf_search.clear_cache()
+    if body.get("huggingface_token_clear") is True:
+        settings_store.set("huggingface_token", None)
+        settings_store.set("huggingface_username", None)
+        hf_search.clear_cache()
     # Checkbox-backed boolean arrives as JSON true/false, not a string — stored as "true"/
     # "false" text (settings_store is a plain string key/value store) so _settings_snapshot's
     # `(... or "true") == "true"` check stays a simple or-else-default check.

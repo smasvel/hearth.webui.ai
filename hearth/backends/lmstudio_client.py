@@ -18,6 +18,7 @@ import requests
 from hearth.models import model_test_profiles
 
 from hearth.storage import model_metadata_store
+from hearth.integrations import hf_auth
 from hearth.storage import settings_store
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)")
@@ -387,12 +388,14 @@ def search_and_download(query: str):
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target):
         target = f"https://huggingface.co/{target}"
 
+    fmt_flag = "--mlx" if ("mlx-community/" in target.lower() or target.lower().endswith("-mlx")) else "--gguf"
     proc = subprocess.Popen(
-        [LMS_CLI, "get", target, "--gguf", "-y"],
+        [LMS_CLI, "get", target, fmt_flag, "-y"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        env=hf_auth.subprocess_env(),
     )
 
     buffer = ""

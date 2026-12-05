@@ -75,7 +75,7 @@ class SyncConfigTests(unittest.TestCase):
                                               'apiKey': '{from_test_user}',
                                               'timeout': {'headers': 900000}},
                                   'models': {MODEL: {
-                                      'name': f'{MODEL} (Ryzen AI NPU, LAN)',
+                                      'name': 'Muse-Glimmer-30B - Lemonade',
                                       'limit': {'context': context, 'output': 8192}}}}},
                 'compaction': {'auto': True}}
 
@@ -177,7 +177,7 @@ class SyncConfigTests(unittest.TestCase):
                 'package': 'aisdk:@ai-sdk/openai-compatible',
                 'settings': {'baseURL': 'https://203.0.113.10:8444/v1',
                              'apiKey': '{from_test_user}', 'headerTimeout': 900000},
-                'models': {MODEL: {'name': f'{MODEL} (Ryzen AI NPU, LAN)',
+                'models': {MODEL: {'name': 'Muse-Glimmer-30B - Lemonade',
                                    'limit': {'context': 65536, 'output': 8192}}},
             }},
         }
@@ -195,6 +195,46 @@ class SyncConfigTests(unittest.TestCase):
         self.assertEqual(provider['settings']['apiKey'], '{from_test_user}')
         self.assertEqual(provider['settings']['headerTimeout'], 900000)
         self.assertEqual(provider['models'][MODEL]['limit']['context'], 65536)
+
+    def test_split_shard_models_collapse_to_single_model_in_opencode_config_and_sync(self):
+        cfg = json.loads(help_data.build_opencode_config(
+            '203.0.113.10', '{from_test_user}', help_data._DEFAULT_PORTS,
+            {'llamacpp': [
+                'llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003',
+                'llamacpp/Qwen4-35B-A3B-Q4_K_M-00002-of-00003',
+                'llamacpp/Qwen4-35B-A3B-Q4_K_M-00003-of-00003',
+            ]},
+            {'llamacpp': ['llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003']},
+            ctx_by_model={('llamacpp', 'llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003'): 65536},
+        ))
+        llama_models = cfg['provider']['llamacpp']['models']
+        self.assertEqual(list(llama_models.keys()), ['llamacpp/Qwen4-35B-A3B-Q4_K_M'])
+        self.assertEqual(llama_models['llamacpp/Qwen4-35B-A3B-Q4_K_M']['name'], 'Qwen4-35B-A3B-Q4_K_M - llama.cpp')
+        self.assertEqual(cfg['model'], 'llamacpp/llamacpp/Qwen4-35B-A3B-Q4_K_M')
+
+        # Existing desktop config with stale split-shard keys gets collapsed/pruned by both sync tools.
+        existing = {
+            'model': 'llamacpp/llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003',
+            'providers': {
+                'llamacpp': {
+                    'package': 'aisdk:@ai-sdk/openai-compatible',
+                    'settings': {'baseURL': 'https://203.0.113.10:8448/v1', 'apiKey': '{from_test_user}'},
+                    'models': {
+                        'llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003': {'name': 'part1', 'limit': {'context': 8192, 'output': 4096}},
+                        'llamacpp/Qwen4-35B-A3B-Q4_K_M-00002-of-00003': {'name': 'part2', 'limit': {'context': 8192, 'output': 4096}},
+                        'llamacpp/Qwen4-35B-A3B-Q4_K_M-00003-of-00003': {'name': 'part3', 'limit': {'context': 8192, 'output': 4096}},
+                    },
+                },
+            },
+        }
+        _, synced, _ = self._run(existing, cfg)
+        self.assertEqual(list(synced['providers']['llamacpp']['models'].keys()), ['llamacpp/Qwen4-35B-A3B-Q4_K_M'])
+        self.assertEqual(synced['model'], 'llamacpp/llamacpp/Qwen4-35B-A3B-Q4_K_M')
+
+        from tools import update_local_opencode_config as updater
+        updated = updater.merge(json.loads(json.dumps(existing)), cfg)
+        self.assertEqual(list(updated['providers']['llamacpp']['models'].keys()), ['llamacpp/Qwen4-35B-A3B-Q4_K_M'])
+        self.assertEqual(updated['model'], 'llamacpp/llamacpp/Qwen4-35B-A3B-Q4_K_M')
 
 
 if __name__ == '__main__':

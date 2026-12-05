@@ -23,7 +23,8 @@ from pathlib import Path
 
 import requests
 
-from hearth.backends import backend_broker_client, gguf_header
+from hearth.backends import backend_broker_client, gguf_header, gguf_shards
+from hearth.integrations import hf_auth
 from hearth.storage import model_metadata_store, settings_store
 
 SERVICE_NAME = "llamacpp.service"
@@ -67,12 +68,11 @@ def _model_dirs() -> list[Path]:
 
 import re as _re
 
-_SHARD_RE = _re.compile(r"^(.*)-\d{5}-of-(\d{5})\.gguf$", _re.I)
+_SHARD_RE = gguf_shards.SHARD_RE
 
 
 def _is_secondary_shard(path: Path) -> bool:
-    m = _SHARD_RE.match(path.name)
-    return bool(m and not path.name.lower().endswith("-00001-of-" + m.group(2).lower() + ".gguf"))
+    return gguf_shards.is_secondary_shard(path.name)
 
 
 def _gguf_files() -> list[Path]:
@@ -89,39 +89,27 @@ def _gguf_files() -> list[Path]:
     return [found[key] for key in sorted(found)]
 
 
-
 def _shard_group(path: Path) -> list[Path]:
-    m = _SHARD_RE.match(path.name)
-    if not m:
-        return [path]
-    base, total = m.group(1), m.group(2)
-    shards = sorted(path.parent.glob(f"{base}-*-of-{total}.gguf"))
-    return shards or [path]
+    return gguf_shards.local_shard_group(path)
 
 
 def _total_size(path: Path) -> int:
-    m = _SHARD_RE.match(path.name)
-    if not m:
-        try:
-            return path.stat().st_size
-        except OSError:
-            return 0
-    base, total = m.group(1), m.group(2)
     size = 0
-    for shard in sorted(path.parent.glob(f"{base}-*-of-{total}.gguf")):
+    for shard in _shard_group(path):
         try:
             size += shard.stat().st_size
         except OSError:
             pass
-    return size or path.stat().st_size
+    if size:
+        return size
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _model_id(path: Path) -> str:
-    name = path.stem
-    m = _re.match(r"^(.*)-00001-of-\d{5}$", name, _re.I)
-    if m:
-        name = m.group(1)
-    return _ID_PREFIX + name
+    return _ID_PREFIX + gguf_shards.strip_shard_suffix(path.name)
 
 
 def _path_for_id(model_id: str) -> Path | None:
@@ -171,6 +159,8 @@ def search_catalog(query: str = "") -> list[dict]:
             "name": "Qwen4-35B-A3B (Q4_K_M)",
             "checkpoint": "ggml-org/Qwen4-35B-A3B-GGUF::Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
             "filename": "Qwen4-35B-A3B-Q4_K_M (3 shards)",
+            "display_name": "Qwen4-35B-A3B-Q4_K_M",
+            "part_count": 3,
             "repo_id": "ggml-org/Qwen4-35B-A3B-GGUF",
             "size_gb": 32.9,
             "labels": ["chat", "vision", "gguf", "q4_k_m", "moe"],
@@ -197,13 +187,13 @@ def search_catalog(query: str = "") -> list[dict]:
 
 def _catalog_downloaded(repo: str, filename: str) -> bool:
     base = Path.home() / ".lmstudio" / "models" / repo / filename
-    if base.is_file():
-        m = _SHARD_RE.match(filename)
-        if not m:
-            return True
-        group = _shard_group(base)
-        return all(p.is_file() for p in group)
-    return False
+    if not base.is_file():
+        return False
+    expected = gguf_shards.local_shard_count(base)
+    if expected <= 1:
+        return True
+    group = _shard_group(base)
+    return len(group) == expected and all(p.is_file() for p in group)
 
 
 def list_models() -> list[dict]:
@@ -216,12 +206,15 @@ def list_models() -> list[dict]:
         is_loaded = bool(served) and loaded == path
         configured = _saved_context(model_id) or configured_context()
         maximum = gguf_header.trained_context_length(str(path))
-        models.append({
+        group = _shard_group(path)
+        part_count = max(len(group), gguf_shards.local_shard_count(path))
+        entry = {
             "id": model_id,
             "type": "llm",
             "publisher": path.parent.name,
             "state": "loaded" if is_loaded else "not-loaded",
             "size_gb": round(_total_size(path) / 1e9, 2),
+            "part_count": part_count,
             "loaded_context_length": loaded_context if is_loaded and isinstance(loaded_context, int) else None,
             "configured_context_length": configured,
             "max_context_length": maximum,
@@ -229,7 +222,10 @@ def list_models() -> list[dict]:
             "compatibility_type": "gguf",
             "deletable": True,
             "lan_compatible": False,
-        })
+        }
+        if part_count > 1:
+            entry["part_files"] = [p.name for p in group]
+        models.append(entry)
     return models
 
 
@@ -335,15 +331,26 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
         raise LlamaCppError(f"llama.cpp chat request failed: {exc}") from exc
 
 
-def _download_one(url: str, target: Path, filename: str, cancelled=None):
+def _download_one(url: str, target: Path, filename: str, cancelled=None,
+                  *, file_index: int = 1, total_files: int = 1):
     if target.is_file():
         size = target.stat().st_size
-        yield {"file": filename, "percent": 100, "bytes_downloaded": size, "bytes_total": size}
+        yield {
+            "file": filename, "file_index": file_index, "total_files": total_files,
+            "percent": 100, "bytes_downloaded": size, "bytes_total": size,
+        }
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     part = target.with_name(target.name + ".part")
     try:
-        with requests.get(url, stream=True, timeout=(15, 120)) as response:
+        with requests.get(url, headers=hf_auth.auth_headers(url=url), stream=True, timeout=(15, 120)) as response:
+            if response.status_code in (401, 403):
+                part.unlink(missing_ok=True)
+                raise LlamaCppError(
+                    f"Hugging Face denied access to {filename} (HTTP {response.status_code}). "
+                    "Add or verify your Hugging Face token in Settings → Backends → Hugging Face "
+                    "and accept the model license on huggingface.co."
+                )
             response.raise_for_status()
             total = int(response.headers.get("Content-Length") or 0)
             downloaded = 0
@@ -360,41 +367,157 @@ def _download_one(url: str, target: Path, filename: str, cancelled=None):
                     percent = round(downloaded * 100 / total, 1) if total else 0.0
                     if percent != last_percent:
                         last_percent = percent
-                        yield {"file": filename, "percent": percent,
-                               "bytes_downloaded": downloaded, "bytes_total": total}
+                        yield {
+                            "file": filename, "file_index": file_index, "total_files": total_files,
+                            "percent": percent, "bytes_downloaded": downloaded, "bytes_total": total,
+                        }
         part.replace(target)
     except requests.RequestException as exc:
         part.unlink(missing_ok=True)
         raise LlamaCppError(f"Could not download {filename}: {exc}") from exc
-    yield {"file": filename, "percent": 100, "bytes_downloaded": downloaded,
-           "bytes_total": total or downloaded}
+    yield {
+        "file": filename, "file_index": file_index, "total_files": total_files,
+        "percent": 100, "bytes_downloaded": downloaded, "bytes_total": total or downloaded,
+    }
+
+
+def _resolve_repo_and_file(model_id: str) -> tuple[str, str]:
+    """Parse `owner/repo`, HF URL, `owner/repo:quant`, or `owner/repo::path/to/file.gguf`."""
+    raw = (model_id or "").strip()
+    if raw == "ggml-org/Qwen4-35B-A3B-GGUF":
+        return "ggml-org/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+
+    if raw.startswith(("http://", "https://")):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(raw)
+        if parsed.netloc.lower() in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2:
+                raw = f"{parts[0]}/{parts[1]}"
+
+    filename = ""
+    if "::" in raw:
+        repo, _, filename = raw.partition("::")
+    elif ":" in raw:
+        repo, _, hint = raw.partition(":")
+        if hint.lower().endswith(".gguf"):
+            filename = hint
+        else:
+            repo = repo.strip()
+            filename = ""
+    else:
+        repo = raw
+
+    repo = repo.strip()
+    filename = filename.strip().lstrip("/")
+    if not _re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise LlamaCppError("Provide a Hugging Face repo id ('owner/repo') or 'owner/repo::file.gguf'.")
+
+    if not filename:
+        from hearth.backends import lemonade_client as lemonade
+        from hearth.core import host_profile
+        try:
+            picked = lemonade._pick_gguf_file(repo, max_load_gb=host_profile.detect_host_profile().max_load_gb())
+        except TypeError:
+            picked = lemonade._pick_gguf_file(repo)
+        if not picked:
+            raise LlamaCppError(f"No downloadable .gguf file found in '{repo}'.")
+        filename = picked[0]
+
+    if not filename.lower().endswith(".gguf") or ".." in Path(filename).parts:
+        raise LlamaCppError("Download filename must be a safe relative '.gguf' path inside the repository.")
+    return repo, filename
+
+
+def _hf_file_sizes(repo: str, rel_files: list[str]) -> dict[str, int]:
+    """Best-effort lookup of expected byte sizes for every shard in a multi-part set."""
+    if len(rel_files) <= 1:
+        return {}
+    wanted = set(rel_files)
+    url = f"https://huggingface.co/api/models/{repo}/tree/main"
+    try:
+        resp = requests.get(
+            url,
+            params={"recursive": "true"},
+            headers=hf_auth.auth_headers(url=url),
+            timeout=8,
+        )
+        resp.raise_for_status()
+        sizes = {}
+        for item in resp.json():
+            if item.get("type") == "file" and item.get("path") in wanted:
+                sz = int(item.get("size") or (item.get("lfs") or {}).get("size") or 0)
+                if sz > 0:
+                    sizes[item["path"]] = sz
+        return sizes
+    except (requests.RequestException, ValueError, TypeError):
+        return {}
 
 
 def download_model(model_id: str, cancelled=None):
     """Download a GGUF from Hugging Face into the LM Studio models folder
-    (~/.lmstudio/models/<owner>/<repo>/<file>.gguf), which Hearth scans. `model_id` is
-    "<owner>/<repo>::<file>.gguf". If the file is a shard (00001-of-0000N), all shards in
-    the set are downloaded. Streams byte-level progress dicts."""
-    model_id = (model_id or "").strip()
-    # Allow catalog shorthand.
-    if model_id == "ggml-org/Qwen4-35B-A3B-GGUF":
-        model_id = "ggml-org/Qwen4-35B-A3B-GGUF::Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
-    repo, _, filename = model_id.partition("::")
-    if not repo or "/" not in repo or not filename.lower().endswith(".gguf") or "/" in filename:
-        raise LlamaCppError("Hugging Face downloads need '<owner>/<repo>::<file>.gguf'.")
+    (~/.lmstudio/models/<owner>/<repo>/...), which Hearth scans. Accepts either a bare
+    Hugging Face repo id (`owner/repo`, auto-picking a balanced quantization) or an
+    explicit `<owner>/<repo>::<file.gguf>` (including subdirectory paths). If the file
+    is a split shard (`-00001-of-0000N.gguf`), all shards in the set are downloaded
+    sequentially with aggregate progress across all file parts."""
+    repo, rel_path = _resolve_repo_and_file(model_id)
     base_dir = _model_dirs()[0] if _model_dirs() else (Path.home() / ".lmstudio" / "models")
     # If the default scan root is the HF hub cache, keep downloads in LM Studio layout.
     if base_dir.name == "hub" and base_dir.parent.name == "huggingface":
         base_dir = Path.home() / ".lmstudio" / "models"
     target_dir = base_dir / repo
-    filenames = [filename]
-    m = _SHARD_RE.match(filename)
-    if m:
-        base, total = m.group(1), int(m.group(2))
-        filenames = [f"{base}-{i:05d}-of-{m.group(2)}.gguf" for i in range(1, total + 1)]
-    for name in filenames:
-        url = f"https://huggingface.co/{repo}/resolve/main/{name}"
-        yield from _download_one(url, target_dir / name, name, cancelled=cancelled)
+
+    rel_files = gguf_shards.expand_shard_paths(rel_path)
+    total_files = len(rel_files)
+    model_name = gguf_shards.strip_shard_suffix(Path(rel_path).name)
+    part_names = [Path(f).name for f in rel_files]
+
+    expected_sizes = _hf_file_sizes(repo, rel_files)
+    known_total_bytes = sum(expected_sizes.get(f, 0) for f in rel_files) if len(expected_sizes) == total_files else 0
+    completed_bytes = 0
+
+    for idx, repo_file in enumerate(rel_files, start=1):
+        url = f"https://huggingface.co/{repo}/resolve/main/{repo_file}"
+        dest = target_dir / Path(repo_file).name
+        last_part_bytes = 0
+        for ev in _download_one(
+            url, dest, Path(repo_file).name, cancelled=cancelled,
+            file_index=idx, total_files=total_files,
+        ):
+            file_dl = int(ev.get("bytes_downloaded") or 0)
+            file_tot = int(ev.get("bytes_total") or expected_sizes.get(repo_file, 0) or 0)
+            file_pct = float(ev.get("percent") or 0.0)
+            last_part_bytes = max(last_part_bytes, file_dl)
+
+            if total_files > 1:
+                if known_total_bytes > 0:
+                    agg_dl = completed_bytes + file_dl
+                    agg_tot = max(known_total_bytes, agg_dl)
+                    agg_pct = round(min(100.0, agg_dl * 100.0 / agg_tot), 1)
+                else:
+                    agg_dl = completed_bytes + file_dl
+                    agg_tot = (completed_bytes + file_tot) if (idx == total_files and file_tot > 0) else 0
+                    agg_pct = round(min(100.0, ((idx - 1) + (file_pct / 100.0)) * 100.0 / total_files), 1)
+            else:
+                agg_dl = file_dl
+                agg_tot = file_tot
+                agg_pct = file_pct
+
+            yield {
+                **ev,
+                "model_name": model_name,
+                "part_files": part_names,
+                "file_index": idx,
+                "total_files": total_files,
+                "file_percent": file_pct,
+                "file_bytes_downloaded": file_dl,
+                "file_bytes_total": file_tot,
+                "percent": agg_pct,
+                "bytes_downloaded": agg_dl,
+                "bytes_total": agg_tot,
+            }
+        completed_bytes += last_part_bytes or expected_sizes.get(repo_file, 0)
         if cancelled and cancelled():
             return
 

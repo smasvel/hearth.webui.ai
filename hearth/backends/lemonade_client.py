@@ -37,6 +37,7 @@ import psutil
 import requests
 from hearth.models import model_test_profiles
 
+from hearth.integrations import hf_auth
 from hearth.storage import settings_store
 from hearth.backends import gguf_header
 from hearth.backends import q38rocm_client
@@ -684,10 +685,12 @@ def _hf_checkpoint_size_bytes(checkpoint: str | None, timeout: float = 10.0) -> 
     if not repo_id:
         return None
     token = checkpoint.split(":", 1)[1].lower()
+    tree_url = f"https://huggingface.co/api/models/{repo_id}/tree/main"
     try:
         resp = requests.get(
-            f"https://huggingface.co/api/models/{repo_id}/tree/main",
+            tree_url,
             params={"recursive": "true"},
+            headers=hf_auth.auth_headers(url=tree_url),
             timeout=timeout,
         )
         resp.raise_for_status()
@@ -1244,8 +1247,9 @@ def _extract_readme_description(text: str, max_len: int = 280) -> str | None:
 
 
 def _fetch_readme_description(repo_id: str, timeout: float = 5.0) -> str | None:
+    url = f"https://huggingface.co/{repo_id}/raw/main/README.md"
     try:
-        resp = requests.get(f"https://huggingface.co/{repo_id}/raw/main/README.md", timeout=timeout)
+        resp = requests.get(url, headers=hf_auth.auth_headers(url=url), timeout=timeout)
         if not resp.ok:
             return None
         return _extract_readme_description(resp.text)
@@ -1277,10 +1281,12 @@ def enrich_with_hf_metadata(results: list[dict], max_fetch: int = 12) -> list[di
 
     def _fetch_one(repo_id: str) -> dict:
         meta: dict = {}
+        url = f"https://huggingface.co/api/models/{repo_id}"
         try:
             resp = requests.get(
-                f"https://huggingface.co/api/models/{repo_id}",
-                params={"expand[]": ["lastModified", "likes", "downloads", "pipeline_tag", "tags"]},
+                url,
+                params={"expand[]": ["lastModified", "likes", "downloads", "pipeline_tag", "tags", "gguf", "config"]},
+                headers=hf_auth.auth_headers(url=url),
                 timeout=5,
             )
             if resp.ok:
@@ -1290,6 +1296,10 @@ def enrich_with_hf_metadata(results: list[dict], max_fetch: int = 12) -> list[di
                 meta["downloads"] = data.get("downloads")
                 meta["pipeline_tag"] = data.get("pipeline_tag")
                 meta["tags"] = data.get("tags") or []
+                if isinstance(data.get("gguf"), dict):
+                    meta["gguf"] = data["gguf"]
+                if isinstance(data.get("config"), dict):
+                    meta["config"] = data["config"]
         except Exception:
             pass
         meta["description"] = _fetch_readme_description(repo_id)
@@ -1307,28 +1317,19 @@ def enrich_with_hf_metadata(results: list[dict], max_fetch: int = 12) -> list[di
     return results
 
 
-# HF's `filter` param accepts a comma-separated list of library/format tags. A single
-# tag (the old `filter=gguf`) locked every search to one narrow slice of Hugging Face,
-# which is why "search all" returned only a handful of results: the official
-# org/model repos that back most GGUF uploads are registered as `transformers` (and
-# often carry no `library_name` at all), so a gguf-only query never surfaced them even
-# though they are the most-downloaded models by far. Listing the common model formats
-# together lets a single search span the official orgs and every quantization publisher
-# (unsloth, mradermacher, byteshape, …) at once, so each backend's search shows many
-# more real, current models from many sources instead of a thin slice. Each backend can
-# append its own preferred format first (GGUF for the llama.cpp-based backends).
-_HF_SEARCH_FORMATS = ["gguf", "safetensors", "transformers"]
+# HF's `filter` param treats comma-separated tags as logical AND, so combining
+# multiple formats (e.g. "gguf,safetensors,transformers") requires a repo to carry
+# every tag simultaneously and returns 0 results. Keep this to one tag per call
+# ("gguf" for llama.cpp/GGUF backends).
+_HF_SEARCH_FORMATS = ["gguf"]
 
 
 def _hf_filter_string(extra_formats: list[str] | tuple[str, ...] | None = None) -> str:
-    """The comma-separated `filter` value for an HF model search. `extra_formats` are
-    listed first (a backend's preferred format, e.g. gguf for llama.cpp servers) so the
-    most relevant results sort to the front, then the common formats deduplicated."""
-    seen: list[str] = []
+    """Return a single valid Hugging Face `filter` tag (never a comma-AND chain)."""
     for fmt in (*list(extra_formats or []), *_HF_SEARCH_FORMATS):
-        if fmt and fmt not in seen:
-            seen.append(fmt)
-    return ",".join(seen)
+        if fmt and str(fmt).strip():
+            return str(fmt).strip()
+    return "gguf"
 
 
 def _cached_hf_model_search(query: str, limit: int, filter_value: str) -> list[dict]:
@@ -1353,12 +1354,13 @@ def _cached_hf_model_search(query: str, limit: int, filter_value: str) -> list[d
         "filter": filter_value,
         "limit": limit,
         "sort": "downloads",
-        "expand[]": ["lastModified", "likes", "downloads", "pipeline_tag", "tags"],
+        "expand[]": ["lastModified", "likes", "downloads", "pipeline_tag", "tags", "gguf", "config"],
     }
     if query.strip():
         params["search"] = query
+    hf_url = "https://huggingface.co/api/models"
     try:
-        response = requests.get("https://huggingface.co/api/models", params=params, timeout=10)
+        response = requests.get(hf_url, params=params, headers=hf_auth.auth_headers(url=hf_url), timeout=10)
         response.raise_for_status()
         rows = [row for row in response.json() if isinstance(row, dict)]
     except Exception as api_error:
@@ -1480,6 +1482,8 @@ def search_huggingface(query: str, limit: int = 30, extra_formats: list[str] | t
                 "downloads": m.get("downloads"),
                 "pipeline_tag": m.get("pipeline_tag"),
                 "tags": m.get("tags") or [],
+                "gguf": m.get("gguf") if isinstance(m.get("gguf"), dict) else None,
+                "config": m.get("config") if isinstance(m.get("config"), dict) else None,
             }
         )
 
@@ -1515,18 +1519,27 @@ _QUANT_PREFERENCE = (
 )
 
 
-def _pick_gguf_file(repo_id: str, timeout: float = 10.0) -> tuple[str, int] | None:
-    """Auto-picks a default quantization from a Hugging Face GGUF repo's file tree —
-    this app has no per-file quant picker UI, same simplicity as `lms get -y` auto-
-    selecting rather than prompting. Prefers common mid-quality quants in the order the
-    llama.cpp community generally treats as a sane default (Q4_K_M and friends);
-    excludes mmproj/vision-projector files (auxiliary, not the main weights) and
-    non-.gguf files. Falls back to the smallest .gguf file if nothing in the
-    preference list matches. None if the repo has no .gguf files at all."""
+def _pick_gguf_group(
+    repo_id: str,
+    timeout: float = 10.0,
+    max_load_gb: float | None = None,
+) -> dict | None:
+    """Auto-pick a quantization from a Hugging Face GGUF repo's file tree,
+    collapsing split shard files (`-00001-of-0000N.gguf`) into ONE logical group with
+    combined size across all parts and the ordered list of all part paths.
+
+    When `max_load_gb` is supplied, prefers the highest-priority quant whose estimated
+    loading size (`size_gb * 1.10`) fits within `max_load_gb`; falls back to the largest
+    fitting quant, or the smallest quant in the repo if none fits."""
+    from hearth.backends import gguf_shards
+    from hearth.core import host_profile
+
+    tree_url = f"https://huggingface.co/api/models/{repo_id}/tree/main"
     try:
         resp = requests.get(
-            f"https://huggingface.co/api/models/{repo_id}/tree/main",
+            tree_url,
             params={"recursive": "true"},
+            headers=hf_auth.auth_headers(url=tree_url),
             timeout=timeout,
         )
         resp.raise_for_status()
@@ -1534,74 +1547,127 @@ def _pick_gguf_file(repo_id: str, timeout: float = 10.0) -> tuple[str, int] | No
     except requests.RequestException:
         return None
 
-    candidates = [
-        e for e in entries
-        if e.get("type") == "file"
-        and e.get("path", "").lower().endswith(".gguf")
-        and "mmproj" not in e.get("path", "").lower()
-    ]
-    if not candidates:
+    groups = gguf_shards.group_hf_tree_shards(entries)
+    if not groups:
         return None
 
-    for pref in _QUANT_PREFERENCE:
-        for e in candidates:
-            if pref in e["path"].lower():
-                return e["path"], e.get("size", 0)
+    if max_load_gb is not None and max_load_gb > 0:
+        fitting = [
+            g for g in groups
+            if g.get("size") and (g["size"] / 1e9) <= max_load_gb
+        ]
+        if fitting:
+            for pref in _QUANT_PREFERENCE:
+                for grp in fitting:
+                    if pref in grp["path"].lower():
+                        return grp
+            return max(fitting, key=lambda g: g.get("size") or 0)
+        return min(groups, key=lambda g: g.get("size") or float("inf"))
 
-    smallest = min(candidates, key=lambda e: e.get("size") or float("inf"))
-    return smallest["path"], smallest.get("size", 0)
+    for pref in _QUANT_PREFERENCE:
+        for grp in groups:
+            if pref in grp["path"].lower():
+                return grp
+
+    return min(groups, key=lambda g: g.get("size") or float("inf"))
+
+
+def _pick_gguf_file(
+    repo_id: str,
+    timeout: float = 10.0,
+    max_load_gb: float | None = None,
+) -> tuple[str, int] | None:
+    """Auto-picks a default quantization from a Hugging Face GGUF repo's file tree,
+    returning `(primary_file_path, combined_total_bytes)` across all shard parts."""
+    grp = _pick_gguf_group(repo_id, timeout=timeout, max_load_gb=max_load_gb)
+    if not grp:
+        return None
+    return grp["path"], grp["size"]
 
 
 _result_size_cache: dict[str, float | None] = {}
+_result_meta_cache: dict[tuple[str, float | None], dict] = {}
 
 
-def _download_size_gb(model_id: str) -> float | None:
-    """The actual download size for a search result, in GB: the default GGUF quant's size
-    for a GGUF repo (what the download would really pull — not the whole multi-quant repo),
-    or the full repo size otherwise. Cached (sizes are static). None only if every lookup
-    fails."""
+def _download_meta(model_id: str, max_load_gb: float | None = None) -> dict:
+    """Fetch and cache `{size_gb, part_count, part_files}` for a search result."""
     if not model_id:
-        return None
-    if model_id in _result_size_cache:
-        return _result_size_cache[model_id]
+        return {"size_gb": None, "part_count": 1, "part_files": []}
+    cache_key = (model_id, round(max_load_gb, 1) if max_load_gb else None)
+    if cache_key in _result_meta_cache:
+        return _result_meta_cache[cache_key]
     repo = model_id.split(":", 1)[0]
-    size_gb = None
+    meta: dict = {"size_gb": None, "part_count": 1, "part_files": []}
     if repo and "/" in repo:
-        picked = _pick_gguf_file(repo)  # GGUF repo → default-quant file size
-        if picked and picked[1]:
-            size_gb = round(picked[1] / 1e9, 2)
+        grp = _pick_gguf_group(repo, max_load_gb=max_load_gb)
+        if grp and grp.get("size"):
+            meta = {
+                "size_gb": round(grp["size"] / 1e9, 2),
+                "part_count": grp["part_count"],
+                "part_files": grp["files"],
+            }
         else:
+            tree_url = f"https://huggingface.co/api/models/{repo}/tree/main"
             try:  # non-GGUF (safetensors etc.) → sum the whole repo
                 resp = requests.get(
-                    f"https://huggingface.co/api/models/{repo}/tree/main",
-                    params={"recursive": "true"}, timeout=10,
+                    tree_url,
+                    params={"recursive": "true"},
+                    headers=hf_auth.auth_headers(url=tree_url),
+                    timeout=10,
                 )
                 resp.raise_for_status()
                 total = sum(e.get("size", 0) or 0 for e in resp.json() if e.get("type") == "file")
-                size_gb = round(total / 1e9, 2) if total else None
+                meta["size_gb"] = round(total / 1e9, 2) if total else None
             except requests.RequestException:
-                size_gb = None
-    _result_size_cache[model_id] = size_gb
-    return size_gb
+                meta["size_gb"] = None
+    _result_meta_cache[cache_key] = meta
+    if max_load_gb is None:
+        _result_size_cache[model_id] = meta["size_gb"]
+    return meta
 
 
-def fill_result_sizes(results: list[dict], max_fetch: int = 200) -> list[dict]:
-    """Concurrently fill size_gb for every search result that's missing it, so the Downloads
-    page can always show a real size instead of 'varies by quantization'. Per-repo failures
-    just leave that one None (rendered as 'size unknown'); never raises."""
-    todo = [r for r in results if r.get("size_gb") is None and r.get("id")][:max_fetch]
+def _download_size_gb(model_id: str, max_load_gb: float | None = None) -> float | None:
+    """The actual download size for a search result, in GB: the best fitting GGUF quant's
+    combined size across all shard parts for a GGUF repo, or the full repo size otherwise."""
+    if not model_id:
+        return None
+    if max_load_gb is None and model_id in _result_size_cache:
+        return _result_size_cache[model_id]
+    return _download_meta(model_id, max_load_gb=max_load_gb)["size_gb"]
+
+
+def fill_result_sizes(
+    results: list[dict],
+    max_fetch: int = 200,
+    max_load_gb: float | None = None,
+) -> list[dict]:
+    """Concurrently fill size_gb (and multi-part shard info) for every search result
+    that's missing it, choosing a quant that fits `max_load_gb` when available."""
+    if max_load_gb is None:
+        try:
+            from hearth.core import host_profile
+            max_load_gb = host_profile.detect_host_profile().max_load_gb()
+        except Exception:
+            max_load_gb = None
+    todo = [r for r in results if (r.get("size_gb") is None or r.get("part_count") is None) and r.get("id")][:max_fetch]
     if not todo:
         return results
     import concurrent.futures as cf
     with cf.ThreadPoolExecutor(max_workers=12) as ex:
-        futs = {ex.submit(_download_size_gb, r["id"]): r for r in todo}
+        futs = {ex.submit(_download_meta, r["id"], max_load_gb): r for r in todo}
         for fut in cf.as_completed(futs):
             try:
-                sz = fut.result()
+                meta = fut.result()
             except Exception:
-                sz = None
-            if sz is not None:
-                futs[fut]["size_gb"] = sz
+                meta = None
+            if not meta:
+                continue
+            row = futs[fut]
+            if row.get("size_gb") is None and meta.get("size_gb") is not None:
+                row["size_gb"] = meta["size_gb"]
+            if meta.get("part_count", 1) > 1 and not row.get("part_count"):
+                row["part_count"] = meta["part_count"]
+                row["part_files"] = meta["part_files"]
     return results
 
 

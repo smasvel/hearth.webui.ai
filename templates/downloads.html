@@ -12,25 +12,8 @@
   <div class="app">
     <main class="chat">
       <header class="chat-header">
-        <a href="{{ url_for('index') }}" class="icon-btn text-icon-btn" title="Back to chat">&larr; Chat</a>
-        <nav class="console-tabs">
-          {% if agentic_workflow_enabled %}<a class="console-tab" href="{{ url_for('agents_page') }}">Agents</a>{% endif %}
-          <a class="console-tab" href="{{ url_for('models_page') }}">Models</a>
-          <a class="console-tab" href="{{ url_for('model_tests_page') }}">Model tests</a>
-          <a class="console-tab active" href="{{ url_for('downloads_page') }}">Downloads</a>
-          <a class="console-tab" href="{{ url_for('flm_converter_page') }}">Converter</a>
-          <a class="console-tab" href="{{ url_for('browse_history_page') }}">History</a>
-          <a class="console-tab" href="{{ url_for('metrics_page') }}">Metrics</a>
-          <a class="console-tab" href="{{ url_for('live_logs_page') }}">Live logs</a>
-          <a class="console-tab" href="{{ url_for('users_page') }}">Users</a>
-          <a class="console-tab" href="{{ url_for('settings_page') }}">Settings</a>
-        </nav>
-        <div id="system-stats" class="system-stats" title="System CPU / RAM / disk usage">
-          <span id="stat-cpu">CPU –</span>
-          <span id="stat-ram">RAM –</span>
-          <span id="stat-disk">Disk –</span>
-          <span id="stat-temp"></span>
-        </div>
+        {% include '_main_nav.html' %}
+        {% include '_system_stats.html' %}
         <div class="chat-header-actions" style="margin-left: auto;">
           <span class="hint">{{ username }}</span>
           <form method="post" action="{{ url_for('logout') }}" class="logout-form">
@@ -47,6 +30,7 @@
               <strong>Tool calling filters:</strong>
               <label><input data-exclude-unknown-tools type="checkbox" /> Exclude unknown support</label>
               <label><input data-tools-backend="lemonade" type="checkbox" /> Lemonade</label>
+              <label><input data-tools-backend="llamacpp" type="checkbox" /> llama.cpp</label>
               <label><input data-tools-backend="vllm" type="checkbox" /> vLLM</label>
               <label><input data-tools-backend="lmstudio" type="checkbox" /> LM Studio</label>
               <label><input data-tools-backend="kobold" type="checkbox" /> KoboldCPP</label>
@@ -103,19 +87,153 @@
           <pre id="download-progress-log" class="download-log hidden"></pre>
         </div>
 
+        {% set hp = host_profile or {} %}
+        {% set hb = hp.get('backends', {}) %}
+        {% macro backend_badge(info) -%}
+          {% if info %}
+          <span class="section-compat-badges">
+            <span class="badge {{ 'supported' if info.supported else 'unsupported' }}">
+              {{ 'Supported' if info.supported else 'Not supported' }}
+            </span>
+            <span class="badge not-loaded">{{ info.mode }}</span>
+          </span>
+          {% endif %}
+        {%- endmacro %}
+
         <div class="console-grid">
-          <div class="console-card span-all">
-            <h2>Video generation</h2>
-            <p class="hint">No free local video model is currently supported on this AMD integrated GPU. Hearth does not send video prompts to an external service.</p>
+          {% if hp and hb %}
+          <div id="host-compatibility-card" class="console-card span-all host-compat-card">
+            <div class="section-head-row">
+              <h2>Device &amp; Backend Compatibility</h2>
+              <div class="host-os-pills" aria-label="Detected operating system">
+                {% for os_key, os_name in [('linux', 'Linux'), ('macos', 'macOS'), ('windows', 'Windows')] %}
+                <span class="host-os-pill{{ ' active' if hp.os_name == os_key else '' }}">{{ os_name }}</span>
+                {% endfor %}
+              </div>
+            </div>
+            <div class="hf-host-profile" title="Detected host hardware used for Downloads compatibility">
+              <span class="hf-host-profile-label">Installed on:</span>
+              <span>{{ hp.summary }}</span>
+            </div>
+            <div class="host-compat-grid" role="list" aria-label="Backend and format support on this device">
+              {% for key in ['llamacpp', 'lmstudio', 'kobold', 'lemonade', 'vllm', 'fastflowlm', 'q38rocm', 'mlx', 'video'] %}
+                {% set item = hb.get(key) %}
+                {% if item %}
+                <a class="host-compat-item {{ 'supported' if item.supported else 'unsupported' }}"
+                   href="#{{ item.section_id or 'section-hf' }}"
+                   role="listitem"
+                   title="{{ item.reason }}">
+                  <div class="host-compat-item-top">
+                    <span class="host-compat-name">{{ item.label }}</span>
+                    <span class="badge {{ 'supported' if item.supported else 'unsupported' }}">
+                      {{ 'Supported' if item.supported else 'Not supported' }}
+                    </span>
+                  </div>
+                  <div class="host-compat-mode">{{ item.mode }}</div>
+                  <div class="host-compat-platforms">{{ item.platforms }}</div>
+                </a>
+                {% endif %}
+              {% endfor %}
+            </div>
+          </div>
+          {% endif %}
+
+          <div id="section-video" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>Video generation</h2>
+              {{ backend_badge(hb.get('video')) }}
+            </div>
+            <p class="hint">{{ hb.get('video', {}).get('reason', 'No free local video model is currently supported on this host. Hearth does not send video prompts to an external service.') }}</p>
           </div>
 
-          <div class="console-card span-all">
+          <div id="section-hf" class="console-card span-all">
+            <h2>Search Hugging Face (any model)</h2>
+            <p class="hint">
+              Search <strong>anything</strong> on Hugging Face — by keyword, author, exact
+              <code class="inline-code">owner/repo</code>, or full Hugging Face URL. Every result
+              is evaluated against this machine's OS, GPU/NPU, and memory so you immediately see
+              whether it is <strong>Supported</strong> or <strong>Not supported</strong> here.
+            </p>
+            <div class="hf-meta-pills">
+              {% if hp %}
+              <div id="hf-host-profile" class="hf-host-profile" title="Detected host hardware used for compatibility checks">
+                <span class="hf-host-profile-label">Detected host:</span>
+                <span id="hf-host-profile-summary">{{ hp.summary }}</span>
+              </div>
+              {% endif %}
+              {% set hfa = hf_auth or {} %}
+              <div id="hf-auth-pill" class="hf-host-profile hf-auth-pill">
+                <span class="hf-host-profile-label">HF Access:</span>
+                <span id="hf-auth-status-text">
+                  {% if hfa.get('configured') %}
+                    Connected{% if hfa.get('username') %} (@{{ hfa.username }}){% endif %}{% if hfa.get('token_hint') %} · {{ hfa.token_hint }}{% endif %}
+                  {% else %}
+                    Public only (gated models locked)
+                  {% endif %}
+                </span>
+                <button id="hf-auth-toggle-btn" class="hf-auth-link-btn" type="button">
+                  {{ 'Manage token' if hfa.get('configured') else 'Add HF token' }}
+                </button>
+              </div>
+            </div>
+            <div id="hf-auth-drawer" class="hf-auth-drawer hidden">
+              <p class="hint" style="margin: 0 0 8px;">
+                Paste a Hugging Face <strong>Read</strong> access token
+                (<code class="inline-code">https://huggingface.co/settings/tokens</code>).
+                It is stored encrypted in PostgreSQL and used for gated/private model search and downloads.
+              </p>
+              <form id="hf-auth-form" class="download-row">
+                <input id="hf-auth-token-input" class="panel-input" type="password"
+                       placeholder="hf_… access token" autocomplete="off" spellcheck="false" />
+                <button id="hf-auth-save-btn" class="panel-btn" type="submit">Save &amp; verify</button>
+                <button id="hf-auth-clear-btn" class="panel-btn secondary" type="button">Remove token</button>
+              </form>
+              <p id="hf-auth-feedback" class="hint" style="margin: 6px 0 0;"></p>
+            </div>
+            <form id="hf-search-form" class="download-form">
+              <div class="download-row hf-search-row">
+                <input id="hf-search-input" class="panel-input" type="text"
+                       placeholder="Search anything on Hugging Face — e.g. qwen 3.8, unsloth, Qwen/Qwen3-8B, or paste HF URL"
+                       autocomplete="off" />
+                <button id="hf-search-btn" class="panel-btn" type="submit">Search HF</button>
+              </div>
+              <div class="hf-search-criteria" aria-label="Hugging Face search criteria">
+                <label class="hint hf-criterion">
+                  <span>Format</span>
+                  <select id="hf-format-filter" class="panel-input">
+                    <option value="all">All formats (any HF model)</option>
+                    <option value="gguf">GGUF (Linux / macOS / Windows)</option>
+                    <option value="safetensors">Safetensors (vLLM on Linux)</option>
+                    <option value="mlx">MLX (Apple Silicon macOS)</option>
+                  </select>
+                </label>
+                <label class="hint hf-criterion">
+                  <span>Sort by</span>
+                  <select id="hf-sort-select" class="panel-input">
+                    <option value="downloads">Most downloads</option>
+                    <option value="likes">Most likes</option>
+                    <option value="lastModified">Recently updated</option>
+                    <option value="trendingScore">Trending</option>
+                  </select>
+                </label>
+                <label class="hint hf-criterion-check">
+                  <input id="hf-supported-only" type="checkbox" />
+                  <span>Supported only</span>
+                </label>
+              </div>
+            </form>
+            <div id="hf-results" class="result-grid">
+              <p class="hint">Search any model on Hugging Face above, or submit an empty search to browse top models.</p>
+            </div>
+          </div>
+
+          <div id="section-all" class="console-card span-all">
             <h2>Search all backends</h2>
             <p class="hint">
-              Search once to compare every supported backend. Each result identifies its
-              backend, model format, execution compatibility, download size and status, and
-              links to the verified model source used for downloading. Leave the search empty
-              to browse each backend's available catalog and popular models.
+              Search once to compare every backend. Each result identifies its
+              backend, whether it is supported on this host, model format, execution compatibility,
+              download size and status, and links to the verified model source used for downloading.
+              Leave the search empty to browse each backend's available catalog and popular models.
             </p>
             <form id="all-search-form" class="download-form">
               <div class="download-row">
@@ -129,8 +247,14 @@
             </div>
           </div>
 
-          <div class="console-card span-all">
-            <h2>Ryzen AI / Lemonade — catalog &amp; Hugging Face (GGUF)</h2>
+          <div id="section-lemonade" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>Ryzen AI / Lemonade — catalog &amp; Hugging Face (GGUF)</h2>
+              {{ backend_badge(hb.get('lemonade')) }}
+            </div>
+            {% if hb.get('lemonade') and not hb.lemonade.supported %}
+            <div class="model-support-note unsupported">{{ hb.lemonade.reason }}</div>
+            {% endif %}
             <p class="hint">
               Searches Lemonade's own curated catalog (llamacpp/GGUF chat models, embeddings,
               image generation, and more) <strong>and</strong> live results from Hugging Face —
@@ -150,16 +274,26 @@
             </div>
           </div>
 
-          <div class="console-card span-all">
-            <h2>vLLM — suggested models &amp; Hugging Face</h2>
+          <div id="section-vllm" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>vLLM — suggested models &amp; Hugging Face</h2>
+              {{ backend_badge(hb.get('vllm')) }}
+            </div>
+            {% if hb.get('vllm') and not hb.vllm.supported %}
+            <div class="model-support-note unsupported">{{ hb.vllm.reason }}</div>
+            {% endif %}
             <p class="hint">
               Below are <strong>suggested models vetted to load on vLLM</strong> — full Hugging
-              Face repos (safetensors, supported architectures, non-gated), smallest/fastest
-              first, since this is a CPU-only box. vLLM can't serve GGUF models (those go through
-              Ryzen AI / LM Studio) — sticking to these avoids the "GGUF won't load" failure. Or
-              search Hugging Face for any other causal-LM repo. Real file sizes are shown up
-              front; downloading caches the repo, and serving it happens from the Models panel's
-              Load button (see Help).
+              Face repos (safetensors, supported architectures, non-gated).
+              {% if hp.get('supports_vllm') and not hp.get('vllm_gpu') %}
+              On this host vLLM runs in CPU-only mode, so smaller models are listed first and repos exceeding 65% of RAM are flagged unsupported.
+              {% elif hp.get('vllm_gpu') %}
+              GPU acceleration is available on this host ({{ hp.gpu_label }}).
+              {% else %}
+              vLLM runs on Linux hosts; use GGUF or MLX backends on {{ hp.get('os_label', 'this OS') }}.
+              {% endif %}
+              vLLM cannot serve GGUF models (use llama.cpp / LM Studio / Lemonade for GGUF).
+              Real file sizes are shown up front; downloading caches the repo, and serving it happens from the Models panel's Load button.
             </p>
             <form id="vllm-search-form" class="download-form">
               <div class="download-row">
@@ -173,16 +307,20 @@
           </div>
 
 
-          <div class="console-card span-all">
-            <h2>llama.cpp — GGUF from Hugging Face</h2>
+          <div id="section-llamacpp" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>llama.cpp — GGUF from Hugging Face</h2>
+              {{ backend_badge(hb.get('llamacpp')) }}
+            </div>
             <p class="hint">
-              Supported models appear below. You can also enter a Hugging Face file as
-              <code>owner/repo::file.gguf</code>. Hearth streams it into
-              <code>~/.lmstudio/models</code>, where llama.cpp models are scanned.
+              Searches curated llama.cpp picks and live Hugging Face GGUF models. You can also
+              download by repo (<code class="inline-code">owner/repo</code>) or exact file
+              (<code class="inline-code">owner/repo::file.gguf</code>) into
+              <code class="inline-code">~/.lmstudio/models</code>.
             </p>
             <form id="llamacpp-search-form" class="download-form">
               <div class="download-row">
-                <input id="llamacpp-search-input" class="panel-input" type="text" placeholder="e.g. qwen4" autocomplete="off" />
+                <input id="llamacpp-search-input" class="panel-input" type="text" placeholder="e.g. qwen4, llama, gemma" autocomplete="off" />
                 <button id="llamacpp-search-btn" class="panel-btn" type="submit">Search</button>
               </div>
             </form>
@@ -190,23 +328,28 @@
               <p class="hint">Loading llama.cpp supported models&hellip;</p>
             </div>
             <details style="margin-top:10px">
-              <summary class="hint">Download by Hugging Face file path</summary>
+              <summary class="hint">Download by Hugging Face repo or file path</summary>
               <form id="llamacpp-download-form" class="download-form" style="margin-top:8px">
                 <div class="download-row">
-                  <input id="llamacpp-download-input" class="panel-input" type="text" placeholder="owner/repo::file.gguf" autocomplete="off" spellcheck="false" />
+                  <input id="llamacpp-download-input" class="panel-input" type="text" placeholder="owner/repo or owner/repo::file.gguf" autocomplete="off" spellcheck="false" />
                   <button id="llamacpp-download-btn" class="panel-btn" type="submit">Download</button>
                 </div>
               </form>
             </details>
           </div>
 
-          <div class="console-card span-all">
-            <h2>q38rocm — local Vulkan GGUF</h2>
+          <div id="section-q38rocm" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>q38rocm — local Vulkan GGUF</h2>
+              {{ backend_badge(hb.get('q38rocm')) }}
+            </div>
+            {% if hb.get('q38rocm') and not hb.q38rocm.supported %}
+            <div class="model-support-note unsupported">{{ hb.q38rocm.reason }}</div>
+            {% endif %}
             <p class="hint">
               Downloads the Q3_K_M GGUF variant from the julianmb Hugging Face repository into
-              q38rocm's model directory. The backend on this Radeon desktop uses RADV Vulkan; the
-              repository's ROCmFP4 FAST file is not the variant installed here. After download,
-              load the model from the Models page.
+              q38rocm's model directory. Designed for Linux AMD Radeon GPUs (RADV Vulkan / ROCm).
+              After download, load the model from the Models page.
             </p>
             <form id="q38-search-form" class="download-form">
               <div class="download-row">
@@ -219,11 +362,14 @@
             </div>
           </div>
 
-          <div class="console-card span-all">
-            <h2>LM Studio — search Hugging Face (GGUF)</h2>
+          <div id="section-lmstudio" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>LM Studio — search Hugging Face ({{ 'GGUF & MLX' if hp.get('supports_mlx') else 'GGUF' }})</h2>
+              {{ backend_badge(hb.get('lmstudio')) }}
+            </div>
             <p class="hint">
-              LM Studio has no catalog API of its own, but it installs GGUF repos straight
-              from Hugging Face — so this searches the same public GGUF index and downloads
+              LM Studio has no catalog API of its own, but it installs GGUF{% if hp.get('supports_mlx') %} and Apple Silicon MLX{% endif %} repos straight
+              from Hugging Face — so this searches the public index and downloads
               the chosen repo via <code class="inline-code">lms get</code>, auto-picking a
               quantization. Real download sizes shown up front. Or, below, resolve an exact
               or fuzzy name / full HF URL directly.
@@ -245,8 +391,11 @@
             </form>
           </div>
 
-          <div class="console-card span-all">
-            <h2>KoboldCPP — search Hugging Face (GGUF)</h2>
+          <div id="section-kobold" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>KoboldCPP — search Hugging Face (GGUF)</h2>
+              {{ backend_badge(hb.get('kobold')) }}
+            </div>
             <p class="hint">
               KoboldCPP is a llama.cpp server that loads a single GGUF at a time. Same source
               as LM Studio above — search Hugging Face's GGUF index and download the chosen
@@ -264,8 +413,14 @@
             </div>
           </div>
 
-          <div class="console-card span-all">
-            <h2>Ryzen AI NPU (FastFlowLM) — catalog</h2>
+          <div id="section-fastflowlm" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>Ryzen AI NPU (FastFlowLM) — catalog</h2>
+              {{ backend_badge(hb.get('fastflowlm')) }}
+            </div>
+            {% if hb.get('fastflowlm') and not hb.fastflowlm.supported %}
+            <div class="model-support-note unsupported">{{ hb.fastflowlm.reason }}</div>
+            {% endif %}
             <p class="hint">
               FastFlowLM ships its own fixed NPU catalog (searched here directly, not Hugging
               Face). Each result shows its real on-NPU size and whether it's already
@@ -292,7 +447,7 @@
     </main>
   </div>
 
-  <script src="{{ asset('system_stats.js') }}"></script>
+  {% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}
   <script src="{{ asset('downloads.js') }}"></script>
 </body>
 </html>

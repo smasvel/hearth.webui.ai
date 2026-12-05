@@ -11,25 +11,8 @@
 <body class="models-page model-tests-page">
   <div class="app"><main class="chat">
     <header class="chat-header">
-      <a href="{{ url_for('index') }}" class="icon-btn text-icon-btn" title="Back to chat">&larr; Chat</a>
-      <nav class="console-tabs">
-        {% if agentic_workflow_enabled %}<a class="console-tab" href="{{ url_for('agents_page') }}">Agents</a>{% endif %}
-        <a class="console-tab" href="{{ url_for('models_page') }}">Models</a>
-        <a class="console-tab active" href="{{ url_for('model_tests_page') }}">Model tests</a>
-        <a class="console-tab" href="{{ url_for('downloads_page') }}">Downloads</a>
-        <a class="console-tab" href="{{ url_for('flm_converter_page') }}">Converter</a>
-        <a class="console-tab" href="{{ url_for('browse_history_page') }}">History</a>
-        <a class="console-tab" href="{{ url_for('metrics_page') }}">Metrics</a>
-        <a class="console-tab" href="{{ url_for('live_logs_page') }}">Live logs</a>
-        <a class="console-tab" href="{{ url_for('users_page') }}">Users</a>
-        <a class="console-tab" href="{{ url_for('settings_page') }}">Settings</a>
-      </nav>
-      <div id="system-stats" class="system-stats" title="System CPU / RAM / disk usage">
-        <span id="stat-cpu">CPU –</span>
-        <span id="stat-ram">RAM –</span>
-        <span id="stat-disk">Disk –</span>
-        <span id="stat-temp"></span>
-      </div>
+      {% include '_main_nav.html' %}
+      {% include '_system_stats.html' %}
       <div class="chat-header-actions" style="margin-left:auto;">
         <span class="hint">{{ username }}</span>
         <form method="post" action="{{ url_for('logout') }}" class="logout-form">
@@ -40,83 +23,139 @@
     </header>
     <div class="console-body">
       <div class="console-head"><h1>Model tests &amp; repairs</h1>
-        <p class="hint">Run compatibility checks, follow repair progress, and review saved results here. Model load and lifecycle controls remain on the Models page.</p>
+        <p class="hint">Browse all built-in and custom test scenarios, run model evaluations, follow live execution progress, and review saved results. Model load and lifecycle controls remain on the Models page.</p>
       </div>
-      <div class="model-test-tabs" role="tablist" aria-label="Model test suites">
-        <button type="button" class="console-tab active" role="tab" id="suite-compat-tab" aria-selected="true" aria-controls="model-tests" data-suite="all">Compatibility</button>
-        <button type="button" class="console-tab" role="tab" id="suite-complete-tab" aria-selected="false" aria-controls="model-tests" data-suite="complete">All tests</button>
-        <button type="button" class="console-tab" role="tab" id="suite-core-tab" aria-selected="false" aria-controls="model-tests" data-suite="core">Core checks</button>
-        <button type="button" class="console-tab" role="tab" id="suite-opencode-tab" aria-selected="false" aria-controls="model-tests" data-suite="opencode">Coding workflows</button>
-        <button type="button" class="console-tab" role="tab" id="suite-extra-tab" aria-selected="false" aria-controls="model-tests" data-suite="extra">Extra tool checks</button>
-        <button type="button" class="console-tab" role="tab" id="suite-tools-tab" aria-selected="false" aria-controls="model-tests" data-suite="tools">Tool-calling tests</button>
-        <button type="button" class="console-tab" role="tab" id="suite-iq-tab" aria-selected="false" aria-controls="model-tests" data-suite="iq">Model IQ</button>
-        <button type="button" class="console-tab" role="tab" id="suite-security-tab" aria-selected="false" aria-controls="model-tests" data-suite="security">Security testing</button>
-        <button type="button" class="console-tab" role="tab" id="suite-custom-tab" aria-selected="false" aria-controls="model-tests" data-suite="custom">Custom scenarios</button>
+      <div class="model-view-tabs model-tests-view-tabs" role="tablist" aria-label="Model tests sections">
+        <button type="button" class="model-view-tab active" role="tab" id="model-tests-view-execution-tab"
+                aria-selected="true" aria-controls="model-tests-execution-view"
+                data-model-tests-view="execution">
+          Execution &amp; results <span id="model-tests-running-pill" class="model-tests-tab-pill running" hidden>Running</span>
+        </button>
+        <button type="button" class="model-view-tab" role="tab" id="model-tests-view-scenarios-tab"
+                aria-selected="false" aria-controls="model-tests-scenarios-view"
+                data-model-tests-view="scenarios">
+          Test scenarios <span id="model-tests-scenarios-count-pill" class="model-tests-tab-pill"></span>
+        </button>
       </div>
-      <section class="console-card model-test-panel" id="model-tests" aria-labelledby="model-tests-heading">
-        <h2 id="model-tests-heading">Test progress and results</h2>
-        <p id="suite-description" class="hint">Run chat, streaming, tool choices, typed arguments, file-tool contracts,
-          long OpenCode build workflows, question/choice prompts, checkpoint resume, recovery from failures,
-          large-code input, and context-limit checks. Question answers and tool results are simulated.
-          Dependent steps stop if an earlier step fails. Models are tested sequentially; local
-          loads unload other local chat models and leave the final local model loaded.
-          Returned tools are inspected; no generated shell commands or project changes are executed.</p>
-        <div class="model-test-controls">
-          <label id="auto-repair-control"><input id="tests-auto-repair" type="checkbox" /> Automatically try verified compatibility repairs (optional)</label>
-          <label>Model to test <select id="tests-model" class="panel-input" aria-label="Model to test"><option value="">Loading installed models…</option></select></label>
-          <button id="tests-run" type="button" class="panel-btn">Run tests for selected model</button>
-          <button id="tests-cancel" type="button" class="panel-btn" disabled>Cancel after current request</button>
-          <label>Reports <select id="tests-history" class="panel-input" aria-label="Reports to view, download, or delete"></select></label>
-          <a id="tests-download" class="panel-btn" hidden>Download report</a>
-          <button id="tests-delete" type="button" class="panel-btn" disabled>Delete selected report</button>
+
+      <div id="model-tests-execution-view" role="tabpanel" aria-labelledby="model-tests-view-execution-tab" data-model-tests-panel="execution">
+        <div class="model-test-tabs" role="tablist" aria-label="Model test suites">
+          <button type="button" class="console-tab active" role="tab" id="suite-compat-tab" aria-selected="true" aria-controls="model-tests" data-suite="all">Compatibility</button>
+          <button type="button" class="console-tab" role="tab" id="suite-complete-tab" aria-selected="false" aria-controls="model-tests" data-suite="complete">All tests</button>
+          <button type="button" class="console-tab" role="tab" id="suite-core-tab" aria-selected="false" aria-controls="model-tests" data-suite="core">Core checks</button>
+          <button type="button" class="console-tab" role="tab" id="suite-opencode-tab" aria-selected="false" aria-controls="model-tests" data-suite="opencode">Coding workflows</button>
+          <button type="button" class="console-tab" role="tab" id="suite-extra-tab" aria-selected="false" aria-controls="model-tests" data-suite="extra">Extra tool checks</button>
+          <button type="button" class="console-tab" role="tab" id="suite-tools-tab" aria-selected="false" aria-controls="model-tests" data-suite="tools">Tool-calling tests</button>
+          <button type="button" class="console-tab" role="tab" id="suite-iq-tab" aria-selected="false" aria-controls="model-tests" data-suite="iq">Model IQ</button>
+          <button type="button" class="console-tab" role="tab" id="suite-security-tab" aria-selected="false" aria-controls="model-tests" data-suite="security">Security testing</button>
+          <button type="button" class="console-tab" role="tab" id="suite-custom-tab" aria-selected="false" aria-controls="model-tests" data-suite="custom">Custom scenarios</button>
         </div>
-        <p id="tests-delete-status" class="hint" role="status" aria-live="polite"></p>
-        <p id="suite-note" class="hint">Automatic repair applies a reversible per-model tool-instruction profile,
-          reruns failed checks, and keeps it only if results improve. It cannot retrain a model
-          or repair arbitrary application code. Repairs affect Hearth requests and local
-          compatibility proxies; clients connecting directly to remote servers need their own
-          configuration. Reports keep the latest 30 runs. Use Reset repair here from a model card to undo it.</p>
-        <p id="tests-status" role="status" aria-live="polite">Choose a model to run its tests. Test Model on a model card runs that model with automatic repair off.</p>
-        <div id="tests-repairs" class="hint"></div>
-        <div class="model-test-results" role="region" aria-label="Model test results" tabindex="0"><table id="tests-table" aria-label="Model test results" hidden>
-          <thead><tr><th scope="col">Check</th><th scope="col">Test description</th><th scope="col">Mode</th><th scope="col">Attempt</th><th scope="col">Result</th><th scope="col">Seconds</th><th scope="col">Details</th></tr></thead>
-          <tbody id="tests-results"></tbody>
-        </table></div>
+        <section class="console-card model-test-panel" id="model-tests" aria-labelledby="model-tests-heading">
+          <h2 id="model-tests-heading">Test execution progress and results</h2>
+          <p id="suite-description" class="hint">Run chat, streaming, tool choices, typed arguments, file-tool contracts,
+            long OpenCode build workflows, question/choice prompts, checkpoint resume, recovery from failures,
+            large-code input, and context-limit checks. Question answers and tool results are simulated.
+            Dependent steps stop if an earlier step fails. Models are tested sequentially; local
+            loads unload other local chat models and leave the final local model loaded.
+            Returned tools are inspected; no generated shell commands or project changes are executed.</p>
+          <div class="model-test-controls">
+            <label id="auto-repair-control"><input id="tests-auto-repair" type="checkbox" /> Automatically try verified compatibility repairs (optional)</label>
+            <label>Model to test <select id="tests-model" class="panel-input" aria-label="Model to test"><option value="">Loading installed models…</option></select></label>
+            <button id="tests-run" type="button" class="panel-btn">Run tests for selected model</button>
+            <button id="tests-cancel" type="button" class="panel-btn" disabled>Cancel after current request</button>
+            <label>Reports <select id="tests-history" class="panel-input" aria-label="Reports to view, download, or delete"></select></label>
+            <a id="tests-download" class="panel-btn" hidden>Download report</a>
+            <button id="tests-delete" type="button" class="panel-btn" disabled>Delete selected report</button>
+          </div>
+          <p id="tests-delete-status" class="hint" role="status" aria-live="polite"></p>
+          <p id="suite-note" class="hint">Automatic repair applies a reversible per-model tool-instruction profile,
+            reruns failed checks, and keeps it only if results improve. It cannot retrain a model
+            or repair arbitrary application code. Repairs affect Hearth requests and local
+            compatibility proxies; clients connecting directly to remote servers need their own
+            configuration. Reports keep the latest 30 runs. Use Reset repair here from a model card to undo it.</p>
+          <p id="tests-status" role="status" aria-live="polite">Choose a model to run its tests. Test Model on a model card runs that model with automatic repair off.</p>
+          <div id="tests-repairs" class="hint"></div>
+          <div class="model-test-results" role="region" aria-label="Model test results" tabindex="0"><table id="tests-table" aria-label="Model test results" hidden>
+            <thead><tr><th scope="col">Check</th><th scope="col">Test description</th><th scope="col">Mode</th><th scope="col">Attempt</th><th scope="col">Result</th><th scope="col">Seconds</th><th scope="col">Details</th></tr></thead>
+            <tbody id="tests-results"></tbody>
+          </table></div>
+        </section>
+      </div>
+
+      <section id="model-tests-scenarios-view" class="model-test-panel" role="tabpanel"
+               aria-labelledby="model-tests-view-scenarios-tab" data-model-tests-panel="scenarios" hidden>
+        <div class="scenarios-tab-layout">
+          <div class="console-card scenarios-catalog-card">
+            <div class="scenario-catalog-head">
+              <div>
+                <h2>Test scenarios</h2>
+                <p class="hint">All built-in validation checks and saved custom scenarios available in Hearth, grouped by test type.</p>
+              </div>
+              <button id="scenario-assistant-toggle" type="button" class="panel-btn" aria-expanded="true" aria-controls="scenario-assistant-panel">Hide AI designer</button>
+            </div>
+            <div class="scenario-catalog-toolbar">
+              <input id="scenarios-catalog-search" class="panel-input" type="search"
+                     placeholder="Search by scenario name, description, or type…"
+                     aria-label="Search test scenarios" autocomplete="off" />
+              <label class="scenario-catalog-filter">Type of test
+                <select id="scenarios-catalog-type" class="panel-input" aria-label="Filter by type of test">
+                  <option value="">All test types</option>
+                </select>
+              </label>
+            </div>
+            <p id="scenarios-catalog-status" class="hint" role="status" aria-live="polite">Loading test scenarios…</p>
+            <div class="scenario-catalog-table-wrap" role="region" aria-label="Test scenarios catalog" tabindex="0">
+              <table id="scenarios-catalog-table" aria-label="Test scenarios catalog">
+                <thead>
+                  <tr>
+                    <th scope="col">Scenario name</th>
+                    <th scope="col">Description</th>
+                    <th scope="col">Type of test</th>
+                  </tr>
+                </thead>
+                <tbody id="scenarios-catalog-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <aside id="scenario-assistant-panel" class="console-card scenario-assistant-panel" aria-labelledby="scenario-assistant-title">
+            <header class="scenario-assistant-header">
+              <div>
+                <h2 id="scenario-assistant-title">Design a test with AI</h2>
+                <p class="hint">Draft a prompt and expected answer with a loaded model, then review before saving.</p>
+              </div>
+              <button id="scenario-assistant-close" class="icon-btn" type="button" aria-label="Hide AI designer" title="Hide AI designer">&times;</button>
+            </header>
+            <label class="scenario-assistant-model-label">Chat model
+              <select id="scenario-assistant-model" class="panel-input" aria-label="Chat model"><option value="">Choose a loaded model…</option></select>
+            </label>
+            <div id="scenario-assistant-log" class="scenario-assistant-log" role="log" aria-live="polite">
+              <p class="scenario-assistant-message assistant">Tell me what behavior you want to check. I can help shape it into a test question and an expected answer.</p>
+            </div>
+            <form id="scenario-assistant-chat-form" class="scenario-assistant-chat-form">
+              <textarea id="scenario-assistant-message" class="panel-input" rows="2" maxlength="4000" placeholder="Describe a behavior to test…" required></textarea>
+              <button id="scenario-assistant-send" class="panel-btn" type="submit">Send</button>
+            </form>
+            <form id="scenario-draft-form" class="scenario-draft-form" hidden>
+              <h3>Review the test scenario</h3>
+              <label>Name<input id="scenario-draft-name" class="panel-input" maxlength="120" required /></label>
+              <label>Test question<textarea id="scenario-draft-prompt" class="panel-input" rows="3" maxlength="5000" required></textarea></label>
+              <label>Expected answer<textarea id="scenario-draft-expected" class="panel-input" rows="2" maxlength="1000" required></textarea></label>
+              <label>Match rule<select id="scenario-draft-match" class="panel-input"><option value="contains">Response contains this answer</option><option value="exact">Response exactly matches this answer</option></select></label>
+              <div class="scenario-draft-actions"><button id="scenario-draft-save" class="panel-btn" type="submit">Save scenario</button><button id="scenario-draft-cancel" class="panel-btn secondary" type="button">Clear draft</button></div>
+            </form>
+            <section class="scenario-library-section" aria-labelledby="scenario-library-title">
+              <h3 id="scenario-library-title">Saved custom scenarios</h3>
+              <div id="scenario-library-status" class="hint" role="status"></div>
+              <div id="scenario-library-list" class="scenario-library-list"></div>
+            </section>
+          </aside>
+        </div>
       </section>
     </div>
-    <button id="scenario-assistant-toggle" class="scenario-assistant-toggle" type="button" aria-expanded="false" aria-controls="scenario-assistant-panel">Design a test with AI</button>
-    <aside id="scenario-assistant-panel" class="scenario-assistant-panel" role="dialog" aria-modal="false" aria-hidden="true" aria-labelledby="scenario-assistant-title" hidden inert>
-      <header class="scenario-assistant-header">
-        <div><h2 id="scenario-assistant-title">Test scenario assistant</h2><p class="hint">Draft a prompt and expected answer, then review before saving.</p></div>
-        <button id="scenario-assistant-close" class="icon-btn" type="button" aria-label="Close assistant">×</button>
-      </header>
-      <label class="scenario-assistant-model-label">Chat model
-        <select id="scenario-assistant-model" class="panel-input" aria-label="Chat model"><option value="">Choose a loaded model…</option></select>
-      </label>
-      <div id="scenario-assistant-log" class="scenario-assistant-log" role="log" aria-live="polite">
-        <p class="scenario-assistant-message assistant">Tell me what behavior you want to check. I can help shape it into a test question and an expected answer.</p>
-      </div>
-      <form id="scenario-assistant-chat-form" class="scenario-assistant-chat-form">
-        <textarea id="scenario-assistant-message" class="panel-input" rows="2" maxlength="4000" placeholder="Describe a behavior to test…" required></textarea>
-        <button id="scenario-assistant-send" class="panel-btn" type="submit">Send</button>
-      </form>
-      <form id="scenario-draft-form" class="scenario-draft-form" hidden>
-        <h3>Review the test scenario</h3>
-        <label>Name<input id="scenario-draft-name" class="panel-input" maxlength="120" required /></label>
-        <label>Test question<textarea id="scenario-draft-prompt" class="panel-input" rows="3" maxlength="5000" required></textarea></label>
-        <label>Expected answer<textarea id="scenario-draft-expected" class="panel-input" rows="2" maxlength="1000" required></textarea></label>
-        <label>Match rule<select id="scenario-draft-match" class="panel-input"><option value="contains">Response contains this answer</option><option value="exact">Response exactly matches this answer</option></select></label>
-        <div class="scenario-draft-actions"><button id="scenario-draft-save" class="panel-btn" type="submit">Save scenario</button><button id="scenario-draft-cancel" class="panel-btn secondary" type="button">Clear draft</button></div>
-      </form>
-      <section class="scenario-library-section" aria-labelledby="scenario-library-title">
-        <h3 id="scenario-library-title">Saved custom scenarios</h3>
-        <div id="scenario-library-status" class="hint" role="status"></div>
-        <div id="scenario-library-list" class="scenario-library-list"></div>
-      </section>
-    </aside>
   </main></div>
   <div id="toast" class="users-toast" style="display:none;"></div>
-  <script src="{{ asset('system_stats.js') }}"></script>
+  {% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}
   <script src="{{ asset('model_tests.js') }}"></script>
   <script src="{{ asset('model_select_search.js') }}"></script>
 </body>
