@@ -317,8 +317,8 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
         payload["frequency_penalty"] = frequency_penalty
     if tools:
         payload["tools"] = tools
-    for key in ("tool_choice", "parallel_tool_calls", "chat_template_kwargs", "stop", "top_p",
-                "presence_penalty", "seed", "repeat_penalty"):
+    for key in ("tool_choice", "parallel_tool_calls", "chat_template_kwargs", "enable_thinking",
+                "stop", "top_p", "presence_penalty", "seed", "repeat_penalty"):
         if options.get(key) is not None:
             payload[key] = options[key]
     try:

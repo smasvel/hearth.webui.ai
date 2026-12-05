@@ -2528,7 +2528,7 @@ def api_list_models():
         llamacpp_models = []
     for m in llamacpp_models:
         m["backend"] = "llamacpp"
-        m["enable_thinking"] = False
+        m["enable_thinking"] = _llamacpp_model_thinking_overrides().get(m.get("id"), True)
     models += llamacpp_models
     # Wan's sd.cpp CLI loads weights per generation rather than remaining resident
     # behind a Lemonade model slot. Expose it in inventory with its cache/readiness
@@ -2660,6 +2660,17 @@ def _kobold_model_thinking_overrides() -> dict[str, bool]:
     return {str(model_id): value for model_id, value in data.items()
             if isinstance(model_id, str) and isinstance(value, bool)}
 
+def _llamacpp_model_thinking_overrides() -> dict[str, bool]:
+    raw = settings_store.get("llamacpp_model_thinking_overrides") or "{}"
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(model_id): value for model_id, value in data.items()
+            if isinstance(model_id, str) and isinstance(value, bool)}
+
 
 @app.post("/api/models/thinking")
 @admin_required
@@ -2671,11 +2682,12 @@ def api_set_model_thinking():
     if not isinstance(body.get("enabled"), bool):
         return jsonify({"error": "enabled must be a boolean"}), 400
     backend = body.get("backend", "lemonade")
-    if backend not in ("lemonade", "lmstudio", "q38rocm", "kobold"):
+    if backend not in ("lemonade", "lmstudio", "q38rocm", "kobold", "llamacpp"):
         return jsonify({"error": "unsupported backend"}), 400
     overrides = (_lmstudio_model_thinking_overrides() if backend == "lmstudio"
                  else _q38rocm_model_thinking_overrides() if backend == "q38rocm"
                  else _kobold_model_thinking_overrides() if backend == "kobold"
+                 else _llamacpp_model_thinking_overrides() if backend == "llamacpp"
                  else _lemonade_model_thinking_overrides())
     overrides[model_id] = body["enabled"]
     settings_store.set(backend + "_model_thinking_overrides", json.dumps(overrides, separators=(",", ":")))
@@ -7239,6 +7251,10 @@ def api_chat():
                     extra_kwargs["chat_template_kwargs"] = {"enable_thinking": False}
                 elif backend is q38rocm:
                     thinking = _q38rocm_model_thinking_overrides().get(model, False)
+                    extra_kwargs["enable_thinking"] = thinking
+                    extra_kwargs["chat_template_kwargs"] = {"enable_thinking": thinking}
+                elif backend is llamacpp:
+                    thinking = _llamacpp_model_thinking_overrides().get(model, True)
                     extra_kwargs["enable_thinking"] = thinking
                     extra_kwargs["chat_template_kwargs"] = {"enable_thinking": thinking}
                 if tools_list:
