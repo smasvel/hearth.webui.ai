@@ -21,6 +21,8 @@ entries=(
   "8000:vLLM API"
   "5001:KoboldCPP API"
   "13308:KoboldCPP shim"
+  "5016:llama.cpp API"
+  "13309:llama.cpp shim"
   "52625:FastFlowLM API"
   "52626:FastFlowLM shim"
   "8008:q38rocm llama-server"

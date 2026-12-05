@@ -930,13 +930,19 @@ are found in the Hugging Face hub cache (`~/.cache/huggingface/hub`) and the LM 
 models folder (`~/.lmstudio/models`). Multimodal projector files (`mmproj-*.gguf`) are
 skipped.
 
-Install the user service once:
+Install the user services once (adjust the checkout path in `llamacpp-shim.service` if
+not under `~/ai-webui`):
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.config/llamacpp
-cp deploy/systemd/llamacpp.service ~/.config/systemd/user/
+cp deploy/systemd/llamacpp.service deploy/systemd/llamacpp-shim.service ~/.config/systemd/user/
 systemctl --user daemon-reload
+systemctl --user enable --now llamacpp-shim.service
 ```
+
+`llamacpp-shim.service` runs on loopback port 13309 and wires Caddy's `:8448` llama.cpp
+gateway through the shim so OpenCode Desktop, Continue, and other LAN/Tailscale clients
+appear in **Live logs** and **Metrics** in real time.
 
 Set the `llama-server` binary path with the `llamacpp_binary` setting if it is not on
 `PATH`. Use a recent llama.cpp release for newer architectures
@@ -1473,13 +1479,19 @@ This keeps OpenCode's advertised limit aligned with the running Lemonade model a
 prevents compaction from triggering at a stale smaller context.
 An explicitly configured remote URL is preserved even when local runtimes are installed.
 
-Administrators can restart managed inference services from **Settings → Service
-controls → Restart all backends**. Hearth restarts LM Studio, Lemonade's gateway,
-vLLM, KoboldCPP, q38rocm, and FastFlowLM independently and reports each result.
-Use **Restart q38rocm** on its Settings card to restart only that service; it must
-already be loaded. A backend
+Administrators can navigate Settings by category tabs: **Backends** (grouped into Local
+backends and Remote hosted), **Chat & Research** (web search, chat request limits, image
+generation), **OpenCode & Clients** (default LAN model, compaction, context window),
+**Network & Access** (Tailscale configuration, Caddy LAN and Tailscale diagnostics), and
+**Services** (service restart controls and live per-backend start/stop status).
+
+Administrators can restart managed inference services from **Settings → Services → Service
+controls**. Hearth restarts selected backends (LM Studio, Lemonade's gateway,
+vLLM, KoboldCPP, q38rocm, and FastFlowLM) independently and reports each result.
+Use **Restart q38rocm** on its **Settings → Backends → q38rocm** card to restart only that
+service; it must already be loaded. A backend
 restart interrupts active inference and may require loading the model again. Use
-**Restart Hearth** in the same section to restart the web application; the page
+**Restart Hearth** in **Settings → Services** to restart the web application; the page
 disconnects briefly while the service comes back. Active agent tasks may be
 interrupted and can be resumed from Agents.
 

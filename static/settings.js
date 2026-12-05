@@ -3,6 +3,141 @@
   const BACKEND_ORDER = ["fastflowlm", "q38rocm", "lemonade", "lmstudio", "kobold", "vllm", "opencode"];
 
   const settingsForm = document.getElementById("settings-form");
+  const settingsSaveBar = document.querySelector(".settings-save-bar");
+  const settingsDirtyStatusEl = document.getElementById("settings-dirty-status");
+  const settingsTabs = [...document.querySelectorAll("[data-settings-tab]")];
+  const settingsPanels = [...document.querySelectorAll("[data-settings-panel]")];
+  const backendTabs = [...document.querySelectorAll("[data-backend-tab]")];
+  const backendPanels = [...document.querySelectorAll("[data-backend-panel]")];
+
+  let activeSection = "backends";
+  let activeBackend = "lmstudio";
+  let isDirty = false;
+
+  function setDirty(dirty, message) {
+    isDirty = dirty;
+    if (settingsSaveBar) settingsSaveBar.classList.toggle("is-dirty", dirty);
+    if (settingsDirtyStatusEl) {
+      settingsDirtyStatusEl.textContent = message || (dirty
+        ? "You have unsaved changes."
+        : "Overrides take effect immediately after saving.");
+    }
+  }
+
+  function updateHash() {
+    const nextHash = activeSection === "backends"
+      ? `#backends/${activeBackend}`
+      : `#${activeSection}`;
+    if (window.location.hash !== nextHash) {
+      history.replaceState(null, "", nextHash);
+    }
+  }
+
+  function selectSection(sectionId, { updateUrl = true } = {}) {
+    if (!settingsPanels.some((p) => p.dataset.settingsPanel === sectionId)) {
+      sectionId = "backends";
+    }
+    activeSection = sectionId;
+    for (const tab of settingsTabs) {
+      const selected = tab.dataset.settingsTab === sectionId;
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    for (const panel of settingsPanels) {
+      panel.hidden = panel.dataset.settingsPanel !== sectionId;
+    }
+    if (updateUrl) updateHash();
+  }
+
+  function selectBackend(backendId, { updateUrl = true } = {}) {
+    if (!backendPanels.some((p) => p.dataset.backendPanel === backendId)) {
+      backendId = "lmstudio";
+    }
+    activeBackend = backendId;
+    for (const tab of backendTabs) {
+      const selected = tab.dataset.backendTab === backendId;
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    for (const panel of backendPanels) {
+      panel.hidden = panel.dataset.backendPanel !== backendId;
+    }
+    if (updateUrl) updateHash();
+  }
+
+  function applyHashRoute() {
+    const raw = (window.location.hash || "").replace(/^#/, "").trim();
+    if (!raw) {
+      selectSection(activeSection, { updateUrl: false });
+      selectBackend(activeBackend, { updateUrl: false });
+      return;
+    }
+    const [sectionPart, backendPart] = raw.split("/");
+    if (settingsPanels.some((p) => p.dataset.settingsPanel === sectionPart)) {
+      selectSection(sectionPart, { updateUrl: false });
+      if (sectionPart === "backends" && backendPart && backendPanels.some((p) => p.dataset.backendPanel === backendPart)) {
+        selectBackend(backendPart, { updateUrl: false });
+      }
+      return;
+    }
+    // Allow direct #lmstudio / #kobold / #opencode hashes too.
+    if (backendPanels.some((p) => p.dataset.backendPanel === sectionPart)) {
+      selectSection("backends", { updateUrl: false });
+      selectBackend(sectionPart, { updateUrl: false });
+    }
+  }
+
+  function bindTabKeyboard(tabs, onSelect, orientation) {
+    const prevKey = orientation === "vertical" ? "ArrowUp" : "ArrowLeft";
+    const nextKey = orientation === "vertical" ? "ArrowDown" : "ArrowRight";
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("keydown", (event) => {
+        let nextIndex = null;
+        if (event.key === nextKey) nextIndex = (index + 1) % tabs.length;
+        else if (event.key === prevKey) nextIndex = (index - 1 + tabs.length) % tabs.length;
+        else if (event.key === "Home") nextIndex = 0;
+        else if (event.key === "End") nextIndex = tabs.length - 1;
+        if (nextIndex === null) return;
+        event.preventDefault();
+        const target = tabs[nextIndex];
+        onSelect(target);
+        target.focus();
+      });
+    });
+  }
+
+  settingsTabs.forEach((tab) => {
+    tab.addEventListener("click", () => selectSection(tab.dataset.settingsTab));
+  });
+  backendTabs.forEach((tab) => {
+    tab.addEventListener("click", () => selectBackend(tab.dataset.backendTab));
+  });
+  bindTabKeyboard(settingsTabs, (tab) => selectSection(tab.dataset.settingsTab), "horizontal");
+  bindTabKeyboard(backendTabs, (tab) => selectBackend(tab.dataset.backendTab), "vertical");
+  window.addEventListener("hashchange", applyHashRoute);
+  applyHashRoute();
+
+  function revealElementPanel(el) {
+    const section = el.closest("[data-settings-panel]");
+    if (section) selectSection(section.dataset.settingsPanel);
+    const backendPanel = el.closest("[data-backend-panel]");
+    if (backendPanel) selectBackend(backendPanel.dataset.backendPanel);
+  }
+
+  if (settingsForm) {
+    const onFormFieldEdit = (event) => {
+      const target = event.target;
+      if (!target || !target.matches("input, select, textarea")) return;
+      if (target.classList.contains("restart-backend-cb") || target.id === "restart-preserve-mandatory") return;
+      if (target.classList.contains("model-picker-search")) return;
+      setDirty(true);
+    };
+    settingsForm.addEventListener("input", onFormFieldEdit);
+    settingsForm.addEventListener("change", onFormFieldEdit);
+  }
+
   const restartBackendsBtn = document.getElementById("restart-backends");
   const restartQ38rocmBtn = document.getElementById("restart-q38rocm");
   const restartLlamacppBtn = document.getElementById("restart-llamacpp");
@@ -26,8 +161,8 @@
       if (lemonadeStatusEl && data.services) {
         const lemon = data.services.find(s => s.service.startsWith("Lemonade") && s.service !== "Lemonade");
         if (lemon) {
-          const statusColor = lemon.status === "active" ? "green" : lemon.status === "inactive" ? "orange" : "gray";
-          lemonadeStatusEl.innerHTML = `Lemonade service: <span style="color:${statusColor}">${escapeHtml(lemon.service)}</span> — <span style="color:${statusColor}">${escapeHtml(lemon.status)}</span>${lemon.detail ? " — " + escapeHtml(lemon.detail) : ""}`;
+          const statusClass = lemon.status === "active" ? "is-started" : lemon.status === "inactive" ? "is-inactive" : "";
+          lemonadeStatusEl.innerHTML = `Lemonade service: <span class="service-control-status ${statusClass}">${escapeHtml(lemon.service)} — ${escapeHtml(lemon.status)}</span>${lemon.detail ? " — " + escapeHtml(lemon.detail) : ""}`;
         }
       }
     } catch (e) { /* ignore */ }
@@ -45,11 +180,18 @@
         const status = escapeHtml(s.status);
         const canStart = s.status !== "started";
         const canStop = s.status === "started";
-        return `<div style="display: flex; align-items: center; gap: 8px; margin-bottom: 4px;">
-          <span style="min-width: 120px;">${name}</span>
-          <span style="min-width: 80px; color: ${s.status === 'started' ? 'green' : s.status === 'error' ? 'red' : 'gray'};">${status}</span>
+        const statusClass = (s.status === "started" || s.status === "active")
+          ? "is-started"
+          : s.status === "error"
+            ? "is-error"
+            : s.status === "inactive"
+              ? "is-inactive"
+              : "";
+        return `<div class="service-control-row">
+          <span class="service-control-name">${name}</span>
+          <span class="service-control-status ${statusClass}">${status}</span>
           ${canStart ? `<button class="panel-btn backend-start-btn" data-backend="${name}" type="button">Start</button>` : ''}
-          ${canStop ? `<button class="panel-btn backend-stop-btn" data-backend="${name}" type="button">Stop</button>` : ''}
+          ${canStop ? `<button class="panel-btn settings-btn-secondary backend-stop-btn" data-backend="${name}" type="button">Stop</button>` : ''}
         </div>`;
       }).join("");
       container.querySelectorAll(".backend-start-btn").forEach(btn => {
@@ -104,6 +246,7 @@
           restartBackendsBtn.disabled = false;
           restartHearthBtn.disabled = false;
           if (restartQ38rocmBtn) restartQ38rocmBtn.disabled = false;
+          if (restartLlamacppBtn) restartLlamacppBtn.disabled = false;
         }
       } catch (e) {
         clearInterval(interval);
@@ -117,6 +260,7 @@
     restartBackendsBtn.disabled = true;
     restartHearthBtn.disabled = true;
     if (restartQ38rocmBtn) restartQ38rocmBtn.disabled = true;
+    if (restartLlamacppBtn) restartLlamacppBtn.disabled = true;
     try {
       let body = {};
       if (url === "/api/admin/restart-backends") {
@@ -137,6 +281,7 @@
       restartBackendsBtn.disabled = false;
       restartHearthBtn.disabled = false;
       if (restartQ38rocmBtn) restartQ38rocmBtn.disabled = false;
+      if (restartLlamacppBtn) restartLlamacppBtn.disabled = false;
     }
   }
   restartBackendsBtn?.addEventListener("click", () => adminAction("/api/admin/restart-backends", "Restart selected backends"));
@@ -393,6 +538,7 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "failed to load settings");
       applySettings(data);
+      setDirty(false);
     } catch (err) {
       addSystemMessage(`Failed to load settings: ${err.message}`, true);
     }
@@ -400,6 +546,16 @@
 
   settingsForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    // Validate inputs across all tabs; if an invalid field is inside a hidden
+    // section or backend panel, switch to it so reportValidity() can highlight it.
+    const fields = [...settingsForm.querySelectorAll("input, select, textarea")];
+    const invalidField = fields.find((el) => !el.disabled && typeof el.checkValidity === "function" && !el.checkValidity());
+    if (invalidField) {
+      revealElementPanel(invalidField);
+      invalidField.focus();
+      invalidField.reportValidity();
+      return;
+    }
     settingsSaveBtn.disabled = true;
     try {
       const res = await fetch("/api/settings", {
@@ -457,6 +613,7 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "failed to save settings");
       applySettings(data);
+      setDirty(false, "All changes saved.");
       addSystemMessage("Settings saved.");
       await fetchModelsForDefault();
     } catch (err) {
@@ -469,7 +626,7 @@
   async function runTest(btn, resultEl, target, extra) {
     btn.disabled = true;
     resultEl.textContent = "Testing…";
-    resultEl.className = "hint";
+    resultEl.className = "hint settings-test-result";
     try {
       const res = await fetch("/api/settings/test", {
         method: "POST",
@@ -479,10 +636,10 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "test failed");
       resultEl.textContent = data.message;
-      resultEl.className = `hint ${data.ok ? "test-result-ok" : "test-result-fail"}`;
+      resultEl.className = `hint settings-test-result ${data.ok ? "test-result-ok" : "test-result-fail"}`;
     } catch (err) {
       resultEl.textContent = err.message;
-      resultEl.className = "hint test-result-fail";
+      resultEl.className = "hint settings-test-result test-result-fail";
     } finally {
       btn.disabled = false;
     }
@@ -526,7 +683,7 @@
     const btn = settingsTestOpencodeBtn;
     btn.disabled = true;
     settingsTestOpencodeResultEl.textContent = "Saving plan and key…";
-    settingsTestOpencodeResultEl.className = "hint";
+    settingsTestOpencodeResultEl.className = "hint settings-test-result";
     try {
       const res = await fetch("/api/settings", {
         method: "POST",
@@ -543,7 +700,7 @@
       }
     } catch (err) {
       settingsTestOpencodeResultEl.textContent = err.message;
-      settingsTestOpencodeResultEl.className = "hint test-result-fail";
+      settingsTestOpencodeResultEl.className = "hint settings-test-result test-result-fail";
       btn.disabled = false;
       return;
     }
@@ -571,10 +728,10 @@
       }
       settingsOpencodeKeyEl.value = "";
       settingsTestOpencodeResultEl.textContent = "Stored opencode.ai key removed; opencode.ai models disappear immediately.";
-      settingsTestOpencodeResultEl.className = "hint";
+      settingsTestOpencodeResultEl.className = "hint settings-test-result";
     } catch (err) {
       settingsTestOpencodeResultEl.textContent = err.message;
-      settingsTestOpencodeResultEl.className = "hint test-result-fail";
+      settingsTestOpencodeResultEl.className = "hint settings-test-result test-result-fail";
     } finally {
       opencodeClearKeyBtn.disabled = false;
     }
