@@ -198,6 +198,22 @@ CREATE INDEX IF NOT EXISTS idx_model_test_scenarios_enabled
     ON model_test_scenarios(enabled, updated_at DESC);
 COMMENT ON TABLE model_test_scenarios IS
     'User-authored model test prompts and expected answers, managed from the Model tests page.';
+CREATE TABLE IF NOT EXISTS model_test_catalog (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    test_type TEXT NOT NULL,
+    type_label TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'Normal',
+    suites JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source TEXT NOT NULL DEFAULT 'built-in',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE INDEX IF NOT EXISTS idx_model_test_catalog_type
+    ON model_test_catalog(test_type, sort_order, id);
+COMMENT ON TABLE model_test_catalog IS
+    'Built-in strictly unique, zero-clone executable model evaluation test scenarios (2,300+ checks across 23 domains including compatibility, workflows, reasoning, coding, extraction, tool calling, safety, 25 world languages, insurance, brokerage, automotive, general knowledge, history, world religions, image recognition & vision, software testing & QA, agentic workflows, and decision making), loaded from model_test_catalog_seed.sql during database creation.';
 CREATE TABLE IF NOT EXISTS model_resource_warnings (
     backend TEXT NOT NULL,
     model_id TEXT NOT NULL,

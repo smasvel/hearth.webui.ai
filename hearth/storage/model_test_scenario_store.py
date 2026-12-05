@@ -1,4 +1,5 @@
-"""PostgreSQL storage for user-authored model test scenarios."""
+"""PostgreSQL storage for built-in model test catalog and user-authored test scenarios."""
+import json
 import time
 import uuid
 
@@ -22,6 +23,68 @@ def init_db():
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_model_test_scenarios_enabled ON model_test_scenarios(enabled, updated_at DESC)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS model_test_catalog (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                test_type TEXT NOT NULL,
+                type_label TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'Normal',
+                suites JSONB NOT NULL DEFAULT '[]'::jsonb,
+                source TEXT NOT NULL DEFAULT 'built-in',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                enabled BOOLEAN NOT NULL DEFAULT TRUE
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_model_test_catalog_type ON model_test_catalog(test_type, sort_order, id)")
+        if database.MODEL_TEST_CATALOG_SEED_PATH.is_file():
+            conn.execute(database.MODEL_TEST_CATALOG_SEED_PATH.read_text(encoding="utf-8"))
+
+
+def seed_builtin_catalog():
+    """Apply model_test_catalog_seed.sql idempotently into PostgreSQL."""
+    if not database.MODEL_TEST_CATALOG_SEED_PATH.is_file():
+        return 0
+    with database.connect() as conn:
+        conn.execute(database.MODEL_TEST_CATALOG_SEED_PATH.read_text(encoding="utf-8"))
+        row = conn.execute("SELECT COUNT(*) AS c FROM model_test_catalog").fetchone()
+    return int(row["c"]) if row else 0
+
+
+def list_builtin_catalog():
+    """Return built-in model test scenarios persisted in PostgreSQL."""
+    with database.connect() as conn:
+        rows = conn.execute(
+            "SELECT id, name, description, test_type, type_label, mode, suites, source, enabled "
+            "FROM model_test_catalog ORDER BY sort_order ASC, id ASC"
+        ).fetchall()
+        if not rows and database.MODEL_TEST_CATALOG_SEED_PATH.is_file():
+            conn.execute(database.MODEL_TEST_CATALOG_SEED_PATH.read_text(encoding="utf-8"))
+            rows = conn.execute(
+                "SELECT id, name, description, test_type, type_label, mode, suites, source, enabled "
+                "FROM model_test_catalog ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
+    out = []
+    for row in rows:
+        suites = row["suites"]
+        if isinstance(suites, str):
+            try:
+                suites = json.loads(suites)
+            except ValueError:
+                suites = []
+        out.append({
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"],
+            "type": row["test_type"],
+            "type_label": row["type_label"],
+            "modes": row["mode"],
+            "suites": list(suites) if isinstance(suites, list) else [],
+            "source": row["source"] or "built-in",
+            "enabled": bool(row["enabled"]),
+        })
+    return out
 
 
 def list_scenarios(*, enabled_only=False, owner_id=None):

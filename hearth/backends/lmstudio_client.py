@@ -17,6 +17,7 @@ from pathlib import Path
 import requests
 from hearth.models import model_test_profiles
 
+from hearth.core import compute_placement
 from hearth.storage import model_metadata_store
 from hearth.integrations import hf_auth
 from hearth.storage import settings_store
@@ -152,32 +153,15 @@ def owns_model(model_id: str) -> bool:
 
 
 def default_gpu_offload(model_key: str) -> str:
-    """Reserve runtime headroom when weights approach an AMD UMA GPU's budget."""
+    """Automatically choose safe GPU/CPU offload based on host hardware and model size."""
     try:
-        devices = list(Path('/sys/class/drm').glob('card[0-9]*/device/mem_info_gtt_total'))
-        if len(devices) != 1:
-            return 'max'
-        device = devices[0].parent
-        gtt = int(devices[0].read_text())
-        vram = int((device / 'mem_info_vram_total').read_text())
-        # Only adjust integrated/shared-memory GPUs, not discrete GPU placement.
-        if not 0 < vram < gtt:
-            return 'max'
-        catalog = json.loads(_run_lms(['ls', '--json'], timeout=15))
-        model = next((m for m in catalog if m.get('modelKey') == model_key), {})
-        size = model.get('sizeBytes')
-        # Large vision models need LM Studio's automatic placement: forcing full GPU
-        # offload on a UMA GPU aborts the engine with vk::DeviceLostError mid-load.
-        if model.get('vision') or (isinstance(size, (int, float)) and size > 14_000_000_000):
-            return 'auto'
-        budget = (gtt + vram) * 0.75
-        if isinstance(size, (int, float)) and size > budget > 0:
-            # Round down so the chosen ratio cannot exceed the weight budget.
-            ratio = int(100 * budget / size) / 100
-            return str(ratio) if ratio > 0 else 'off'
+        catalog = json.loads(_run_lms(["ls", "--json"], timeout=15))
+        model = next((m for m in catalog if m.get("modelKey") == model_key), {})
+        size_bytes = model.get("sizeBytes")
+        size_gb = float(size_bytes) / 1e9 if isinstance(size_bytes, (int, float)) and size_bytes > 0 else None
+        return compute_placement.lmstudio_gpu_offload(size_gb, vision=bool(model.get("vision")))
     except (OSError, ValueError, TypeError, LMStudioError):
-        pass
-    return 'max'
+        return compute_placement.lmstudio_gpu_offload(None)
 
 
 def model_size_gb(model_key: str) -> float | None:
@@ -226,9 +210,16 @@ def load_model(
     if isinstance(parallel, int) and parallel > 0:
         args += ["--parallel", str(parallel)]
     offload = gpu if gpu is not None else default_gpu_offload(model_key)
+    load_args = list(args)
     if offload != "auto":
-        args += ["--gpu", str(offload)]
-    _run_lms(args, timeout=900)
+        load_args += ["--gpu", str(offload)]
+    try:
+        _run_lms(load_args, timeout=900)
+    except LMStudioError as exc:
+        if gpu is None and str(offload) != "off" and compute_placement.is_gpu_load_error(str(exc)):
+            _run_lms(list(args) + ["--gpu", "off"], timeout=900)
+            return
+        raise
 
 
 def unload_model(identifier: str) -> None:

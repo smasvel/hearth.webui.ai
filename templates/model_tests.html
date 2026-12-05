@@ -40,24 +40,36 @@
 
       <div id="model-tests-execution-view" role="tabpanel" aria-labelledby="model-tests-view-execution-tab" data-model-tests-panel="execution">
         <div class="model-test-tabs" role="tablist" aria-label="Model test suites">
-          <button type="button" class="console-tab active" role="tab" id="suite-compat-tab" aria-selected="true" aria-controls="model-tests" data-suite="all">Compatibility</button>
-          <button type="button" class="console-tab" role="tab" id="suite-complete-tab" aria-selected="false" aria-controls="model-tests" data-suite="complete">All tests</button>
+          <button type="button" class="console-tab active" role="tab" id="suite-complete-tab" aria-selected="true" aria-controls="model-tests" data-suite="complete">All tests</button>
+          <button type="button" class="console-tab" role="tab" id="suite-compat-tab" aria-selected="false" aria-controls="model-tests" data-suite="all">Compatibility</button>
           <button type="button" class="console-tab" role="tab" id="suite-core-tab" aria-selected="false" aria-controls="model-tests" data-suite="core">Core checks</button>
           <button type="button" class="console-tab" role="tab" id="suite-opencode-tab" aria-selected="false" aria-controls="model-tests" data-suite="opencode">Coding workflows</button>
           <button type="button" class="console-tab" role="tab" id="suite-extra-tab" aria-selected="false" aria-controls="model-tests" data-suite="extra">Extra tool checks</button>
           <button type="button" class="console-tab" role="tab" id="suite-tools-tab" aria-selected="false" aria-controls="model-tests" data-suite="tools">Tool-calling tests</button>
           <button type="button" class="console-tab" role="tab" id="suite-iq-tab" aria-selected="false" aria-controls="model-tests" data-suite="iq">Model IQ</button>
           <button type="button" class="console-tab" role="tab" id="suite-security-tab" aria-selected="false" aria-controls="model-tests" data-suite="security">Security testing</button>
+          <button type="button" class="console-tab" role="tab" id="suite-instruction-tab" aria-selected="false" aria-controls="model-tests" data-suite="instruction">Instruction &amp; formatting</button>
+          <button type="button" class="console-tab" role="tab" id="suite-reasoning-ext-tab" aria-selected="false" aria-controls="model-tests" data-suite="reasoning_ext">Extended reasoning</button>
+          <button type="button" class="console-tab" role="tab" id="suite-coding-ext-tab" aria-selected="false" aria-controls="model-tests" data-suite="coding_ext">Code &amp; debugging</button>
+          <button type="button" class="console-tab" role="tab" id="suite-extraction-tab" aria-selected="false" aria-controls="model-tests" data-suite="extraction">Extraction &amp; grounding</button>
+          <button type="button" class="console-tab" role="tab" id="suite-tools-ext-tab" aria-selected="false" aria-controls="model-tests" data-suite="tools_ext">Extended tool calling</button>
+          <button type="button" class="console-tab" role="tab" id="suite-safety-ext-tab" aria-selected="false" aria-controls="model-tests" data-suite="safety_ext">Extended safety &amp; injection</button>
+          <button type="button" class="console-tab" role="tab" id="suite-language-tab" aria-selected="false" aria-controls="model-tests" data-suite="language">Languages &amp; multi-turn</button>
+          <button type="button" class="console-tab" role="tab" id="suite-insurance-tab" aria-selected="false" aria-controls="model-tests" data-suite="insurance">Insurance</button>
+          <button type="button" class="console-tab" role="tab" id="suite-brokerage-tab" aria-selected="false" aria-controls="model-tests" data-suite="brokerage">Brokerage</button>
+          <button type="button" class="console-tab" role="tab" id="suite-auto-tab" aria-selected="false" aria-controls="model-tests" data-suite="auto">Automotive</button>
+          <button type="button" class="console-tab" role="tab" id="suite-general-knowledge-tab" aria-selected="false" aria-controls="model-tests" data-suite="general_knowledge">General knowledge</button>
+          <button type="button" class="console-tab" role="tab" id="suite-history-tab" aria-selected="false" aria-controls="model-tests" data-suite="history">History</button>
+          <button type="button" class="console-tab" role="tab" id="suite-religion-tab" aria-selected="false" aria-controls="model-tests" data-suite="religion">World religions</button>
+          <button type="button" class="console-tab" role="tab" id="suite-vision-tab" aria-selected="false" aria-controls="model-tests" data-suite="vision">Image recognition &amp; vision</button>
+          <button type="button" class="console-tab" role="tab" id="suite-testing-tab" aria-selected="false" aria-controls="model-tests" data-suite="testing">Software testing &amp; QA</button>
+          <button type="button" class="console-tab" role="tab" id="suite-agentic-tab" aria-selected="false" aria-controls="model-tests" data-suite="agentic">Agentic workflows</button>
+          <button type="button" class="console-tab" role="tab" id="suite-decision-making-tab" aria-selected="false" aria-controls="model-tests" data-suite="decision_making">Decision making</button>
           <button type="button" class="console-tab" role="tab" id="suite-custom-tab" aria-selected="false" aria-controls="model-tests" data-suite="custom">Custom scenarios</button>
         </div>
         <section class="console-card model-test-panel" id="model-tests" aria-labelledby="model-tests-heading">
           <h2 id="model-tests-heading">Test execution progress and results</h2>
-          <p id="suite-description" class="hint">Run chat, streaming, tool choices, typed arguments, file-tool contracts,
-            long OpenCode build workflows, question/choice prompts, checkpoint resume, recovery from failures,
-            large-code input, and context-limit checks. Question answers and tool results are simulated.
-            Dependent steps stop if an earlier step fails. Models are tested sequentially; local
-            loads unload other local chat models and leave the final local model loaded.
-            Returned tools are inspected; no generated shell commands or project changes are executed.</p>
+          <p id="suite-description" class="hint">Run the full 2,300+ unique-scenario benchmark across all 23 domains in one report: compatibility checks, OpenCode coding workflows, Model IQ, security probes, instruction formatting, extended reasoning, multi-language coding &amp; debugging, extraction &amp; grounding, extended tool calling, extended safety, 25 world languages, insurance, brokerage, automotive, general knowledge, history, world religions, image recognition &amp; vision, software testing &amp; QA, agentic workflows, and decision making. Question answers and tool results are simulated; no generated tools or actions execute.</p>
           <div class="model-test-controls">
             <label id="auto-repair-control"><input id="tests-auto-repair" type="checkbox" /> Automatically try verified compatibility repairs (optional)</label>
             <label>Model to test <select id="tests-model" class="panel-input" aria-label="Model to test"><option value="">Loading installed models…</option></select></label>
@@ -74,6 +86,23 @@
             compatibility proxies; clients connecting directly to remote servers need their own
             configuration. Reports keep the latest 30 runs. Use Reset repair here from a model card to undo it.</p>
           <p id="tests-status" role="status" aria-live="polite">Choose a model to run its tests. Test Model on a model card runs that model with automatic repair off.</p>
+          <div id="tests-progress-summary" class="tests-progress-summary" aria-label="Test execution progress" hidden>
+            <div class="tests-progress-metrics">
+              <div class="tests-metric-card"><span class="tests-metric-label">Total tests</span><strong id="tests-metric-total" class="tests-metric-value">0</strong></div>
+              <div class="tests-metric-card"><span class="tests-metric-label">Completed</span><strong id="tests-metric-completed" class="tests-metric-value">0</strong></div>
+              <div class="tests-metric-card passed"><span class="tests-metric-label">Passed</span><strong id="tests-metric-passed" class="tests-metric-value">0</strong></div>
+              <div class="tests-metric-card failed"><span class="tests-metric-label">Failed</span><strong id="tests-metric-failed" class="tests-metric-value">0</strong></div>
+              <div id="tests-metric-blocked-wrap" class="tests-metric-card blocked" hidden><span class="tests-metric-label">Blocked</span><strong id="tests-metric-blocked" class="tests-metric-value">0</strong></div>
+            </div>
+            <div class="tests-progress-bar-row">
+              <div id="tests-progress-track" class="tests-progress-track" role="progressbar" aria-label="Completed tests" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="tests-progress-fill-pass" class="tests-progress-fill pass" style="width:0%"></div>
+                <div id="tests-progress-fill-fail" class="tests-progress-fill fail" style="width:0%"></div>
+                <div id="tests-progress-fill-blocked" class="tests-progress-fill blocked" style="width:0%"></div>
+              </div>
+              <span id="tests-progress-pct" class="tests-progress-pct">0%</span>
+            </div>
+          </div>
           <div id="tests-repairs" class="hint"></div>
           <div class="model-test-results" role="region" aria-label="Model test results" tabindex="0"><table id="tests-table" aria-label="Model test results" hidden>
             <thead><tr><th scope="col">Check</th><th scope="col">Test description</th><th scope="col">Mode</th><th scope="col">Attempt</th><th scope="col">Result</th><th scope="col">Seconds</th><th scope="col">Details</th></tr></thead>
@@ -102,6 +131,13 @@
                   <option value="">All test types</option>
                 </select>
               </label>
+              <label class="scenario-catalog-filter">Mode
+                <select id="scenarios-catalog-mode" class="panel-input" aria-label="Filter by execution mode">
+                  <option value="">All modes</option>
+                  <option value="Normal">Normal</option>
+                  <option value="Streaming">Streaming</option>
+                </select>
+              </label>
             </div>
             <p id="scenarios-catalog-status" class="hint" role="status" aria-live="polite">Loading test scenarios…</p>
             <div class="scenario-catalog-table-wrap" role="region" aria-label="Test scenarios catalog" tabindex="0">
@@ -115,6 +151,20 @@
                 </thead>
                 <tbody id="scenarios-catalog-body"></tbody>
               </table>
+            </div>
+            <div id="scenarios-catalog-pagination" class="scenario-catalog-pagination" hidden>
+              <label class="scenario-catalog-filter">Per page
+                <select id="scenarios-page-size" class="panel-input" aria-label="Scenarios per page">
+                  <option value="50">50</option>
+                  <option value="100" selected>100</option>
+                  <option value="250">250</option>
+                </select>
+              </label>
+              <div class="scenario-catalog-page-controls">
+                <button id="scenarios-page-prev" type="button" class="panel-btn secondary" disabled>Previous</button>
+                <span id="scenarios-page-info" class="hint" aria-live="polite">Page 1 of 1</span>
+                <button id="scenarios-page-next" type="button" class="panel-btn secondary" disabled>Next</button>
+              </div>
             </div>
           </div>
 

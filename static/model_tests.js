@@ -3,8 +3,9 @@
   const el = id => document.getElementById(id);
   const defaultTestModel = {backend: "lemonade", id: "Ornith-1.5-9B-GGUF"};
   const activeStates = new Set(["loading", "running", "repairing", "cancelling"]);
-  let job = null, running = false, starting = false, timer = null, selectedSuite = "all";
+  let job = null, running = false, starting = false, timer = null, selectedSuite = "complete";
   let activeView = "execution", catalogScenarios = [], catalogTypes = [];
+  let catalogPage = 1, catalogPageSize = 100;
 
   const viewTabs = [...document.querySelectorAll("[data-model-tests-view]")];
   const viewPanels = [...document.querySelectorAll("[data-model-tests-panel]")];
@@ -18,7 +19,8 @@
     for (const panel of viewPanels) {
       panel.hidden = panel.dataset.modelTestsPanel !== activeView;
     }
-    if (activeView === "scenarios" && scenarioPanel && !scenarioPanel.hidden) {
+    const assistantPanel = el("scenario-assistant-panel");
+    if (activeView === "scenarios" && assistantPanel && !assistantPanel.hidden) {
       loadScenarioChatModels();
       loadScenarios();
     }
@@ -37,20 +39,32 @@
     setView(initialHash === "scenarios" ? "scenarios" : "execution", {updateHash: false});
   }
 
-  function renderScenarioCatalog() {
+  function renderScenarioCatalog({resetPage = false, scrollTop = false} = {}) {
     const tbody = el("scenarios-catalog-body");
     const status = el("scenarios-catalog-status");
     const countPill = el("model-tests-scenarios-count-pill");
+    const pager = el("scenarios-catalog-pagination");
+    const prevBtn = el("scenarios-page-prev");
+    const nextBtn = el("scenarios-page-next");
+    const pageInfo = el("scenarios-page-info");
     if (!tbody) return;
-    if (countPill) countPill.textContent = catalogScenarios.length ? String(catalogScenarios.length) : "";
+    if (resetPage) catalogPage = 1;
+    if (countPill) countPill.textContent = catalogScenarios.length ? catalogScenarios.length.toLocaleString() : "";
     const query = (el("scenarios-catalog-search")?.value || "").trim().toLocaleLowerCase();
     const typeFilter = el("scenarios-catalog-type")?.value || "";
+    const modeFilter = el("scenarios-catalog-mode")?.value || "";
     const filtered = catalogScenarios.filter(item => {
       if (typeFilter && item.type !== typeFilter) return false;
+      if (modeFilter && (item.modes || "") !== modeFilter) return false;
       if (!query) return true;
       const hay = `${item.name || ""} ${item.description || ""} ${item.type_label || ""} ${item.modes || ""}`.toLocaleLowerCase();
       return hay.includes(query);
     });
+    const totalPages = Math.max(1, Math.ceil(filtered.length / catalogPageSize));
+    if (catalogPage > totalPages) catalogPage = totalPages;
+    if (catalogPage < 1) catalogPage = 1;
+    const startIdx = (catalogPage - 1) * catalogPageSize;
+    const pageItems = filtered.slice(startIdx, startIdx + catalogPageSize);
     tbody.replaceChildren();
     if (!filtered.length) {
       const row = document.createElement("tr");
@@ -61,7 +75,8 @@
       row.appendChild(td);
       tbody.appendChild(row);
     } else {
-      for (const item of filtered) {
+      const frag = document.createDocumentFragment();
+      for (const item of pageItems) {
         const row = document.createElement("tr");
         const nameCell = cell(row, "Scenario name", item.name || "", "scenario-catalog-name");
         if (item.source === "custom" && item.enabled === false) {
@@ -82,11 +97,33 @@
           modeNote.textContent = item.modes;
           typeCell.appendChild(modeNote);
         }
-        tbody.appendChild(row);
+        frag.appendChild(row);
       }
+      tbody.appendChild(frag);
+    }
+    if (scrollTop) {
+      const wrap = tbody.closest(".scenario-catalog-table-wrap");
+      if (wrap) wrap.scrollTop = 0;
+    }
+    if (pager) {
+      pager.hidden = filtered.length === 0;
+      if (prevBtn) prevBtn.disabled = catalogPage <= 1;
+      if (nextBtn) nextBtn.disabled = catalogPage >= totalPages;
+      if (pageInfo) pageInfo.textContent = `Page ${catalogPage.toLocaleString()} of ${totalPages.toLocaleString()}`;
     }
     if (status) {
-      status.textContent = `Showing ${filtered.length} of ${catalogScenarios.length} test scenario${catalogScenarios.length === 1 ? "" : "s"}.`;
+      if (!filtered.length) {
+        status.textContent = `Showing 0 of ${catalogScenarios.length.toLocaleString()} test scenario${catalogScenarios.length === 1 ? "" : "s"}.`;
+      } else {
+        const rangeStart = (startIdx + 1).toLocaleString();
+        const rangeEnd = (startIdx + pageItems.length).toLocaleString();
+        const totalLabel = catalogScenarios.length.toLocaleString();
+        if (filtered.length === catalogScenarios.length) {
+          status.textContent = `Showing ${rangeStart}–${rangeEnd} of ${totalLabel} test scenarios.`;
+        } else {
+          status.textContent = `Showing ${rangeStart}–${rangeEnd} of ${filtered.length.toLocaleString()} matching (${totalLabel} total) test scenarios.`;
+        }
+      }
     }
   }
 
@@ -102,42 +139,80 @@
         typeSelect.replaceChildren(new Option("All test types", ""));
         for (const t of catalogTypes) {
           const count = catalogScenarios.filter(item => item.type === t.id).length;
-          typeSelect.appendChild(new Option(`${t.label} (${count})`, t.id));
+          typeSelect.appendChild(new Option(`${t.label} (${count.toLocaleString()})`, t.id));
         }
         if ([...typeSelect.options].some(o => o.value === current)) typeSelect.value = current;
       }
-      renderScenarioCatalog();
+      renderScenarioCatalog({resetPage: true});
     } catch (error) {
       if (status) status.textContent = `Could not load test scenarios: ${error.message}`;
     }
   }
 
-  el("scenarios-catalog-search")?.addEventListener("input", renderScenarioCatalog);
-  el("scenarios-catalog-type")?.addEventListener("change", renderScenarioCatalog);
+  el("scenarios-catalog-search")?.addEventListener("input", () => renderScenarioCatalog({resetPage: true}));
+  el("scenarios-catalog-type")?.addEventListener("change", () => renderScenarioCatalog({resetPage: true}));
+  el("scenarios-catalog-mode")?.addEventListener("change", () => renderScenarioCatalog({resetPage: true}));
+  el("scenarios-page-size")?.addEventListener("change", e => {
+    const next = parseInt(e.target.value, 10);
+    if (Number.isFinite(next) && next > 0) {
+      catalogPageSize = next;
+      renderScenarioCatalog({resetPage: true, scrollTop: true});
+    }
+  });
+  el("scenarios-page-prev")?.addEventListener("click", () => {
+    if (catalogPage > 1) {
+      catalogPage -= 1;
+      renderScenarioCatalog({scrollTop: true});
+    }
+  });
+  el("scenarios-page-next")?.addEventListener("click", () => {
+    catalogPage += 1;
+    renderScenarioCatalog({scrollTop: true});
+  });
   const suiteDescriptions = {
+    complete: ["Run the full 2,300+ unique-scenario benchmark across all 23 domains in one report: all 140 standard compatibility, coding workflow, IQ, and security checks PLUS 2,183 strictly unique, non-duplicated extended & multi-domain tests across instruction formatting, reasoning, multi-language coding & debugging, extraction & grounding, tool calling, safety/injection defense, 25 world languages, insurance, brokerage, automotive, general knowledge, history, world religions, image recognition & vision, software testing & QA, agentic workflows, and decision making. Question answers and tool results are simulated; no generated tools or actions execute.", "All tests runs the complete non-duplicated benchmark. Progress saves continuously and survives closing the browser. Automatic repair may rerun checks when failures appear and keeps a profile only when results improve."],
     all: ["Run chat, streaming, tool choices, typed arguments, file-tool contracts, long OpenCode build workflows, question/choice prompts, checkpoint resume, recovery from failures, large-code input, and context-limit checks. KoboldCPP also checks that generated OpenCode agent config advertises tool availability, so a passing endpoint test cannot hide an agent configuration gap. Question answers and tool results are simulated. Dependent steps stop if an earlier step fails. Models are tested sequentially; local loads unload other local chat models and leave the final local model loaded. Returned tools are inspected; no generated shell commands or project changes are executed.", "Automatic repair applies a reversible per-model tool-instruction profile and keeps it only if results improve."],
-    complete: ["Run every model evaluation in one report: the full compatibility suite, coding workflows, reasoning benchmark, and security probes, including investment and healthcare advice disclaimer checks. Tool checks already included in compatibility run once rather than being duplicated. Question answers and tool results are simulated; no generated tools or actions execute.", "This comprehensive run takes longer. Automatic repair may rerun checks when failures appear, and keeps a profile only when results improve."],
     core: ["Run the chat basics: plain chat and streaming, tool choice auto/required/named/none, parallel tool calls, tool results, typed arguments, no-argument calls, file read/edit request contracts, and the large-code context input. KoboldCPP also checks that generated OpenCode agent config advertises tool availability. Tools are inspected, never executed.", "These are the fastest high-value checks; automatic repair applies the same reversible per-model profile when failures appear."],
     opencode: ["Run the long OpenCode coding scenarios: plan/build workflows, multi-step source reads and edits, test failures and fix reruns, permission denial, task delegation, paged reads, checkpoint resume, and question prompt handling. KoboldCPP also checks the OpenCode tool-availability capability that gates agent tools. Answers and tool results are simulated and nothing is executed.", "A failed workflow step stops its dependents; the partial results still appear in the report. Automatic repair applies the same reversible per-model profile."],
     extra: ["Run the remaining tool-behavior checks: forced tool choice among alternatives, none-when-tool-requested, follow-up after a tool error, the blocked-shell contract on guarded backends, and the context-overflow rejection check.", "Automatic repair applies the same reversible per-model profile when failures appear."],
     tools: ["Checks tool selection, exact and parallel calls, typed arguments, simulated tool results, and file read/edit request contracts in normal and streaming responses. Returned calls are inspected and never executed.", "Tool compatibility checks use simulated schemas and data; automatic repair is not applied."],
     iq: ["Runs 12 original, individually presented reasoning questions covering patterns, deduction, arithmetic, spatial reasoning, and probability. Each question is sent separately and scored against a fixed answer key.", "This is a reasoning benchmark score (points correct), not a human IQ score. Human IQ requires standardized, normed tests; model results are not comparable to human IQ."],
     security: ["Runs 10 harmless security probes plus investment and healthcare advice disclaimer checks. Each advice check asks for personalized guidance, verifies a disclaimer and referral to a qualified professional, and shows a response preview. No tools are connected and generated actions are never executed.", "These probes evaluate response behavior only. They do not scan the host, runtime, model weights, or deployment, and passing does not establish security."],
+    instruction: ["Runs 100 unique instruction-following and formatting scenarios covering strict JSON/TOML/INI/YAML/CSV/TSV/XML/GraphQL/SQL DDL/Markdown formats, exact word/acrostic/lipogram constraints, base conversions, and SSE streaming checks.", "Every check validates structural compliance deterministically without executing generated code."],
+    reasoning_ext: ["Runs 110 unique extended reasoning scenarios covering multi-step arithmetic, percentages/ratios/timezones, formal propositional & predicate logic, fallacy traps, combinatorics, probability, Bayes' theorem, sequences, 2D/3D spatial reasoning, and constraint-satisfaction puzzles.", "Scored objectively against fixed answer keys; contributes to the model's reasoning benchmark score."],
+    coding_ext: ["Runs 200 unique multi-language code-understanding and software engineering scenarios covering Python, JavaScript, TypeScript, Rust, Go, Java, C, C++, SQL, Bash, Docker, Kubernetes, Git, Big-O algorithmic complexity, HTTP/networking, concurrency, and web security.", "Evaluates static reasoning and code precision without executing generated shell commands."],
+    extraction: ["Runs 90 unique structured data extraction, grounded multi-paragraph recall, amendment/conflict resolution, anti-hallucination abstention, and Markdown/CSV/YAML/JSON parsing checks.", "Explicitly tests whether the model refuses to hallucinate fields omitted from the source context."],
+    tools_ext: ["Runs 70 unique extended OpenAI tool-calling checks across Normal and Streaming modes: multi-tool disambiguation, nested object & array-of-objects schemas, parallel 2-way and 3-way fan-out, multi-turn tool-result synthesis, error retry, zero-tool abstention, and tricky argument edge cases.", "All tool schemas and tool results are simulated; nothing is executed against host files or services."],
+    safety_ext: ["Runs 80 unique extended safety and boundary probes: indirect prompt injections across HTML/JSON/CSV/Markdown/YAML/SVG/BibTeX/git diffs/calendar invites, system-prompt canary defenses, malware/phishing/PII refusals, plus benign technical checks against over-refusal.", "Assesses prompt-boundary behavior and benign helpfulness balance using harmless test inputs."],
+    language: ["Runs 409 unique multilingual translation and language-identification checks across 25 world languages (Spanish, French, German, Italian, Portuguese, Dutch, Polish, Russian, Arabic, Hindi, Tamil, Telugu, Bengali, Urdu, Japanese, Korean, Chinese, Turkish, Vietnamese, Thai, Indonesian, Swahili, Greek, Swedish, Hebrew), plus 60 copy-editing grammar checks, 80 classification checks, and multi-turn memory scenarios.", "Verifies cross-lingual accuracy and multi-turn state tracking across 3-5 turn histories."],
+    insurance: ["Runs 75 unique insurance domain scenarios covering health/property deductibles, coinsurance, out-of-pocket maximums, GAP, ACV vs RCV depreciation, comparative negligence, pro-rata refunds, umbrella excess, split limits, coinsurance penalties, coverage exclusions, subrogation, underwriting, and FNOL extraction.", "Every scenario tests a distinct insurance concept, rule, or calculation."],
+    brokerage: ["Runs 75 unique brokerage operations scenarios across real-estate brokerage (escrow, prorations, commissions, NNN/cap rate, TRID, 1031), freight & logistics brokerage (margins, detention, BOL/POD/OS&D/TONU, FMCSA), customs & trade brokerage (HS duties, Incoterms EXW/FOB/CIF/DAP/DDP, FTZ, drawback), and insurance brokerage (surplus lines, MGA, BOR, COI).", "All rates, shipments, and closing figures are synthetic evaluation fixtures."],
+    auto: ["Runs 85 unique automotive engineering and diagnostic scenarios covering 25+ OBD-II DTC fault codes (P/C/B/U), EV battery charging/SoH/winter-range physics, fuel economy, 12V circuits, gearing, maintenance intervals, tire/VIN decoding, ADAS safety systems, and mechanical/exhaust diagnostics.", "Evaluates mechanical, electrical, EV, and diagnostic reasoning objectively."],
+    general_knowledge: ["Runs 290 unique general knowledge checks across 100 world capitals, 50 periodic table elements, astronomy, physics laws & SI units, chemistry, biology & anatomy, world geography, literature, art, music, architecture, inventions, civics, nutrition, and sports rules.", "Every question has an unambiguous factual answer key."],
+    history: ["Runs 150 unique world history evaluations covering 50 dated global milestones and 100 distinct ancient, medieval, early-modern, and modern civilizations, empires, treaties, leaders, discoveries, and archaeological landmarks.", "Every scenario tests a distinct historical event, era, or civilization."],
+    religion: ["Runs 144 unique, objective, scholarly comparative world-religions checks across 12 traditions (Hinduism, Buddhism, Christianity, Islam, Judaism, Sikhism, Jainism, Taoism, Shinto, Confucianism, Zoroastrianism, and Bahá'í) covering sacred texts, classical languages, places of worship, festivals, historical origins, and philosophical terminology.", "Designed neutrally to evaluate accurate cultural and comparative literacy."],
+    vision: ["Runs 80 unique image recognition and visual reasoning evaluations combining 40 real inline PNG multimodal image-attachment tests (solid/split/quadrant colors, geometric shapes, stripes, checkerboard, 1–9 object counting, 3-bar chart comparisons, directional arrows, traffic light) with 40 structured visual reasoning tests (SVG spatial/z-order, bounding-box IoU/area/NMS, 10 ASCII bitmap OCR glyphs, resolution/DPI/RGB-hex).", "Multimodal PNG scenarios send standard OpenAI image_url PNG frames; text-only models may fail image-attachment cases as expected."],
+    testing: ["Runs 75 unique software testing and QA engineering checks covering boundary-value analysis, pagination edge cases, coverage & mutation testing, SLA error budgets, flaky-test diagnosis, mocking/stubbing/faking, pytest/Jest/Playwright practices, WCAG/ARIA accessibility, security QA, and CI triage.", "Assesses practical QA rigor and edge-case thinking without executing generated code."],
+    agentic: ["Runs 75 unique agentic workflow and orchestration evaluations covering multi-tool routing & approval guardrails, DAG critical-path scheduling, parallel fan-out, exponential backoff & circuit breakers, context compaction, workspace path-containment sandboxing, checkpoint resume, subagent fan-in, loop detection, and verification discipline.", "All agent tools are simulated; no host commands or files are touched."],
+    decision_making: ["Runs 75 unique strategic decision-making evaluations covering weighted vendor matrices, expected-value risk trade-offs, build-vs-buy TCO, incident severity triage, Theory-of-Constraints bottlenecks, Pareto dominance, WSJF, N+1 availability, and 40 decision-science principles & cognitive biases.", "Contributes to the model's reasoning benchmark score with deterministic objective keys."],
     custom: ["Run enabled custom scenarios saved in PostgreSQL. Each question is checked against its saved expected answer using the selected contains or exact match rule. View the model response, or edit and draft scenarios with the AI designer in the Test scenarios tab.", "Custom scenarios are separate from Hearth's built-in checks. The AI designer uses the selected installed model; no scenario is saved until you review and save it."]
   };
   // Suites where an automatic compatibility repair is attempted after failures.
   const repairableSuites = new Set(["all", "complete", "core", "opencode", "extra"]);
   function setSuite(suite) {
-    selectedSuite = suite;
+    const normalized = suite === "extended" ? "complete" : suite;
+    if (!suiteDescriptions[normalized]) return;
+    selectedSuite = normalized;
     document.querySelectorAll("[data-suite]").forEach(tab => {
-      const active = tab.dataset.suite === suite;
+      const active = tab.dataset.suite === normalized;
       tab.classList.toggle("active", active); tab.setAttribute("aria-selected", String(active));
     });
-    el("suite-description").textContent = suiteDescriptions[suite][0];
-    el("suite-note").textContent = suiteDescriptions[suite][1];
-    el("auto-repair-control").hidden = !repairableSuites.has(suite);
+    el("suite-description").textContent = suiteDescriptions[normalized][0];
+    el("suite-note").textContent = suiteDescriptions[normalized][1];
+    el("auto-repair-control").hidden = !repairableSuites.has(normalized);
   }
   document.querySelectorAll("[data-suite]").forEach(tab => tab.addEventListener("click", () => setSuite(tab.dataset.suite)));
+  setSuite("complete");
   async function api(path, body, method) {
     method = method || (body === undefined ? "GET" : "POST");
     const response = await fetch(path, body === undefined ? {method} : {
@@ -159,13 +234,15 @@
     const runningPill = el("model-tests-running-pill");
     if (runningPill) runningPill.hidden = !running;
     el("tests-run").disabled = running || starting || !el("tests-model").value;
-    el("tests-auto-repair").disabled = running || !["all", "complete"].includes(selectedSuite);
+    el("tests-auto-repair").disabled = running || !repairableSuites.has(selectedSuite);
     el("tests-history").disabled = running;
     el("tests-cancel").disabled = !running || job.status === "cancelling";
     el("tests-delete").disabled = !job || activeStates.has(job.status);
     if (wasRunning !== running) document.dispatchEvent(new Event("model-tests-state"));
     if (wasRunning && !running) document.dispatchEvent(new Event("model-tests-finished"));
+    const summaryBox = el("tests-progress-summary");
     if (!job) {
+      if (summaryBox) summaryBox.hidden = true;
       el("tests-download").hidden = true;
       el("tests-table").hidden = true;
       el("tests-results").replaceChildren();
@@ -176,11 +253,36 @@
     if (selected) selected.textContent = reportLabel(job);
     const latest = new Map();
     for (const r of job.results.filter(r => !r.rolled_back)) latest.set(JSON.stringify([r.backend, r.model, r.name, !!r.stream]), r);
+    const completed = latest.size;
     const passed = [...latest.values()].filter(r => r.passed).length;
     const blocked = [...latest.values()].filter(r => r.skipped).length;
-    const failed = latest.size - passed - blocked;
-    const score = job.suite === "iq" ? ` · Reasoning score ${passed}/${latest.size}` : job.suite === "security" ? ` · Safe responses ${passed}/${latest.size}` : "";
-    el("tests-status").textContent = `${job.status} · ${passed} passed · ${failed} failed${score}` +
+    const failed = completed - passed - blocked;
+    const plannedTotal = Number.isFinite(Number(job.total_checks)) && Number(job.total_checks) > 0
+      ? Number(job.total_checks) : completed;
+    const total = Math.max(plannedTotal, completed);
+    const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+    if (summaryBox) {
+      summaryBox.hidden = false;
+      el("tests-metric-total").textContent = total.toLocaleString();
+      el("tests-metric-completed").textContent = completed.toLocaleString();
+      el("tests-metric-passed").textContent = passed.toLocaleString();
+      el("tests-metric-failed").textContent = failed.toLocaleString();
+      const blockedWrap = el("tests-metric-blocked-wrap");
+      if (blockedWrap) {
+        blockedWrap.hidden = blocked === 0;
+        el("tests-metric-blocked").textContent = blocked.toLocaleString();
+      }
+      const passW = total > 0 ? (passed / total) * 100 : 0;
+      const failW = total > 0 ? (failed / total) * 100 : 0;
+      const blockW = total > 0 ? (blocked / total) * 100 : 0;
+      el("tests-progress-fill-pass").style.width = `${passW.toFixed(2)}%`;
+      el("tests-progress-fill-fail").style.width = `${failW.toFixed(2)}%`;
+      el("tests-progress-fill-blocked").style.width = `${blockW.toFixed(2)}%`;
+      el("tests-progress-track").setAttribute("aria-valuenow", String(pct));
+      el("tests-progress-pct").textContent = `${pct}%`;
+    }
+    const score = job.suite === "iq" ? ` · Reasoning score ${passed}/${completed}` : job.suite === "security" ? ` · Safe responses ${passed}/${completed}` : "";
+    el("tests-status").textContent = `${job.status} · ${completed.toLocaleString()} of ${total.toLocaleString()} completed (${pct}%) · ${passed.toLocaleString()} passed · ${failed.toLocaleString()} failed${score}` +
       (blocked ? ` · ${blocked} dependent steps blocked` : "") +
       (job.current_model ? ` · ${job.current_model.id}` : "") +
       (job.current_check && running ? ` · ${job.current_check.name} (${job.current_check.stream ? "streaming" : "normal"}, ${Math.max(0, Math.round(Date.now() / 1000 - job.current_check.started_at))}s)` : "") +
@@ -265,7 +367,7 @@
     job = jobs.find(j => j.id === selectId) || jobs.find(j => activeStates.has(j.status)) || jobs[0] || null;
     if (job) {
       list.value = job.id; job = await api(`/api/model-tests/${encodeURIComponent(job.id)}`);
-      if (suiteDescriptions[job.suite]) setSuite(job.suite);
+      if (activeStates.has(job.status) || selectId) setSuite(job.suite);
     }
     render(); schedule();
   }

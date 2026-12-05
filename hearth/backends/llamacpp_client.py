@@ -24,6 +24,7 @@ from pathlib import Path
 import requests
 
 from hearth.backends import backend_broker_client, gguf_header, gguf_shards
+from hearth.core import compute_placement
 from hearth.integrations import hf_auth
 from hearth.storage import model_metadata_store, settings_store
 
@@ -233,14 +234,15 @@ def owns_model(model_id: str) -> bool:
     return isinstance(model_id, str) and model_id.startswith(_ID_PREFIX)
 
 
-def _write_env(path: Path, context: int) -> None:
+def _write_env(path: Path, context: int, *, gpu_layers: str | None = None) -> None:
     _ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ngl = _gpu_layers(path) if gpu_layers is None else gpu_layers
     _ENV_FILE.write_text(
         f"LLAMACPP_BIN={binary_path()}\n"
         f"LLAMACPP_MODEL={path}\n"
         f"LLAMACPP_CTX={context}\n"
         f"LLAMACPP_PORT={DEFAULT_PORT}\n"
-        f"LLAMACPP_NGL={_gpu_layers()}\n"
+        f"LLAMACPP_NGL={ngl}\n"
         f"LD_LIBRARY_PATH={_library_dir()}\n"
     )
 
@@ -254,10 +256,14 @@ def _library_dir() -> str:
     return str(binary.resolve().parent)
 
 
-def _gpu_layers() -> str:
-    """Empty (default) lets llama.cpp fit layers to free memory itself. Forcing a count
-    such as 99 aborts large models on shared-memory GPUs and can lose the Vulkan device."""
-    return (settings_store.get("llamacpp_gpu_layers") or "").strip()
+def _gpu_layers(path: Path | None = None) -> str:
+    """Automatically determine GPU layer offload from host hardware, binary capabilities,
+    and model weight size (unless an explicit legacy override was saved)."""
+    override = (settings_store.get("llamacpp_gpu_layers") or "").strip()
+    if override:
+        return override
+    size_gb = round(_total_size(path) / 1e9, 2) if path is not None else None
+    return compute_placement.llamacpp_gpu_layers(size_gb, binary_path=binary_path())
 
 
 def _systemctl(*args: str, timeout: int = 120) -> str:
@@ -282,13 +288,28 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
     path = _path_for_id(model_id) if owns_model(model_id) else None
     if path is None:
         raise LlamaCppError(f"Unknown llama.cpp model: {model_id}")
-    _write_env(path, int(context_length or _saved_context(model_id) or configured_context()))
+    ctx = int(context_length or _saved_context(model_id) or configured_context())
+    ngl = _gpu_layers(path)
+    _write_env(path, ctx, gpu_layers=ngl)
     _systemctl("restart", timeout=60)
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         if _server_model():
             return
+        if ngl != "0":
+            state = _systemctl("is-active", timeout=10).strip()
+            if state in ("failed", "inactive"):
+                break
         time.sleep(2)
+    if ngl != "0":
+        # GPU offload failed or crashed; recover automatically on CPU without user action.
+        _write_env(path, ctx, gpu_layers="0")
+        _systemctl("restart", timeout=60)
+        fallback_deadline = time.monotonic() + 300
+        while time.monotonic() < fallback_deadline:
+            if _server_model():
+                return
+            time.sleep(2)
     raise LlamaCppError("llama.cpp did not become ready; inspect llamacpp.service logs.")
 
 

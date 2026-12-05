@@ -65,9 +65,8 @@
               <label>Identifier <input id="opt-identifier" class="panel-input" type="text" placeholder="defaults to model key" /></label>
               <label>Context length <input id="opt-context" class="panel-input" type="number" placeholder="default" min="1" /></label>
               <label>TTL (seconds) <input id="opt-ttl" class="panel-input" type="number" placeholder="none" min="1" /></label>
-              <label>GPU offload <input id="opt-gpu" class="panel-input" type="text" placeholder="max / off / 0-1" /></label>
             </div>
-            <p class="hint">Applied on the next Load. Most backends ignore fields that don't apply to them.</p>
+            <p class="hint">Applied on the next Load. Compute placement (GPU vs CPU) is determined automatically from host hardware and model size, with automatic CPU fallback when needed.</p>
           </details>
         </div>
 

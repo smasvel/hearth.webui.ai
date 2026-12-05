@@ -4302,7 +4302,7 @@ def api_model_tests_start():
         return jsonify({'error': 'Select between 1 and 128 installed chat models.'}), 400
     if not isinstance(body.get('auto_repair', False), bool):
         return jsonify({'error': 'auto_repair must be a boolean.'}), 400
-    suite = body.get('suite', 'all')
+    suite = body.get('suite', 'complete')
     if suite not in model_tests.SUITES:
         return jsonify({'error': 'Choose a supported model test suite.'}), 400
     scenarios = None

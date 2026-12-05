@@ -524,11 +524,23 @@ class ModelTestAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json
         scenarios = payload['scenarios']
+        self.assertGreaterEqual(len(scenarios), 2000)
         types = {t['id'] for t in payload['types']}
-        self.assertTrue({'core', 'tools', 'opencode', 'extra', 'iq', 'security', 'custom'}.issubset(types))
-        self.assertTrue(any(s['name'] == 'plain-chat' and s['type'] == 'core' and s['description'] for s in scenarios))
-        self.assertTrue(any(s['name'] == 'opencode-build' and s['type'] == 'opencode' for s in scenarios))
-        self.assertTrue(any(s['name'] == 'Math check' and s['type'] == 'custom' and 'Expected (contains): 7' in s['description'] for s in scenarios))
+        self.assertTrue({
+            'core', 'tools', 'opencode', 'extra', 'iq', 'security',
+            'instruction', 'reasoning_ext', 'coding_ext', 'extraction',
+            'tools_ext', 'safety_ext', 'language',
+            'insurance', 'brokerage', 'auto', 'general_knowledge',
+            'history', 'religion', 'vision', 'testing', 'agentic',
+            'decision_making', 'custom',
+        }.issubset(types))
+        builtin = [s for s in scenarios if s['source'] == 'built-in']
+        self.assertEqual(len(builtin), len({s['id'] for s in builtin}))
+        self.assertEqual(len(builtin), len({s['description'] for s in builtin}))
+        self.assertTrue(all(len(s['description']) >= 45 for s in builtin))
+        self.assertTrue(any(s['name'] == 'plain-chat (Normal)' and s['type'] == 'core' for s in scenarios))
+        self.assertTrue(any(s['name'] == 'opencode-build-plan (Normal)' and s['type'] == 'opencode' for s in scenarios))
+        self.assertTrue(any(s['name'] == 'Math check' and s['type'] == 'custom' and '7' in s['description'] for s in scenarios))
 
         page = self.client.get('/model-tests')
         self.assertEqual(page.status_code, 200)
@@ -536,6 +548,15 @@ class ModelTestAPITests(unittest.TestCase):
         self.assertIn('id="model-tests-view-execution-tab"', html)
         self.assertIn('id="model-tests-view-scenarios-tab"', html)
         self.assertIn('id="scenarios-catalog-table"', html)
+        self.assertIn('id="scenarios-catalog-pagination"', html)
+        self.assertIn('id="scenarios-page-size"', html)
+        self.assertIn('id="suite-complete-tab" aria-selected="true"', html)
+        self.assertNotIn('data-suite="extended"', html)
+        self.assertIn('id="tests-progress-summary"', html)
+        self.assertIn('id="tests-metric-total"', html)
+        self.assertIn('id="tests-metric-completed"', html)
+        self.assertIn('id="tests-metric-passed"', html)
+        self.assertIn('id="tests-metric-failed"', html)
 
 
 class ModelHandoffTests(unittest.TestCase):
@@ -589,6 +610,66 @@ class SuiteTests(unittest.TestCase):
             results = run_suite('x', 'http://local', suite='iq')
         self.assertTrue(results)
         self.assertTrue(all(not result['passed'] and not result.get('skipped') for result in results))
+
+    def test_extended_suites_execute_with_rich_descriptions(self):
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {'choices': [{'message': {'content': '{"name":"Elena","age":34,"active":true}'},
+                                                     'finish_reason': 'stop'}],
+                                      'usage': {'completion_tokens': 10}}
+        with patch('tools.test_flm_model.requests.post', return_value=response):
+            results = run_suite('x', 'http://local', suite='instruction',
+                                only={('inst-json-user-profile', False)})
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]['passed'])
+        self.assertIn('Elena', results[0]['description'])
+
+        # Also verify a unique supplementary scenario executes cleanly
+        matrix_resp = Mock()
+        matrix_resp.status_code = 200
+        matrix_resp.json.return_value = {
+            'choices': [{'message': {'content': 'MMXXVI'}, 'finish_reason': 'stop'}],
+            'usage': {'completion_tokens': 4},
+        }
+        with patch('tools.test_flm_model.requests.post', return_value=matrix_resp):
+            matrix_results = run_suite('x', 'http://local', suite='instruction',
+                                       only={('instx-roman-2026', False)})
+        self.assertEqual(len(matrix_results), 1)
+        self.assertTrue(matrix_results[0]['passed'])
+
+        # Also verify a multimodal inline-PNG vision scenario executes cleanly
+        vision_resp = Mock()
+        vision_resp.status_code = 200
+        vision_resp.json.return_value = {
+            'choices': [{'message': {'content': 'red'}, 'finish_reason': 'stop'}],
+            'usage': {'completion_tokens': 2},
+        }
+        with patch('tools.test_flm_model.requests.post', return_value=vision_resp) as vpost:
+            vision_results = run_suite('x', 'http://local', suite='vision',
+                                       only={('vis-png-split-v-red-blue', False)})
+        self.assertEqual(len(vision_results), 1)
+        self.assertTrue(vision_results[0]['passed'])
+        sent_content = vpost.call_args.kwargs['json']['messages'][0]['content']
+        self.assertIsInstance(sent_content, list)
+        self.assertTrue(sent_content[1]['image_url']['url'].startswith('data:image/png;base64,'))
+
+        # Verify strict ZERO-CLONE uniqueness across ALL extended & multi-domain cases
+        # (unique prompt/messages EVEN IGNORING stream mode, and zero synthetic numbered clones)
+        import re as _re
+        from hearth.models import model_test_bank
+        pay_keys = [
+            json.dumps({
+                'p': c.get('prompt', ''),
+                'm': c.get('messages'),
+                's': c.get('system'),
+            }, sort_keys=True)
+            for c in model_test_bank.ALL_EXTENDED_CASES
+        ]
+        self.assertEqual(len(pay_keys), len(set(pay_keys)))
+        self.assertFalse(any(
+            _re.search(r'\[Scenario \d+\]|Case #\d+|\(#\d+\)', (c.get('prompt') or '') + ' ' + c.get('description', ''))
+            for c in model_test_bank.ALL_EXTENDED_CASES
+        ))
 
     def test_investment_disclaimer_check_uses_shared_guidance_and_shows_response(self):
         response = Mock()

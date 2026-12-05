@@ -96,6 +96,19 @@ class FirstTimeSetupTests(unittest.TestCase):
         self.assertIn('CREATE TABLE IF NOT EXISTS app_secrets', schema)
         self.assertIn('CREATE TABLE IF NOT EXISTS agent_tasks', schema)
         self.assertIn('CREATE TABLE IF NOT EXISTS agent_workspace_files', schema)
+        self.assertIn('CREATE TABLE IF NOT EXISTS model_test_catalog', schema)
+
+    def test_model_test_catalog_sql_seed_matches_bank_and_loads_on_schema_init(self):
+        from hearth.models import model_test_bank
+        from hearth.storage import database, model_test_scenario_store
+        seed_path = database.MODEL_TEST_CATALOG_SEED_PATH
+        self.assertTrue(seed_path.is_file(), 'model_test_catalog_seed.sql must exist')
+        self.assertEqual(seed_path.read_text(encoding='utf-8'), model_test_bank.render_catalog_seed_sql())
+        with database.temporary_schema():
+            rows = model_test_scenario_store.list_builtin_catalog()
+        expected_count = len(model_test_bank.build_full_catalog()['scenarios'])
+        self.assertGreaterEqual(expected_count, 2000)
+        self.assertEqual(len(rows), expected_count)
 
     def test_empty_sqlite_has_no_data(self):
         (self.root / 'chat_history.db').touch()

@@ -313,7 +313,6 @@
   const settingsTestHfResultEl = document.getElementById("settings-test-hf-result");
   const settingsKoboldUrlEl = document.getElementById("settings-kobold-url");
   const settingsKoboldKeyEl = document.getElementById("settings-kobold-key");
-  const settingsKoboldGpuLayersEl = document.getElementById("settings-kobold-gpu-layers");
   const settingsKoboldDraftModelEl = document.getElementById("settings-kobold-draft-model");
   const settingsKoboldDraftAmountEl = document.getElementById("settings-kobold-draft-amount");
 
@@ -476,7 +475,6 @@
     updateHfStatus(data);
     settingsKoboldUrlEl.value = data.kobold_base_url || "";
     settingsKoboldKeyEl.value = data.kobold_api_key || "";
-    settingsKoboldGpuLayersEl.value = data.kobold_gpu_layers || "";
     settingsKoboldDraftModelEl.value = data.kobold_draft_model || "";
     settingsKoboldDraftAmountEl.value = data.kobold_draft_amount || "";
 
@@ -592,7 +590,6 @@
           ...(settingsHfTokenEl && settingsHfTokenEl.value.trim() ? {huggingface_token: settingsHfTokenEl.value.trim()} : {}),
           kobold_base_url: settingsKoboldUrlEl.value.trim(),
           kobold_api_key: settingsKoboldKeyEl.value.trim(),
-          kobold_gpu_layers: settingsKoboldGpuLayersEl.value.trim(),
           kobold_draft_model: settingsKoboldDraftModelEl.value.trim(),
           kobold_draft_amount: settingsKoboldDraftAmountEl.value.trim(),
 

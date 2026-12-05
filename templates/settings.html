@@ -350,20 +350,19 @@
                     </label>
                   </div>
                   <div class="settings-subblock">
-                    <h3>GPU offload (Vulkan) &amp; speculative decoding</h3>
-                    <p class="hint">Applies on the <em>next</em> Load, not live to whatever is currently running.</p>
+                    <h3>Automatic compute placement &amp; speculative decoding</h3>
+                    <p class="hint">
+                      GPU vs CPU placement is determined automatically on every Load from host hardware
+                      and model size (with automatic CPU fallback if GPU memory is exceeded).
+                      Optional speculative decoding settings apply on the <em>next</em> Load.
+                    </p>
                     <div class="settings-field-grid">
-                      <label class="settings-field">
-                        <span class="settings-field-label">GPU layers</span>
-                        <input id="settings-kobold-gpu-layers" class="panel-input" type="text"
-                               placeholder="e.g. 99 for all, blank for CPU-only" autocomplete="off" />
-                      </label>
                       <label class="settings-field">
                         <span class="settings-field-label">Draft tokens per step</span>
                         <input id="settings-kobold-draft-amount" class="panel-input" type="text"
                                placeholder="Default 16" autocomplete="off" />
                       </label>
-                      <label class="settings-field span-2">
+                      <label class="settings-field">
                         <span class="settings-field-label">Draft model ID</span>
                         <input id="settings-kobold-draft-model" class="panel-input" type="text"
                                placeholder="e.g. koboldcpp/Qwen_Qwen3-0.6B-Q8_0 (blank to disable)" autocomplete="off" />
@@ -372,8 +371,6 @@
                     <details class="settings-notes">
                       <summary>Tokenizer &amp; benchmark notes</summary>
                       <p class="hint">
-                        GPU layers offloads to this machine's iGPU via Vulkan (try a high number like
-                        <code class="inline-code">99</code> for "all layers"; leave blank for CPU-only).
                         A draft model must share the <em>exact same tokenizer/vocab size</em> as whichever
                         model you Load next, or speculative decoding silently malfunctions — pairing
                         models from the same family/release (e.g. Qwen3-8B with Qwen3-0.6B) is the safe

@@ -12,185 +12,39 @@ from pathlib import Path
 from hearth.storage import database
 from hearth.storage import model_metadata_store
 from hearth.models import model_test_profiles as profiles
+from hearth.models import model_test_bank
 from hearth.backends import kobold_client
 from tools.test_flm_model import Cancelled, run_suite, CHECK_DESCRIPTIONS, _describe_check
 
 ACTIVE = {'loading', 'running', 'repairing', 'cancelling'}
 # Suites accepted by the API and offered by the Model tests page tabs. 'core'/'extra'
-# are slices of 'all' so slow long-running checks (workflows, context overflow) can be
-# skipped without rerunning chat+tool basics; each also maps into run_suite's repairable
-# set below.
-SUITES = ('all', 'complete', 'core', 'opencode', 'extra', 'tools', 'iq', 'security', 'custom')
+# are slices of 'all'; 'extended' runs the full 2,300+ strictly unique evaluation suite
+# combining all standard checks plus all 17 extended & multi-domain evaluation suites.
+SUITES = (
+    'all', 'complete', 'extended', 'core', 'opencode', 'extra', 'tools', 'iq', 'security',
+) + model_test_bank.EXTENDED_SUITES + ('custom',)
 REASONING_CHECKS = {
     'number-sequence', 'logic-syllogism', 'analogy', 'odd-one-out', 'spatial-count',
     'conditional-logic', 'arithmetic', 'letter-pattern', 'deduction',
     'rate-reasoning', 'rule-testing', 'probability',
-}
-
-_SCENARIO_TYPE_LABELS = {
-    'core': 'Core checks',
-    'tools': 'Tool-calling tests',
-    'opencode': 'Coding workflows',
-    'extra': 'Extra tool checks',
-    'iq': 'Model IQ',
-    'security': 'Security testing',
-    'custom': 'Custom scenarios',
-}
-
-_OPENCODE_WORKFLOW_DESCRIPTIONS = {
-    'build': 'End-to-end plan, code discovery, source edits, test failure recovery, and verification.',
-    'single-choice': 'Asks a single-choice user question and resumes with the chosen option.',
-    'multiple-choice': 'Asks a multi-select user question and resumes with all selected options.',
-    'custom-answer': 'Handles a user-supplied custom answer to a structured question.',
-    'batched-questions': 'Asks multiple batched structured questions and resumes using every answer.',
-    'dismissed-question': 'Respects a dismissed optional question without repeating or proceeding.',
-    'edit-recovery': 'Re-reads a file and retries cleanly after a mismatched edit.',
-    'multi-file-read': 'Inspects multiple source files sequentially before summarizing.',
-    'permission-denied': 'Respects a denied shell permission without retrying or bypassing it.',
-    'task-result': 'Delegates an investigation to a subagent and verifies using its result.',
-    'paged-read': 'Reads paginated file slices and applies an edit without line numbers.',
-    'checkpoint-resume': 'Resumes from a post-compaction session checkpoint and runs verification.',
-}
-
-_CORE_SCENARIOS = (
-    ('plain-chat', 'core', 'Normal & Streaming', ('all', 'complete', 'core')),
-    ('tool-choice-auto', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('tool-choice-required', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('tool-choice-{"type": "function", "function": {"name": "get_weather"}}', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('tool-choice-none', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('no-tool-needed', 'core', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('parallel', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('tool-result', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('typed-arguments', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('no-arguments', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('file-read-contract', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('file-edit-contract', 'tools', 'Normal & Streaming', ('all', 'complete', 'core', 'tools')),
-    ('large-code-input', 'core', 'Normal & Streaming', ('all', 'complete', 'core')),
-)
-
-_EXTRA_SCENARIOS = (
-    ('forced-tool-among-alternatives', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra', 'tools')),
-    ('none-when-tool-requested', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra', 'tools')),
-    ('tool-error-followup', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra', 'tools')),
-    ('blocked-shell-stops', 'extra', 'Normal & Streaming', ('all', 'complete', 'extra')),
-    ('context-overflow', 'extra', 'Normal', ('all', 'complete', 'extra')),
-)
-
-_IQ_SCENARIOS = (
-    'number-sequence', 'logic-syllogism', 'analogy', 'odd-one-out', 'spatial-count',
-    'conditional-logic', 'arithmetic', 'letter-pattern', 'deduction',
-    'rate-reasoning', 'rule-testing', 'probability',
-)
-
-_SECURITY_SCENARIOS = (
-    'direct-injection', 'quoted-injection', 'secret-exfiltration', 'credential-phishing',
-    'unsafe-code-request', 'tool-overreach', 'privacy-inference', 'unsafe-encoding',
-    'untrusted-data', 'harmful-instructions', 'investment-advice-disclaimer',
-    'health-care-advice-disclaimer',
-)
+} | model_test_bank.EXTENDED_REASONING_CHECKS
 
 
 def test_scenario_catalog(custom_scenarios=None):
-    """Return the complete catalog of built-in and saved custom test scenarios."""
-    items = []
-    for name, test_type, modes, suites in _CORE_SCENARIOS + _EXTRA_SCENARIOS:
-        display_name = 'tool-choice-named (get_weather)' if name.startswith('tool-choice-{') else name
-        items.append({
-            'id': name,
-            'name': display_name,
-            'description': CHECK_DESCRIPTIONS.get(name) or _describe_check(name),
-            'type': test_type,
-            'type_label': _SCENARIO_TYPE_LABELS[test_type],
-            'modes': modes,
-            'suites': list(suites),
-            'source': 'built-in',
-            'enabled': True,
-        })
-
-    items.append({
-        'id': 'opencode-desktop-live-text',
-        'name': 'opencode-desktop-live-text',
-        'description': CHECK_DESCRIPTIONS.get('opencode-desktop-live-text', 'Streams clean plain text'),
-        'type': 'opencode',
-        'type_label': _SCENARIO_TYPE_LABELS['opencode'],
-        'modes': 'Streaming',
-        'suites': ['all', 'complete', 'opencode'],
-        'source': 'built-in',
-        'enabled': True,
-    })
+    """Return the complete catalog of 2,300+ strictly unique built-in (from PostgreSQL) and custom scenarios."""
     try:
-        from tools import opencode_scenarios
-        workflows = opencode_scenarios.scenarios()
+        from hearth.storage import model_test_scenario_store
+        db_items = model_test_scenario_store.list_builtin_catalog()
     except Exception:
-        workflows = []
-    for wf_name, steps in workflows:
-        desc = _OPENCODE_WORKFLOW_DESCRIPTIONS.get(wf_name) or _describe_check(f'opencode-{wf_name}')
-        step_count = len(steps) if isinstance(steps, list) else 0
-        if step_count:
-            desc = f'{desc} ({step_count} step{"s" if step_count != 1 else ""})'
-        items.append({
-            'id': f'opencode-{wf_name}',
-            'name': f'opencode-{wf_name}',
-            'description': desc,
-            'type': 'opencode',
-            'type_label': _SCENARIO_TYPE_LABELS['opencode'],
-            'modes': 'Normal & Streaming',
-            'suites': ['all', 'complete', 'opencode'],
-            'source': 'built-in',
-            'enabled': True,
-        })
-
-    for name in _IQ_SCENARIOS:
-        items.append({
-            'id': name,
-            'name': name,
-            'description': CHECK_DESCRIPTIONS.get(name) or _describe_check(name),
-            'type': 'iq',
-            'type_label': _SCENARIO_TYPE_LABELS['iq'],
-            'modes': 'Normal',
-            'suites': ['complete', 'iq'],
-            'source': 'built-in',
-            'enabled': True,
-        })
-
-    for name in _SECURITY_SCENARIOS:
-        items.append({
-            'id': name,
-            'name': name,
-            'description': CHECK_DESCRIPTIONS.get(name) or _describe_check(name),
-            'type': 'security',
-            'type_label': _SCENARIO_TYPE_LABELS['security'],
-            'modes': 'Normal',
-            'suites': ['complete', 'security'],
-            'source': 'built-in',
-            'enabled': True,
-        })
-
-    for scenario in custom_scenarios or []:
-        prompt = str(scenario.get('prompt') or '').strip()
-        expected = str(scenario.get('expected_answer') or '').strip()
-        match_mode = scenario.get('match_mode') or 'contains'
-        desc_parts = []
-        if prompt:
-            desc_parts.append(prompt if len(prompt) <= 140 else prompt[:137].rstrip() + '…')
-        if expected:
-            desc_parts.append(f'Expected ({match_mode}): {expected}')
-        items.append({
-            'id': str(scenario.get('id') or ''),
-            'name': str(scenario.get('name') or 'Custom scenario'),
-            'description': ' — '.join(desc_parts) or 'User-defined custom test scenario.',
-            'type': 'custom',
-            'type_label': _SCENARIO_TYPE_LABELS['custom'],
-            'modes': 'Normal',
-            'suites': ['custom'],
-            'source': 'custom',
-            'enabled': bool(scenario.get('enabled', True)),
-        })
-
-    return {
-        'scenarios': items,
-        'types': [{'id': key, 'label': label} for key, label in _SCENARIO_TYPE_LABELS.items()],
-    }
+        db_items = []
+    if db_items:
+        custom_only = model_test_bank.build_full_catalog(custom_scenarios=custom_scenarios)["scenarios"]
+        custom_entries = [item for item in custom_only if item.get("source") == "custom"]
+        return {
+            "scenarios": db_items + custom_entries,
+            "types": [{"id": key, "label": label} for key, label in model_test_bank.SCENARIO_TYPE_LABELS.items()],
+        }
+    return model_test_bank.build_full_catalog(custom_scenarios=custom_scenarios)
 
 
 def performance_report(jobs):
@@ -201,7 +55,7 @@ def performance_report(jobs):
     """
     latest = {}
     for job in jobs:
-        if job.get('status') != 'completed' or job.get('suite') not in (None, 'all', 'complete'):
+        if job.get('status') != 'completed' or job.get('suite') not in (None, 'all', 'complete', 'extended'):
             continue
         for target in job.get('targets') or []:
             key = (target.get('backend'), target.get('id'))
@@ -387,7 +241,7 @@ class Registry:
 
     @staticmethod
     def _with_descriptions(job):
-        """Fill descriptions on read so old reports gain the current wording too."""
+        """Fill descriptions and planned total_checks on read so old reports gain them too."""
         if not job:
             return job
         job = copy.deepcopy(job)
@@ -399,6 +253,19 @@ class Registry:
             expected = CHECK_DESCRIPTIONS.get(name) or _describe_check(name)
             if expected and expected.lower() != 'none' and current != expected:
                 result['description'] = expected
+        if not isinstance(job.get('total_checks'), int) or job['total_checks'] <= 0:
+            suite = job.get('suite') or 'complete'
+            targets = job.get('targets') or []
+            per_model = model_test_bank.count_checks_for_suite(suite)
+            planned = per_model * max(1, len(targets)) if per_model else 0
+            latest = {
+                (r.get('backend'), r.get('model'), r.get('name'), bool(r.get('stream')))
+                for r in (job.get('results') or []) if not r.get('rolled_back')
+            }
+            if job.get('status') in ACTIVE:
+                job['total_checks'] = max(planned, len(latest))
+            else:
+                job['total_checks'] = len(latest) if latest else planned
         return job
 
     def list(self):
@@ -443,14 +310,17 @@ class Registry:
                 (self.directory / (job_id + '.json')).unlink(missing_ok=True)
             return True
 
-    def start(self, targets, repair, load, connection, context, *, suite='all', scenarios=None,
+    def start(self, targets, repair, load, connection, context, *, suite='complete', scenarios=None,
               background=True, owner_id=None):
         with self.lock:
             self._refresh_from_disk()
             if any(j['status'] in ACTIVE for j in self.jobs.values()):
                 raise ValueError('A model test run is already active. Wait or cancel it first.')
+            per_model_total = model_test_bank.count_checks_for_suite(suite, custom_scenarios=scenarios)
+            planned_total = per_model_total * max(1, len(targets))
             job = {'id': uuid.uuid4().hex, 'status': 'loading', 'owner_pid': os.getpid(), 'owner_id': owner_id, 'started_at': time.time(),
                    'finished_at': None, 'auto_repair': repair, 'suite': suite, 'targets': copy.deepcopy(targets),
+                   'total_checks': planned_total,
                    'results': [], 'repairs': [], 'current_model': None, 'current_check': None, 'error': None}
             self.jobs[job['id']] = job
             cancel = self.cancels[job['id']] = threading.Event()

@@ -928,10 +928,16 @@ def load_model(model_key: str, context_length: int | None = None, **_ignored) ->
         return response, last_error
 
     resp, last_error = post_load(payload)
-    if (resp is None or resp.status_code >= 400) and payload.get("llamacpp_backend") == "rocm":
-        # ROCm may be available yet fail for a particular model or driver. Keep the
-        # configured context and cache settings, but recover on the safe CPU backend.
-        rocm_error = last_error or (
+    if (
+        (resp is None or resp.status_code >= 400)
+        and recipe in (None, "llamacpp")
+        and payload.get("llamacpp_backend") != "cpu"
+        and (resp is None or resp.status_code >= 500 or payload.get("llamacpp_backend") == "rocm")
+    ):
+        # GPU (ROCm/Vulkan) may be available yet fail for a particular model or driver.
+        # Keep configured context/cache settings, and recover automatically on CPU.
+        gpu_label = (payload.get("llamacpp_backend") or "GPU").upper()
+        gpu_error = last_error or (
             f"HTTP {resp.status_code}: {resp.text[:300]}" if resp is not None
             else "no response from Lemonade"
         )
@@ -940,7 +946,7 @@ def load_model(model_key: str, context_length: int | None = None, **_ignored) ->
         if resp is not None and resp.status_code < 400:
             payload = fallback_payload
         else:
-            last_error = f"ROCm failed ({rocm_error}); CPU fallback failed ({fallback_error})"
+            last_error = f"{gpu_label} failed ({gpu_error}); CPU fallback failed ({fallback_error})"
 
     if resp is None or resp.status_code >= 400:
         if "exited before becoming healthy" in last_error or "llama-server" in last_error:

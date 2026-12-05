@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = ROOT / 'data'
 load_dotenv(ROOT / '.env')
 SCHEMA_PATH = Path(__file__).resolve().parent / 'database_schema.sql'
+MODEL_TEST_CATALOG_SEED_PATH = Path(__file__).resolve().parent / 'model_test_catalog_seed.sql'
 
 
 class Row(dict):
@@ -44,6 +45,8 @@ def connect(*, autocommit=False):
 def init_schema():
     with connect() as conn:
         conn.execute(SCHEMA_PATH.read_text())
+        if MODEL_TEST_CATALOG_SEED_PATH.is_file():
+            conn.execute(MODEL_TEST_CATALOG_SEED_PATH.read_text())
 
 
 @contextmanager

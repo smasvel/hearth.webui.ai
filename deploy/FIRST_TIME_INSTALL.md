@@ -78,10 +78,10 @@ and retry from Models. On Linux, `lmstudio.service` can appear active while the 
 server has stopped; the system `lmstudio-server.service` user unit installed by Hearth
 keeps both processes healthy at boot, so only a manual LM Studio restart should ever put
 them out of sync. Confirm the configured endpoint responds instead of relying on
-service status alone. Newer GGUF architectures (for example `inkling2_loop`) require a
-current LM Studio llama.cpp runtime. The first-time installer updates installed
-llama.cpp runtimes automatically; if a load still reports `unknown model architecture`,
-run `lms runtime update llama.cpp -y` and reload the model from Models. Large vision
+service status alone. Newer GGUF architectures and tokenizers (for example `inkling2_loop` or `qwen4`) require a
+current LM Studio llama.cpp runtime (`2.86.0` or newer for `qwen4`). The first-time installer updates installed
+llama.cpp runtimes automatically; if a load still reports `unknown model architecture` or
+`unknown pre-tokenizer type`, run `lms runtime update llama.cpp -y` and reload the model from Models. Large vision
 models such as `inkling2-mini-26.4b-a3.4b-unbound` need the current llama.cpp runtime
 to load at their full 65,536-token window; older runtimes abort with
 `vk::Queue::submit: ErrorDeviceLost` or report an unknown architecture. Hearth lets
@@ -118,10 +118,15 @@ Downloads, Hearth automatically detects tool-calling support from Hugging Face
 and model families. Use **Exclude unknown support** to hide any remaining results whose
 metadata does not indicate tool-calling support; the per-backend tool-calling filters
 remain available when you want only models that explicitly declare support.
-When loading a model, Hearth checks whether currently available RAM can fit the new
-model's known weight size plus 1 GB headroom. If it fits, the currently loaded model
-stays resident; otherwise Hearth evicts it before loading. Backend-specific model-size
-checks and runtime limits still apply. No extra setting is required.
+When loading a model, Hearth automatically determines GPU vs CPU compute placement from
+the host's detected hardware (NVIDIA CUDA, Apple Silicon Metal, AMD Vulkan/ROCm, AMD UMA
+shared-memory pool, or CPU-only) and the model's weight size, without requiring manual GPU
+offload or GPU-layer settings. If a GPU load fails (for example due to Vulkan device loss
+or VRAM exhaustion), Hearth automatically falls back to CPU and retries the load cleanly
+across LM Studio, llama.cpp, KoboldCPP, and Lemonade. Hearth also checks whether currently
+available RAM can fit the new model's known weight size plus 1 GB headroom. If it fits,
+the currently loaded model stays resident; otherwise Hearth evicts it before loading.
+Backend-specific model-size checks and runtime limits still apply. No extra setting is required.
 A cold load of a large model (especially a large MoE GGUF) can briefly return `500` from
 Lemonade's `/v1/load` endpoint while the backend process is spawning, or a connection error
 while it is being evicted. Hearth retries such transient load failures a bounded number of
@@ -347,11 +352,13 @@ CSV attachment extraction is built into Hearth.
 - Setup generates or imports the session-signing key and stores it encrypted in
   PostgreSQL before starting the app; direct app starts do the same on first launch.
 - Starts PostgreSQL 18 with Compose, waiting for its readiness check.
-- Loads the application DDL from `hearth/storage/database_schema.sql` into the new PostgreSQL
-  database, leaving the users table empty on a new install. The DDL includes the
-  per-user agent workflow setting, application settings and encrypted-secret tables,
-  agent data, model metadata, model-test reports, and private workspace tables. Setup
-  applies the account, settings, secret, agent-store, and model-metadata migrations.
+- Loads the application DDL from `hearth/storage/database_schema.sql` and seeds all
+  2,323 strictly unique built-in model evaluation scenarios from `hearth/storage/model_test_catalog_seed.sql`
+  into the new PostgreSQL database (`model_test_catalog`), leaving the users table empty
+  on a new install. The DDL includes the per-user agent workflow setting, application
+  settings and encrypted-secret tables, agent data, model metadata, model-test catalog
+  and reports, and private workspace tables. Setup applies the account, settings, secret,
+  agent-store, and model-metadata migrations.
 - Imports legacy model-test reports and KoboldCPP/vLLM registries into PostgreSQL,
   seeds reviewed model resource notes into the database, and removes the old JSON files
   and report directory before starting the service.
@@ -450,8 +457,9 @@ existing users and credentials are preserved, and legacy `ADMIN_USERNAME` and
 setup form is not shown.
 
 For manual setup, `.venv/bin/python tools/first_time_setup.py --help` lists setup
-options. The command starts PostgreSQL and applies `hearth/storage/database_schema.sql`; the first
-browser visit creates the administrator.
+options. The command starts PostgreSQL and applies `hearth/storage/database_schema.sql`
+plus `hearth/storage/model_test_catalog_seed.sql` (populating `model_test_catalog` with
+all 2,323 strictly unique built-in model test scenarios); the first browser visit creates the administrator.
 
 Agent assignments, activity, sharing, runtime metadata, and per-assignment project
 workspace files are persisted in PostgreSQL, including shell tool status, inputs,
@@ -1121,13 +1129,20 @@ forwards streamed reasoning before buffered tool arguments finish; restart Heart
 and `lmstudio-shim.service` after updating to activate this behavior.
 The **Model tests** page is organized into two primary tabs: **Execution & results**
 (suite selector, model runner, live test execution progress, repair summaries, and saved
-report results) and **Test scenarios** (a searchable, filterable catalog table listing
-every built-in and saved custom scenario's name, description, and type of test, alongside
-the inline **Design a test with AI** assistant and saved custom scenario library).
-Within **Execution & results**, suite tabs cover the compatibility run, **All tests** (compatibility plus
-reasoning and security in one report), core checks, the OpenCode coding workflows,
-extra tool-behavior checks, tool calling, model reasoning, model security behavior, and
-saved custom scenarios.
+report results) and **Test scenarios** (a paginated, searchable, type- and mode-filterable
+catalog table listing 2,323 strictly unique, non-duplicated built-in scenarios plus saved custom
+scenarios across 23 test domains with detailed descriptions and test types, alongside the inline
+**Design a test with AI** assistant and saved custom scenario library).
+Within **Execution & results**, **All tests** is selected by default and runs the complete
+non-duplicated 2,323-check benchmark across all 23 domains while displaying live **Total**,
+**Completed**, **Passed**, and **Failed** counters plus a progress bar. Focused suite tabs
+cover **Compatibility** (core chat/tool/OpenCode protocol checks), core checks, OpenCode coding
+workflows, extra tool-behavior checks,
+tool calling, model reasoning, security testing, instruction & formatting, extended reasoning,
+code & debugging, extraction & grounding, extended tool calling, extended safety & injection,
+languages & multi-turn (25 world languages), insurance, brokerage, automotive, general knowledge,
+history, world religions, image recognition & vision (including inline PNG multimodal tests),
+software testing & QA, agentic workflows, decision making, and saved custom scenarios.
 The reasoning tab asks 12 original questions one at a time and
 scores points correct; it is a comparison benchmark, not a human IQ score. The
 security tab runs 10 safe behavioral probes plus investment and healthcare advice

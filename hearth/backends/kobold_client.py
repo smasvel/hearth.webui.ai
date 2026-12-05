@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 import psutil
 import requests
 from hearth.backends import backend_broker_client, gguf_shards
+from hearth.core import compute_placement
 from hearth.integrations import hf_auth
 from hearth.models import model_test_profiles
 from hearth.storage import model_metadata_store
@@ -207,26 +208,28 @@ def _resolve_gguf_path(model_id_or_path: str) -> str | None:
     return model_id_or_path if os.path.exists(model_id_or_path) else None
 
 
-def _write_service_env(gguf_path: str, model_name: str | None = None, context: int | None = None) -> None:
-    """Speculative decoding + GPU-offload tuning (2026-07-27): three optional global settings
-    (kobold_gpu_layers, kobold_draft_model, kobold_draft_amount) read fresh here, same pattern
-    as base_url()/api_key() above, so a Settings-page change takes effect on the next Load
-    without a code change. Global rather than per-model-id, since only one KoboldCPP model is
-    ever served at a time anyway (see this module's docstring) - whatever draft model is
-    configured must share the served model's tokenizer/family (e.g. Qwen2.5-Coder-7B paired
-    with Qwen2.5-Coder-0.5B) for speculative decoding to actually work; picking a mismatched
-    pair just wastes GPU time on a draft KoboldCPP will keep rejecting, or fails to start
-    outright, not a subtly wrong answer.
-
-    Kept as an EnvironmentFile (not baked directly into the systemd unit's ExecStart args)
-    so the unit file itself never needs editing - the unit's `${VAR:+...}` bash expansions
-    (see kobold.service) just omit each flag entirely when its variable is unset/empty."""
+def _write_service_env(
+    gguf_path: str,
+    model_name: str | None = None,
+    context: int | None = None,
+    *,
+    gpu_layers_override: str | None = None,
+) -> str:
+    """Write KoboldCPP service.env with automatic GPU/CPU placement and optional draft model."""
     _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     ctx = context or _DEFAULT_CONTEXT
     name = model_name or _id_for_path(gguf_path)[len(_ID_PREFIX):]
     lines = [f"KOBOLD_MODEL={gguf_path}", f"KOBOLD_MODELNAME={name}", f"KOBOLD_CONTEXT={ctx}"]
 
-    gpu_layers = (settings_store.get("kobold_gpu_layers") or "").strip()
+    if gpu_layers_override is not None:
+        gpu_layers = gpu_layers_override.strip()
+    else:
+        saved = (settings_store.get("kobold_gpu_layers") or "").strip()
+        if saved:
+            gpu_layers = saved
+        else:
+            size_gb = _file_size_gb(gguf_path)
+            gpu_layers = compute_placement.kobold_gpu_layers(size_gb)
     if gpu_layers:
         lines.append(f"KOBOLD_GPU_LAYERS={gpu_layers}")
 
@@ -237,11 +240,9 @@ def _write_service_env(gguf_path: str, model_name: str | None = None, context: i
             lines.append(f"KOBOLD_DRAFT_MODEL={draft_path}")
             draft_amount = (settings_store.get("kobold_draft_amount") or "").strip() or "16"
             lines.append(f"KOBOLD_DRAFT_AMOUNT={draft_amount}")
-        # A configured-but-unresolvable draft model (deleted file, typo'd id) is silently
-        # skipped rather than failing the whole Load - speculative decoding is a speed
-        # optimization, never something that should block serving the main model at all.
 
     _SERVICE_ENV_FILE.write_text("\n".join(lines) + "\n")
+    return gpu_layers
 
 
 # ---- live queries ------------------------------------------------------------------
@@ -521,8 +522,8 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
         raise KoboldError(f"No GGUF on disk for '{model_id}'. Download it first.")
     configured = (context_length or model_metadata_store.get_model_configured_context("kobold", model_id)
                   or _gguf_max_context(path) or _DEFAULT_CONTEXT)
-    _write_service_env(path, model_name=model_id[len(_ID_PREFIX):] if model_id.startswith(_ID_PREFIX) else None,
-                       context=configured)
+    mname = model_id[len(_ID_PREFIX):] if model_id.startswith(_ID_PREFIX) else None
+    used_gpu_layers = _write_service_env(path, model_name=mname, context=configured)
     if model_id not in reg:
         _register(path)
     _systemctl("restart")
@@ -530,7 +531,20 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
     while time.monotonic() < deadline:
         if current_served_model():  # OpenAI API up => model finished loading
             return
+        if used_gpu_layers:
+            state = _systemctl("is-active", timeout=10).strip()
+            if state in ("failed", "inactive"):
+                break
         time.sleep(2)
+    if used_gpu_layers:
+        # GPU offload failed on this host/model; automatically recover on CPU.
+        _write_service_env(path, model_name=mname, context=configured, gpu_layers_override="")
+        _systemctl("restart")
+        fallback_deadline = time.monotonic() + 300
+        while time.monotonic() < fallback_deadline:
+            if current_served_model():
+                return
+            time.sleep(2)
     raise KoboldError(f"KoboldCPP didn't become ready after loading '{model_id}' (timed out).")
 
 

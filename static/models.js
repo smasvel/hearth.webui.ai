@@ -630,10 +630,9 @@
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: modelKey,
-          identifier: el("opt-identifier").value.trim() || undefined,
-          context_length: el("opt-context").value ? Number(el("opt-context").value) : undefined,
-          ttl: el("opt-ttl").value ? Number(el("opt-ttl").value) : undefined,
-          gpu: el("opt-gpu").value.trim() || undefined,
+          identifier: el("opt-identifier")?.value.trim() || undefined,
+          context_length: el("opt-context")?.value ? Number(el("opt-context").value) : undefined,
+          ttl: el("opt-ttl")?.value ? Number(el("opt-ttl").value) : undefined,
         }),
       });
       const data = await res.json();

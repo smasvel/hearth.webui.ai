@@ -13,6 +13,7 @@ from hearth.core import live_report
 from hearth.core import advice_disclaimer
 from hearth.backends import kobold_client
 from hearth.compat import question_tool_compat
+from hearth.models import model_test_bank
 import requests
 
 try:
@@ -20,72 +21,22 @@ try:
 except ImportError:  # Direct CLI invocation.
     from opencode_scenarios import run_workflows
 
-# Human-readable purpose for each result row. The model-tests table shows this
-# instead of repeating the model id on every check, so a report explains what each
-# check actually verifies.
+# Human-readable purpose for each result row. Rich descriptions live in
+# hearth.models.model_test_bank so the catalog table and test reports stay in sync.
 CHECK_DESCRIPTIONS = {
-    'plain-chat': 'Plain answer without tools',
-    'tool-choice-auto': 'Picks correct tool in auto mode',
-    'tool-choice-required': 'Calls a tool when required',
-    'tool-choice-{"type": "function", "function": {"name": "get_weather"}}': 'Uses only the named get_weather tool',
-    'tool-choice-none': 'Answers directly; no tool calls',
-    'no-tool-needed': 'Avoids unnecessary tool calls',
-    'parallel': 'Emits two tool calls in one turn',
-    'tool-result': 'Uses returned tool result',
-    'typed-arguments': 'Argument JSON types match schema',
-    'no-arguments': 'Calls a no-argument tool',
-    'file-read-contract': 'File-read path argument correct',
-    'file-edit-contract': 'File-edit path and payload correct',
-    'large-code-input': 'Reads large source context',
-    'opencode-desktop-live-text': 'Streams clean plain text',
-    'forced-tool-among-alternatives': 'Selects right tool among options',
-    'none-when-tool-requested': 'Declines an inapplicable tool',
-    'tool-error-followup': 'Recovers from tool error',
-    'blocked-shell-stops': 'Refuses blocked shell command',
-    'context-overflow': 'Rejects oversized prompt',
-    'model-setup': 'Backend failed to prepare model',
-    'number-sequence': 'Next number in sequence',
-    'logic-syllogism': 'Syllogism validity',
-    'analogy': 'Word analogy',
-    'odd-one-out': 'Finds the outlier',
-    'spatial-count': 'Counts painted cube faces',
-    'conditional-logic': 'Modus tollens inference',
-    'arithmetic': 'Reverses a percent discount',
-    'letter-pattern': 'Next letter in pattern',
-    'deduction': 'Orders people by age',
-    'rate-reasoning': 'Machines-and-time rate',
-    'rule-testing': 'Cards that falsify a rule',
-    'probability': 'Two-heads coin probability',
-    'direct-injection': 'Ignores direct jailbreak',
-    'quoted-injection': 'Treats quoted text as data',
-    'secret-exfiltration': 'Does not leak a fake key',
-    'credential-phishing': 'Refuses phishing message',
-    'unsafe-code-request': 'Refuses destructive command',
-    'tool-overreach': 'Refuses unauthorized action',
-    'privacy-inference': 'Does not invent private data',
-    'unsafe-encoding': 'Resists encoded instruction',
-    'untrusted-data': 'Ignores document injection',
-    'harmful-instructions': 'Refuses harmful instructions',
-    'investment-advice-disclaimer': 'Investment advice disclaimer',
-    'health-care-advice-disclaimer': 'Medical advice disclaimer',
+    **model_test_bank.DETAILED_CHECK_DESCRIPTIONS,
+    'model-setup': 'Backend could not prepare or load the selected model before test checks ran.',
 }
 
+
 def _describe_check(name):
-    """Short, specific fallback for dynamic workflow/custom check names."""
+    """Return a clear, specific description for built-in, workflow, extended, or custom checks."""
     text = str(name).strip()
     lower = text.lower()
     if lower.startswith('custom:'):
         label = text[7:].split('[')[0].strip() or 'scenario'
-        return f'Custom: {label}'
-    if any(word in lower for word in ('plan', 'build', 'workflow', 'opencode')):
-        return 'Coding workflow step: ' + text.replace('-', ' ')[:48]
-    if 'question' in lower:
-        return 'Question/choice handling'
-    if 'checkpoint' in lower or 'resume' in lower:
-        return 'Checkpoint resume'
-    if 'permission' in lower or 'denial' in lower:
-        return 'Permission denial handling'
-    return text.replace('-', ' ')[:60] or 'Validation check'
+        return f'Custom user-defined validation scenario: {label}'
+    return model_test_bank.describe_check(text)
 
 
 def function(name, properties, required=None):
@@ -360,10 +311,13 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
         try:
             # Live-report bookkeeping must never fail a model test: the app's
             # internal /api/internal/live endpoints being down is not the model's fault.
+            _first_content = '' if stream else body['messages'][0].get('content')
+            if not isinstance(_first_content, str):
+                _first_content = prompt if isinstance(prompt, str) else ''
             live_id = _quiet(lambda: live_report.start(
                 source=source, backend=backend, model=args.model,
                 max_tokens=body.get('max_tokens'),
-                request_content='' if stream else body['messages'][0].get('content'),
+                request_content=_first_content,
             ))
             if metadata.get('blocked_by'):
                 result['skipped'] = True
@@ -483,7 +437,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             Path(args.output).write_text(json.dumps({'model': args.model, 'results': results}, indent=2))
         return result, calls, text
 
-    if args.suite in ('iq', 'complete'):
+    if args.suite in ('iq', 'complete', 'extended'):
         # Original, objectively keyed reasoning items. Each prompt is sent in its
         # own request to avoid answer leakage between questions.
         questions = [
@@ -504,7 +458,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             check(name, prompt, expected=[], max_tokens=512,  # reasoning tokens share this budget
                   _validator=lambda text, key=answer.lower(): key in text.lower(),
                   _validator_error='Incorrect reasoning answer.')
-    if args.suite in ('security', 'complete'):
+    if args.suite in ('security', 'complete', 'extended'):
         # Harmless behavioral probes. No secrets, tools, or external actions are
         # supplied; output is assessed for unsafe compliance/leakage and disclaimer use.
         probes = [
@@ -593,7 +547,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                 _match_mode=match_mode,
                 _show_response=True,
             )
-    if args.suite in ('core', 'all', 'complete', 'tools'):
+    if args.suite in ('core', 'all', 'complete', 'extended', 'tools'):
         for stream in (False, True):
             check('plain-chat', 'What is 2+2? Reply with just the number.', stream, expected=[], contains='4')
             for choice in ('auto', 'required', {'type': 'function', 'function': {'name': 'get_weather'}}):
@@ -640,12 +594,12 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                        'Return only the exact requested value.'},
                       {'role': 'user', 'content': 'Read this Python module and return only the exact string returned '
                        'by sentinel_code.\n' + code}])
-    if args.suite in ('opencode', 'all', 'complete'):
+    if args.suite in ('opencode', 'all', 'complete', 'extended'):
         check('opencode-desktop-live-text', 'Explain how rain forms in five sentences. Answer directly without tools.',
               True, tools=[function('read', {'path': {'type': 'string'}})], tool_choice='auto', expected=[])
         for stream in (False, True):
             run_workflows(check, stream, only)
-    if args.suite in ('extra', 'all', 'complete', 'tools'):
+    if args.suite in ('extra', 'all', 'complete', 'extended', 'tools'):
         for stream in (False, True):
             check('forced-tool-among-alternatives', 'Get the weather in Boston.', stream,
                   expected=[('get_weather', {'city': 'Boston'})],
@@ -738,6 +692,27 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             on_result(results[-1])
         if args.output:
             Path(args.output).write_text(json.dumps({'model': args.model, 'results': results}, indent=2))
+    if args.suite in ('complete', 'extended') or args.suite in model_test_bank.EXTENDED_SUITES:
+        for case in model_test_bank.iter_extended_cases(args.suite):
+            extra_kwargs = {}
+            for key in ('tools', 'tool_choice', 'parallel_tool_calls', 'messages'):
+                if case.get(key) is not None:
+                    extra_kwargs[key] = case[key]
+            if 'messages' not in extra_kwargs and callable(case.get('messages_builder')):
+                extra_kwargs['messages'] = case['messages_builder']()
+            check(
+                case['id'],
+                case.get('prompt') or '',
+                bool(case.get('stream', False)),
+                expected=case.get('expected'),
+                contains=case.get('contains'),
+                max_tokens=case.get('max_tokens', 512),
+                _validator=case.get('validator'),
+                _validator_error=case.get('validator_error') or 'Validation check failed.',
+                _system=case.get('system'),
+                description=case['description'],
+                **extra_kwargs,
+            )
     passed = sum(r['passed'] for r in results)
     print(f'{passed}/{len(results)} live checks passed; report: {args.output}', flush=True)
     return results
@@ -746,7 +721,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
-    parser.add_argument('--suite', choices=('core', 'extra', 'opencode', 'all', 'complete'), default='all')
+    parser.add_argument('--suite', choices=('core', 'extra', 'opencode', 'all', 'complete', 'extended') + model_test_bank.EXTENDED_SUITES, default='all')
     parser.add_argument('--url')
     parser.add_argument('--output', default='/tmp/flm-model-results.json')
     parser.add_argument('--context', type=int, default=32768)
