@@ -144,6 +144,7 @@
         if ([...typeSelect.options].some(o => o.value === current)) typeSelect.value = current;
       }
       renderScenarioCatalog({resetPage: true});
+      if (job) render();
     } catch (error) {
       if (status) status.textContent = `Could not load test scenarios: ${error.message}`;
     }
@@ -257,13 +258,29 @@
     const passed = [...latest.values()].filter(r => r.passed).length;
     const blocked = [...latest.values()].filter(r => r.skipped).length;
     const failed = completed - passed - blocked;
-    const plannedTotal = Number.isFinite(Number(job.total_checks)) && Number(job.total_checks) > 0
-      ? Number(job.total_checks) : completed;
-    const total = Math.max(plannedTotal, completed);
-    const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+    const explicitTotal = Number.isFinite(Number(job.total_checks)) && Number(job.total_checks) > 0
+      ? Number(job.total_checks) : 0;
+    let estimatedTotal = explicitTotal;
+    if (!estimatedTotal && running && catalogScenarios.length) {
+      const suiteKey = job.suite === "extended" ? "complete" : (job.suite || "complete");
+      const targets = Array.isArray(job.targets) && job.targets.length ? job.targets : [{}];
+      estimatedTotal = targets.reduce((sum, t) => {
+        const isGuarded = t.backend === "fastflowlm";
+        let n = catalogScenarios.filter(item =>
+          (item.suites || []).includes(suiteKey) &&
+          (isGuarded || !String(item.id || "").startsWith("blocked-shell-stops:"))
+        ).length;
+        if (t.backend === "kobold" && ["core", "opencode", "all", "complete"].includes(suiteKey)) n += 1;
+        return sum + n;
+      }, 0);
+    }
+    const hasKnownTotal = !running || estimatedTotal > 0;
+    const total = hasKnownTotal ? Math.max(estimatedTotal, completed) : 0;
+    const rawPct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+    const pct = running && total > 0 && completed < total && rawPct >= 100 ? 99 : rawPct;
     if (summaryBox) {
       summaryBox.hidden = false;
-      el("tests-metric-total").textContent = total.toLocaleString();
+      el("tests-metric-total").textContent = hasKnownTotal ? total.toLocaleString() : "—";
       el("tests-metric-completed").textContent = completed.toLocaleString();
       el("tests-metric-passed").textContent = passed.toLocaleString();
       el("tests-metric-failed").textContent = failed.toLocaleString();
@@ -279,10 +296,13 @@
       el("tests-progress-fill-fail").style.width = `${failW.toFixed(2)}%`;
       el("tests-progress-fill-blocked").style.width = `${blockW.toFixed(2)}%`;
       el("tests-progress-track").setAttribute("aria-valuenow", String(pct));
-      el("tests-progress-pct").textContent = `${pct}%`;
+      el("tests-progress-pct").textContent = hasKnownTotal ? `${pct}%` : "…";
     }
     const score = job.suite === "iq" ? ` · Reasoning score ${passed}/${completed}` : job.suite === "security" ? ` · Safe responses ${passed}/${completed}` : "";
-    el("tests-status").textContent = `${job.status} · ${completed.toLocaleString()} of ${total.toLocaleString()} completed (${pct}%) · ${passed.toLocaleString()} passed · ${failed.toLocaleString()} failed${score}` +
+    const progressText = hasKnownTotal
+      ? `${completed.toLocaleString()} of ${total.toLocaleString()} completed (${pct}%)`
+      : `${completed.toLocaleString()} completed`;
+    el("tests-status").textContent = `${job.status} · ${progressText} · ${passed.toLocaleString()} passed · ${failed.toLocaleString()} failed${score}` +
       (blocked ? ` · ${blocked} dependent steps blocked` : "") +
       (job.current_model ? ` · ${job.current_model.id}` : "") +
       (job.current_check && running ? ` · ${job.current_check.name} (${job.current_check.stream ? "streaming" : "normal"}, ${Math.max(0, Math.round(Date.now() / 1000 - job.current_check.started_at))}s)` : "") +

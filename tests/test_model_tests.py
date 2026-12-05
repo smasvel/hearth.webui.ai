@@ -558,6 +558,25 @@ class ModelTestAPITests(unittest.TestCase):
         self.assertIn('id="tests-metric-passed"', html)
         self.assertIn('id="tests-metric-failed"', html)
 
+        # Verify backend-aware planned totals match conditional checks per backend
+        from hearth.models import model_test_bank
+        self.assertEqual(
+            model_test_bank.count_checks_for_suite('all', backend='fastflowlm') - 2,
+            model_test_bank.count_checks_for_suite('all', backend='lmstudio'),
+        )
+        self.assertEqual(
+            model_test_bank.count_checks_for_suite('all', backend='lmstudio') + 1,
+            model_test_bank.count_checks_for_suite('all', backend='kobold'),
+        )
+        # Completed jobs finalize total_checks to actual completed unique checks
+        completed_job = model_tests.Registry._with_descriptions({
+            'id': 'done-1', 'status': 'completed', 'suite': 'all',
+            'targets': [{'backend': 'lmstudio', 'id': 'm1'}],
+            'total_checks': 116,
+            'results': [{'backend': 'lmstudio', 'model': 'm1', 'name': 'plain-chat', 'stream': False, 'passed': True}],
+        })
+        self.assertEqual(completed_job['total_checks'], 1)
+
 
 class ModelHandoffTests(unittest.TestCase):
     def test_batch_handoff_reuses_npu_lock_without_manual_pause(self):

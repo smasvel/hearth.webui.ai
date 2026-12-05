@@ -2059,13 +2059,42 @@ def iter_extended_cases(suite: str) -> list[dict[str, Any]]:
     return list(EXTENDED_CASES_BY_SUITE.get(suite, ()))
 
 
-def count_checks_for_suite(suite: str, custom_scenarios: list[dict[str, Any]] | None = None) -> int:
-    """Return exact planned executable check count per target model for a suite."""
+def count_checks_for_suite(
+    suite: str,
+    custom_scenarios: list[dict[str, Any]] | None = None,
+    backend: str | None = None,
+) -> int:
+    """Return exact planned executable check count for one target model and suite."""
     if suite == "custom":
         return len(custom_scenarios or [])
     normalized = "complete" if suite == "extended" else suite
     catalog = build_full_catalog(custom_scenarios=[])["scenarios"]
-    return sum(1 for item in catalog if normalized in (item.get("suites") or ()))
+    count = 0
+    for item in catalog:
+        if normalized not in (item.get("suites") or ()):
+            continue
+        # blocked-shell-stops only runs on guarded backends (fastflowlm).
+        if backend is not None and backend != "fastflowlm" and str(item.get("id", "")).startswith("blocked-shell-stops:"):
+            continue
+        count += 1
+    # KoboldCPP emits one additional opencode-agent-tool-capability diagnostic check.
+    if backend == "kobold" and normalized in ("core", "opencode", "all", "complete"):
+        count += 1
+    return count
+
+
+def count_checks_for_targets(
+    suite: str,
+    targets: list[dict[str, Any]] | None,
+    custom_scenarios: list[dict[str, Any]] | None = None,
+) -> int:
+    """Return exact planned executable check count across all target models."""
+    if not targets:
+        return count_checks_for_suite(suite, custom_scenarios=custom_scenarios)
+    return sum(
+        count_checks_for_suite(suite, custom_scenarios=custom_scenarios, backend=t.get("backend"))
+        for t in targets
+    )
 
 
 # ---------------------------------------------------------------------------

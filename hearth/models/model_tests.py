@@ -253,19 +253,23 @@ class Registry:
             expected = CHECK_DESCRIPTIONS.get(name) or _describe_check(name)
             if expected and expected.lower() != 'none' and current != expected:
                 result['description'] = expected
-        if not isinstance(job.get('total_checks'), int) or job['total_checks'] <= 0:
+        latest = {
+            (r.get('backend'), r.get('model'), r.get('name'), bool(r.get('stream')))
+            for r in (job.get('results') or []) if not r.get('rolled_back')
+        }
+        status = job.get('status')
+        if status == 'completed' and latest:
+            job['total_checks'] = len(latest)
+        elif not isinstance(job.get('total_checks'), int) or job['total_checks'] <= 0:
             suite = job.get('suite') or 'complete'
             targets = job.get('targets') or []
-            per_model = model_test_bank.count_checks_for_suite(suite)
-            planned = per_model * max(1, len(targets)) if per_model else 0
-            latest = {
-                (r.get('backend'), r.get('model'), r.get('name'), bool(r.get('stream')))
-                for r in (job.get('results') or []) if not r.get('rolled_back')
-            }
-            if job.get('status') in ACTIVE:
+            planned = model_test_bank.count_checks_for_targets(suite, targets)
+            if status in ACTIVE:
                 job['total_checks'] = max(planned, len(latest))
             else:
                 job['total_checks'] = len(latest) if latest else planned
+        elif status in ACTIVE:
+            job['total_checks'] = max(job['total_checks'], len(latest))
         return job
 
     def list(self):
@@ -316,8 +320,9 @@ class Registry:
             self._refresh_from_disk()
             if any(j['status'] in ACTIVE for j in self.jobs.values()):
                 raise ValueError('A model test run is already active. Wait or cancel it first.')
-            per_model_total = model_test_bank.count_checks_for_suite(suite, custom_scenarios=scenarios)
-            planned_total = per_model_total * max(1, len(targets))
+            planned_total = model_test_bank.count_checks_for_targets(
+                suite, targets, custom_scenarios=scenarios
+            )
             job = {'id': uuid.uuid4().hex, 'status': 'loading', 'owner_pid': os.getpid(), 'owner_id': owner_id, 'started_at': time.time(),
                    'finished_at': None, 'auto_repair': repair, 'suite': suite, 'targets': copy.deepcopy(targets),
                    'total_checks': planned_total,
@@ -415,7 +420,13 @@ class Registry:
                         raise
                     except Exception as exc:
                         self._setup_error(job, target, exc)
-                update(status='completed', current_check=None, finished_at=time.time())
+                with self.lock:
+                    final_latest = {
+                        (r.get('backend'), r.get('model'), r.get('name'), bool(r.get('stream')))
+                        for r in job.get('results', []) if not r.get('rolled_back')
+                    }
+                    final_total = len(final_latest) if final_latest else job.get('total_checks', 0)
+                update(status='completed', current_check=None, total_checks=final_total, finished_at=time.time())
             except Cancelled:
                 update(status='cancelled', current_check=None, finished_at=time.time())
             except Exception as exc:
