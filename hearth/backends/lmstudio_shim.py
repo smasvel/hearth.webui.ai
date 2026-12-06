@@ -103,12 +103,29 @@ def _ensure_model_loaded(model: str) -> None:
     retries for transient engine failures. Fail-soft when LM Studio is unreachable —
     the forwarded request then surfaces the real upstream error with its detail.
     """
+    def _needs_reload(entry: dict) -> tuple[bool, int]:
+        desired = lms.load_context_for(model)
+        max_ctx = entry.get("max_context_length")
+        if isinstance(max_ctx, int) and not isinstance(max_ctx, bool) and max_ctx >= 512:
+            desired = min(desired, max_ctx)
+        if entry.get("state") != "loaded":
+            return True, desired
+        loaded_ctx = entry.get("loaded_context_length")
+        if isinstance(loaded_ctx, int) and not isinstance(loaded_ctx, bool) and loaded_ctx > 0 and loaded_ctx < desired:
+            return True, desired
+        return False, desired
+
     try:
         models = lms.list_models()
     except lms.LMStudioError:
         return
     entry = next((m for m in models if m.get("id") == model), None)
-    if entry is None or entry.get("state") == "loaded":
+    if entry is None:
+        return
+    if entry.get("state") == "loaded" and not isinstance(entry.get("loaded_context_length"), int):
+        return
+    needs_load, _ = _needs_reload(entry)
+    if not needs_load:
         return
     with _load_lock:
         # Re-check under the lock: a concurrent request may have loaded it already.
@@ -117,11 +134,15 @@ def _ensure_model_loaded(model: str) -> None:
         except lms.LMStudioError:
             return
         entry = next((m for m in models if m.get("id") == model), None)
-        if entry is None or entry.get("state") == "loaded":
+        if entry is None:
+            return
+        needs_load, context = _needs_reload(entry)
+        if not needs_load:
             return
         for other in models:
-            if (other.get("id") != model and other.get("state") == "loaded"
-                    and other.get("type") not in ("embedding", "embeddings")):
+            if (other.get("state") == "loaded"
+                    and other.get("type") not in ("embedding", "embeddings")
+                    and (other.get("id") != model or entry.get("state") == "loaded")):
                 try:
                     lms.unload_model(other["id"])
                 except lms.LMStudioError:
@@ -129,7 +150,6 @@ def _ensure_model_loaded(model: str) -> None:
         refusal = resource_guard.check_available_memory(lms.model_size_gb(model))
         if refusal:
             raise lms.LMStudioError(refusal)
-        context = lms.load_context_for(model)
         last_exc: lms.LMStudioError | None = None
         for attempt in range(3):
             try:

@@ -99,14 +99,14 @@
   const GROUPS = [
     { key: "lmstudio", label: "LM Studio" },
     { key: "lemonade", label: "Ryzen AI (NPU)" },
+    { key: "hearth_npu", label: "Hearth-NPU (XDNA2)" },
     { key: "llamacpp", label: "llama.cpp" },
+    { key: "fastflowlm", label: "FastFlowLM (NPU)" },
     { key: "vllm", label: "vLLM" },
 
     { key: "opencode", label: "opencode.ai (remote)" },
     { key: "kobold", label: "KoboldCPP" },
     { key: "q38rocm", label: "q38rocm (Qwen 3.8 27B)" },
-    { key: "fastflowlm", label: "FastFlowLM (NPU)" },
-    { key: "hearth_npu", label: "Hearth-NPU (XDNA2)" },
     { key: "wan22", label: "Video generation" },
   ];
   const LABEL = Object.fromEntries(GROUPS.map((g) => [g.key, g.label]));
@@ -128,6 +128,22 @@
   function fmtSize(gb) {
     if (typeof gb !== "number" || gb <= 0) return null;
     return gb < 1 ? `${Math.round(gb * 1000)} MB` : `${gb.toFixed(1)} GB`;
+  }
+  function fmtCompactTokens(n) {
+    if (!Number.isSafeInteger(n) || n <= 0) return "";
+    if (n % 1048576 === 0) return `${n / 1048576}M`;
+    if (n % 1024 === 0) return `${n / 1024}K`;
+    return n.toLocaleString();
+  }
+  function formatLoadedPillContext(m) {
+    const loadedCtx = Number(m.loaded_context_length);
+    const maxCtx = Number(m.max_context_length);
+    const hasLoaded = Number.isSafeInteger(loadedCtx) && loadedCtx > 0;
+    const hasMax = Number.isSafeInteger(maxCtx) && maxCtx > 0;
+    if (hasLoaded && hasMax) return ` · ctx ${fmtCompactTokens(loadedCtx)} / ${fmtCompactTokens(maxCtx)} max`;
+    if (hasLoaded) return ` · ctx ${fmtCompactTokens(loadedCtx)}`;
+    if (hasMax) return ` · max ${fmtCompactTokens(maxCtx)}`;
+    return "";
   }
   let toastTimer;
   function toast(msg, isErr, persist) {
@@ -172,7 +188,15 @@
     let loadedHtml = "";
     if (loaded.length) {
       loadedHtml = `<div class="model-loaded-now"><span class="hint">Loaded now:</span> ` +
-        loaded.map((m) => `<span class="model-loaded-pill" title="${esc(m.id)}">${esc(m.display_label || `${m.short_name || m.id} - ${LABEL[m.backend] || m.backend}`)}</span>`).join(" ") +
+        loaded.map((m) => {
+          const base = m.display_label || `${m.short_name || m.id} - ${LABEL[m.backend] || m.backend}`;
+          const loadedCtx = Number(m.loaded_context_length);
+          const maxCtx = Number(m.max_context_length);
+          const detailParts = [m.id];
+          if (Number.isSafeInteger(loadedCtx) && loadedCtx > 0) detailParts.push(`Loaded context: ${loadedCtx.toLocaleString()} tokens`);
+          if (Number.isSafeInteger(maxCtx) && maxCtx > 0) detailParts.push(`Max tokens: ${maxCtx.toLocaleString()}`);
+          return `<span class="model-loaded-pill" title="${esc(detailParts.join(" · "))}">${esc(base + formatLoadedPillContext(m))}</span>`;
+        }).join(" ") +
         `</div>`;
     }
     summaryEl.innerHTML =
@@ -221,17 +245,28 @@
       </div>
       ${badge}
       <div class="model-card2-actions"></div>`;
-    const contextTokens = Number(m.context_window_tokens);
     const metaEl = c.querySelector(".model-card2-meta");
+    const maxTokens = Number(m.max_context_length);
+    const contextTokens = Number(m.context_window_tokens);
     const loadedContext = Number(m.loaded_context_length);
     if (loaded && Number.isSafeInteger(loadedContext) && loadedContext > 0) {
       const loadedContextLabel = document.createElement("div");
       loadedContextLabel.className = "model-loaded-context-row";
-      loadedContextLabel.textContent = `loaded ctx-size: ${loadedContext.toLocaleString()} tokens`;
+      const maxPart = Number.isSafeInteger(maxTokens) && maxTokens > 0
+        ? ` / ${maxTokens.toLocaleString()} max`
+        : "";
+      loadedContextLabel.textContent = `Loaded context: ${loadedContext.toLocaleString()} tokens${maxPart}`;
       loadedContextLabel.title = "Context window currently active in the loaded model runtime.";
       c.querySelector(".model-card2-main").appendChild(loadedContextLabel);
     }
-    if (Number.isSafeInteger(contextTokens) && contextTokens > 0) {
+    if (Number.isSafeInteger(maxTokens) && maxTokens > 0) {
+      const contextLabel = document.createElement("span");
+      contextLabel.className = "model-context-label";
+      contextLabel.textContent = `Max context: ${new Intl.NumberFormat(undefined).format(maxTokens)} tokens`;
+      contextLabel.title = "Maximum context window supported by this model.";
+      metaEl.appendChild(contextLabel);
+      metaEl.append(document.createTextNode(" · "));
+    } else if (Number.isSafeInteger(contextTokens) && contextTokens > 0) {
       const contextLabel = document.createElement("span");
       contextLabel.className = "model-context-label";
       const isModelMax = m.context_window_source === "model_max";
@@ -249,10 +284,10 @@
     }
     // Editable served context for backends that take ctx-size at load time. The saved
     // value is reused on every later Load, so an unloaded model keeps the chosen window.
-    const contextEditable = m.context_editable === true || ["lemonade", "lmstudio", "vllm", "kobold"].includes(m.backend);
+    let cardCtxInput = null;
+    const contextEditable = m.context_editable === true || ["lemonade", "lmstudio", "vllm", "kobold", "hearth_npu"].includes(m.backend);
     if (contextEditable && m.type && !NON_CHAT.includes(m.type) && m.type !== "embedding") {
       const activeContext = Number(m.configured_context_length || m.loaded_context_length || m.context_window_tokens);
-      const loadedContext = Number(m.loaded_context_length);
       const maxContext = Number(m.max_context_length || m.context_window_tokens);
       if (Number.isSafeInteger(activeContext) && activeContext > 0) {
         const ctxField = document.createElement("span");
@@ -275,8 +310,9 @@
         }
         ctxInput.setAttribute("aria-label", `Context size in tokens for ${m.id}`);
         ctxInput.addEventListener("focus", () => { isEditingContext = true; });
-      ctxInput.addEventListener("blur", () => { isEditingContext = false; });
-      ctxInput.addEventListener("change", () => { isEditingContext = false; updateContextLength(m, ctxInput); });
+        ctxInput.addEventListener("blur", () => { isEditingContext = false; });
+        ctxInput.addEventListener("change", () => { isEditingContext = false; updateContextLength(m, ctxInput); });
+        cardCtxInput = ctxInput;
         ctxField.append(fieldLabel, ctxInput);
         metaEl.appendChild(ctxField);
       }
@@ -388,12 +424,12 @@
         toast(`Cannot load ${m.id}: ${m.load_error || "runtime support is not ready"}`, true, true);
       }, false));
     } else {
-      actions.appendChild(btn("Load", "primary", () => loadModel(m.id), isBusy));
+      actions.appendChild(btn("Load", "primary", () => loadModel(m.id, cardCtxInput), isBusy));
     }
     if (!managedAutomatically && !externallyManaged && m.type !== "embeddings" && m.deletable !== false) {
       actions.appendChild(btn("Delete", "danger", () => deleteModel(m.id), isBusy));
     }
-    if (["lemonade", "lmstudio", "q38rocm"].includes(m.backend) && !NON_CHAT.includes(m.type) && m.type !== "embedding") {
+    if (["lemonade", "lmstudio", "q38rocm", "llamacpp", "hearth_npu"].includes(m.backend) && !NON_CHAT.includes(m.type) && m.type !== "embedding") {
       const thinkingLabel = document.createElement("label");
       thinkingLabel.className = "model-thinking-toggle";
       const thinkingInput = document.createElement("input");
@@ -477,10 +513,13 @@
       if (!res.ok) throw new Error(data.error || "could not update context length");
       model.configured_context_length = data.context_length;
       if (data.reloaded) model.loaded_context_length = data.context_length;
-      model.context_window_tokens = data.context_length;
-      model.context_window_source = "configured";
+      if (!(Number.isSafeInteger(Number(model.max_context_length)) && Number(model.max_context_length) > 0)) {
+        model.context_window_tokens = data.context_length;
+        model.context_window_source = "configured";
+      }
       toast(`${data.reloaded ? "Reloaded" : "Saved"} ${model.id} at ${value.toLocaleString()} context tokens`);
       if (data.reloaded) fetchModels();
+      else render();
     } catch (err) {
       input.value = String(model.configured_context_length || model.loaded_context_length || model.context_window_tokens);
       toast(`Could not update context size for ${model.id}: ${err.message}`, true);
@@ -510,10 +549,12 @@
       (!q || (m.id || "").toLowerCase().includes(q)) &&
       (!warningsOnlyEl?.checked || m.resource_warning || m.load_status?.state === "error"));
     const isLoadedLocal = (m) => activeView === "local" && m.state === "loaded";
-    const remaining = matching.filter((m) => !isLoadedLocal(m));
+    // Keep Loaded models at the top for quick access, while also keeping every backend
+    // panel populated with its models so single-model backends (such as Hearth-NPU or
+    // FastFlowLM) never disappear from the page when their model is loaded.
     const sections = [
       { label: "Loaded models", list: matching.filter(isLoadedLocal) },
-      ...ordered.map((g) => ({ label: g.label, list: remaining.filter((m) => m.backend === g.key) })),
+      ...ordered.map((g) => ({ label: g.label, list: matching.filter((m) => m.backend === g.key) })),
     ];
     for (const { label, list } of sections) {
       if (!list.length) continue;
@@ -600,10 +641,19 @@
   // start for them — only the on-demand three ever need this extra warning.
   const ON_DEMAND_BACKENDS = new Set(["vllm", "kobold", "q38rocm", "fastflowlm"]);
 
-  async function loadModel(modelKey) {
+  async function loadModel(modelKey, cardCtxInput = null) {
     if (busy || window.hearthModelTests?.isRunning()) return;
     const targetModel = models.find((m) => m.id === modelKey);
     const target = targetModel?.backend;
+    const optCtxRaw = el("opt-context")?.value;
+    const cardCtxRaw = cardCtxInput?.value;
+    let chosenContext;
+    if (optCtxRaw) {
+      chosenContext = Number(optCtxRaw);
+    } else if (cardCtxRaw) {
+      const parsed = parseInt(cardCtxRaw, 10);
+      if (Number.isSafeInteger(parsed) && parsed >= 512) chosenContext = parsed;
+    }
     const supportTypes = new Set(["embeddings", "embedding", "transcription", "tts"]);
     const other = models.filter(
       (m) => m.state === "loaded" && m.id !== modelKey
@@ -632,7 +682,7 @@
         body: JSON.stringify({
           model: modelKey,
           identifier: el("opt-identifier")?.value.trim() || undefined,
-          context_length: el("opt-context")?.value ? Number(el("opt-context").value) : undefined,
+          context_length: chosenContext,
           ttl: el("opt-ttl")?.value ? Number(el("opt-ttl").value) : undefined,
         }),
       });

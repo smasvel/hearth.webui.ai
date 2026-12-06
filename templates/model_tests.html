@@ -29,7 +29,12 @@
         <button type="button" class="model-view-tab active" role="tab" id="model-tests-view-execution-tab"
                 aria-selected="true" aria-controls="model-tests-execution-view"
                 data-model-tests-view="execution">
-          Execution &amp; results <span id="model-tests-running-pill" class="model-tests-tab-pill running" hidden>Running</span>
+          Test execution <span id="model-tests-running-pill" class="model-tests-tab-pill running" hidden>Running</span>
+        </button>
+        <button type="button" class="model-view-tab" role="tab" id="model-tests-view-results-tab"
+                aria-selected="false" aria-controls="model-tests-results-view"
+                data-model-tests-view="results">
+          Test results <span id="model-tests-results-count-pill" class="model-tests-tab-pill"></span>
         </button>
         <button type="button" class="model-view-tab" role="tab" id="model-tests-view-scenarios-tab"
                 aria-selected="false" aria-controls="model-tests-scenarios-view"
@@ -68,7 +73,7 @@
           <button type="button" class="console-tab" role="tab" id="suite-custom-tab" aria-selected="false" aria-controls="model-tests" data-suite="custom">Custom scenarios</button>
         </div>
         <section class="console-card model-test-panel" id="model-tests" aria-labelledby="model-tests-heading">
-          <h2 id="model-tests-heading">Test execution progress and results</h2>
+          <h2 id="model-tests-heading">Test execution</h2>
           <p id="suite-description" class="hint">Run the full 4,600+ unique-scenario benchmark across all 23 domains in one report: compatibility checks, OpenCode coding workflows, Model IQ, security probes, instruction formatting, extended reasoning, multi-language coding, SQL &amp; data read/write program solutions (Python, Java, Node.js, JavaScript, Groovy, C, C++, Embedded, .NET/C#, Ruby, SQL, Rust, Go, TypeScript, Bash), extraction &amp; grounding, extended tool calling, extended safety, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, image recognition &amp; vision, software testing &amp; QA, agentic workflows, and decision making. Question answers and tool results are simulated; no generated tools or actions execute.</p>
           <div class="model-test-controls">
             <label id="auto-repair-control"><input id="tests-auto-repair" type="checkbox" /> Automatically try verified compatibility repairs (optional)</label>
@@ -77,17 +82,39 @@
             <button id="tests-resume" type="button" class="panel-btn" disabled>Resume selected run</button>
             <button id="tests-pause" type="button" class="panel-btn" disabled>Pause after current request</button>
             <button id="tests-cancel" type="button" class="panel-btn" disabled>Cancel after current request</button>
-            <label>Reports <select id="tests-history" class="panel-input" aria-label="Reports to view, download, or delete"></select></label>
-            <a id="tests-download" class="panel-btn" hidden>Download report</a>
-            <button id="tests-delete" type="button" class="panel-btn" disabled>Delete selected report</button>
+            <button id="tests-open-results" type="button" class="panel-btn secondary" hidden>View test results</button>
           </div>
-          <p id="tests-delete-status" class="hint" role="status" aria-live="polite"></p>
           <p id="suite-note" class="hint">Automatic repair applies a reversible per-model tool-instruction profile,
             reruns failed checks, and keeps it only if results improve. It cannot retrain a model
             or repair arbitrary application code. Repairs affect Hearth requests and local
             compatibility proxies; clients connecting directly to remote servers need their own
             configuration. Reports keep the latest 30 runs. Use Reset repair here from a model card to undo it.</p>
           <p id="tests-status" role="status" aria-live="polite">Choose a model to run its tests. Test Model on a model card runs that model with automatic repair off.</p>
+          <div id="tests-exec-progress" class="tests-progress-summary" aria-label="Live test execution progress" hidden>
+            <div class="tests-progress-bar-row">
+              <div id="tests-exec-progress-track" class="tests-progress-track" role="progressbar" aria-label="Completed tests" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div id="tests-exec-fill-pass" class="tests-progress-fill pass" style="width:0%"></div>
+                <div id="tests-exec-fill-fail" class="tests-progress-fill fail" style="width:0%"></div>
+                <div id="tests-exec-fill-blocked" class="tests-progress-fill blocked" style="width:0%"></div>
+              </div>
+              <span id="tests-exec-progress-pct" class="tests-progress-pct">0%</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div id="model-tests-results-view" role="tabpanel" aria-labelledby="model-tests-view-results-tab" data-model-tests-panel="results" hidden>
+        <section class="console-card model-test-panel" id="model-tests-results-panel" aria-labelledby="model-tests-results-heading">
+          <h2 id="model-tests-results-heading">Test results</h2>
+          <p class="hint">Review live or saved test runs, filter by pass/fail/blocked status, inspect failure details, or export and delete historical reports.</p>
+          <div class="model-test-controls">
+            <label>Reports <select id="tests-history" class="panel-input" aria-label="Reports to view, download, or delete"></select></label>
+            <button id="tests-results-resume" type="button" class="panel-btn" disabled>Resume selected run</button>
+            <a id="tests-download" class="panel-btn" hidden>Download report</a>
+            <button id="tests-delete" type="button" class="panel-btn" disabled>Delete selected report</button>
+          </div>
+          <p id="tests-delete-status" class="hint" role="status" aria-live="polite"></p>
+          <p id="tests-results-status" class="hint" role="status" aria-live="polite">No saved test runs yet. Start a run in the Test execution tab.</p>
           <div id="tests-progress-summary" class="tests-progress-summary" aria-label="Test execution progress" hidden>
             <div class="tests-progress-metrics">
               <button type="button" class="tests-metric-card active" data-result-filter="all" aria-pressed="true" title="Show all test results"><span class="tests-metric-label">Total tests</span><strong id="tests-metric-total" class="tests-metric-value">0</strong></button>

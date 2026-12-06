@@ -11,8 +11,9 @@
 
   const viewTabs = [...document.querySelectorAll("[data-model-tests-view]")];
   const viewPanels = [...document.querySelectorAll("[data-model-tests-panel]")];
+  const validViews = new Set(["execution", "results", "scenarios"]);
   function setView(view, {updateHash = true} = {}) {
-    activeView = view === "scenarios" ? "scenarios" : "execution";
+    activeView = validViews.has(view) ? view : "execution";
     for (const tab of viewTabs) {
       const selected = tab.dataset.modelTestsView === activeView;
       tab.classList.toggle("active", selected);
@@ -32,13 +33,14 @@
     }
   }
   viewTabs.forEach(tab => tab.addEventListener("click", () => setView(tab.dataset.modelTestsView)));
+  el("tests-open-results")?.addEventListener("click", () => setView("results"));
   window.addEventListener("hashchange", () => {
     const hash = (window.location.hash || "").replace(/^#/, "").trim();
-    if (hash === "scenarios" || hash === "execution") setView(hash, {updateHash: false});
+    if (validViews.has(hash)) setView(hash, {updateHash: false});
   });
   {
     const initialHash = (window.location.hash || "").replace(/^#/, "").trim();
-    setView(initialHash === "scenarios" ? "scenarios" : "execution", {updateHash: false});
+    setView(validViews.has(initialHash) ? initialHash : "execution", {updateHash: false});
   }
 
   function renderScenarioCatalog({resetPage = false, scrollTop = false} = {}) {
@@ -244,16 +246,25 @@
     el("tests-cancel").disabled = !running || job.status === "cancelling";
     el("tests-delete").disabled = !job || activeStates.has(job.status);
     const resumeBtn = el("tests-resume");
+    const resultsResumeBtn = el("tests-results-resume");
+    const openResultsBtn = el("tests-open-results");
+    const execProgressBox = el("tests-exec-progress");
+    const resultsStatusEl = el("tests-results-status");
     if (wasRunning !== running) document.dispatchEvent(new Event("model-tests-state"));
     if (wasRunning && !running) document.dispatchEvent(new Event("model-tests-finished"));
     const summaryBox = el("tests-progress-summary");
     if (!job) {
       if (summaryBox) summaryBox.hidden = true;
+      if (execProgressBox) execProgressBox.hidden = true;
+      if (openResultsBtn) openResultsBtn.hidden = true;
+      if (resultsStatusEl) resultsStatusEl.textContent = "No saved test runs yet. Start a run in the Test execution tab.";
       const filterBar = el("tests-filter-bar");
       if (filterBar) filterBar.hidden = true;
-      if (resumeBtn) {
-        resumeBtn.disabled = true;
-        resumeBtn.textContent = "Resume selected run";
+      for (const rb of [resumeBtn, resultsResumeBtn]) {
+        if (rb) {
+          rb.disabled = true;
+          rb.textContent = "Resume selected run";
+        }
       }
       el("tests-download").hidden = true;
       el("tests-table").hidden = true;
@@ -296,14 +307,29 @@
       job.resumable === true
       || (resumableStates.has(job.status) && (remaining > 0 || job.status === "error"))
     );
-    if (resumeBtn) {
-      resumeBtn.disabled = starting || running || !isResumable;
-      resumeBtn.textContent = isResumable && remaining > 0
-        ? `Resume run (${remaining.toLocaleString()} remaining)`
-        : "Resume selected run";
+    const resumeLabel = isResumable && remaining > 0
+      ? `Resume run (${remaining.toLocaleString()} remaining)`
+      : "Resume selected run";
+    for (const rb of [resumeBtn, resultsResumeBtn]) {
+      if (rb) {
+        rb.disabled = starting || running || !isResumable;
+        rb.textContent = resumeLabel;
+      }
     }
     const rawPct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
     const pct = running && total > 0 && completed < total && rawPct >= 100 ? 99 : rawPct;
+    const passW = total > 0 ? (passed / total) * 100 : 0;
+    const failW = total > 0 ? (failed / total) * 100 : 0;
+    const blockW = total > 0 ? (blocked / total) * 100 : 0;
+    if (openResultsBtn) openResultsBtn.hidden = false;
+    if (execProgressBox) {
+      execProgressBox.hidden = false;
+      el("tests-exec-fill-pass").style.width = `${passW.toFixed(2)}%`;
+      el("tests-exec-fill-fail").style.width = `${failW.toFixed(2)}%`;
+      el("tests-exec-fill-blocked").style.width = `${blockW.toFixed(2)}%`;
+      el("tests-exec-progress-track").setAttribute("aria-valuenow", String(pct));
+      el("tests-exec-progress-pct").textContent = hasKnownTotal ? `${pct}%` : "…";
+    }
     if (summaryBox) {
       summaryBox.hidden = false;
       el("tests-metric-total").textContent = hasKnownTotal ? total.toLocaleString() : "—";
@@ -315,9 +341,6 @@
         blockedWrap.hidden = blocked === 0;
         el("tests-metric-blocked").textContent = blocked.toLocaleString();
       }
-      const passW = total > 0 ? (passed / total) * 100 : 0;
-      const failW = total > 0 ? (failed / total) * 100 : 0;
-      const blockW = total > 0 ? (blocked / total) * 100 : 0;
       el("tests-progress-fill-pass").style.width = `${passW.toFixed(2)}%`;
       el("tests-progress-fill-fail").style.width = `${failW.toFixed(2)}%`;
       el("tests-progress-fill-blocked").style.width = `${blockW.toFixed(2)}%`;
@@ -337,12 +360,14 @@
           : isResumable && !job.error
             ? " · Click Resume to continue from the next scenario."
             : "";
-    el("tests-status").textContent = `${job.status} · ${progressText} · ${passed.toLocaleString()} passed · ${failed.toLocaleString()} failed${score}` +
+    const statusLine = `${job.status} · ${progressText} · ${passed.toLocaleString()} passed · ${failed.toLocaleString()} failed${score}` +
       (blocked ? ` · ${blocked} dependent steps blocked` : "") +
       (job.current_model ? ` · ${job.current_model.id}` : "") +
       (job.current_check && running ? ` · ${job.current_check.name} (${job.current_check.stream ? "streaming" : "normal"}, ${Math.max(0, Math.round(Date.now() / 1000 - job.current_check.started_at))}s)` : "") +
       (job.error ? ` · ${job.error}` : "") +
       resumeHint;
+    el("tests-status").textContent = statusLine;
+    if (resultsStatusEl) resultsStatusEl.textContent = statusLine;
     el("tests-download").hidden = false;
     el("tests-download").href = `/api/model-tests/${encodeURIComponent(job.id)}?download=1`;
     el("tests-download").download = `model-test-${job.id}.json`;
@@ -449,6 +474,8 @@
   }
   async function history(selectId) {
     const {jobs} = await api("/api/model-tests");
+    const countPill = el("model-tests-results-count-pill");
+    if (countPill) countPill.textContent = jobs.length ? jobs.length.toLocaleString() : "";
     const list = el("tests-history"); list.replaceChildren();
     for (const item of jobs) {
       const option = document.createElement("option"); option.value = item.id;
@@ -781,6 +808,7 @@
     catch (error) { el("tests-status").textContent = error.message; }
   });
   el("tests-resume")?.addEventListener("click", () => resume(job?.id));
+  el("tests-results-resume")?.addEventListener("click", () => resume(job?.id));
   el("tests-cancel").addEventListener("click", async () => {
     try { job = await api(`/api/model-tests/${encodeURIComponent(job.id)}/cancel`, {}); render(); schedule(); }
     catch (error) { el("tests-status").textContent = error.message; }

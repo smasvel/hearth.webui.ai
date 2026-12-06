@@ -36,6 +36,7 @@ def _single_model_hint(backend: str) -> str | None:
     endpoint = {
         "vllm": "http://127.0.0.1:8000/v1/models",
         "kobold": "http://127.0.0.1:5001/v1/models",
+        "hearth_npu": "http://127.0.0.1:52630/v1/models",
     }.get(backend)
     if endpoint is None:
         return None
@@ -142,7 +143,7 @@ def _handle(entry: dict) -> None:
         # several recipes and only some of its models are actually NPU (flm-recipe) ones - with
         # no model id visible at this layer, that one stays NULL/unknown rather than a guessed
         # True or False (see metrics_store.py's _MIGRATION_COLUMNS comment).
-        is_npu=True if backend == "fastflowlm" else None,
+        is_npu=True if backend in ("fastflowlm", "hearth_npu") else None,
     )
 
 

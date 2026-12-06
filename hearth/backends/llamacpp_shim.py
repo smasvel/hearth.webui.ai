@@ -196,6 +196,40 @@ def cancel_stream(stream_id):
     return "", 204
 
 
+_load_lock = threading.Lock()
+
+
+def _ensure_model_loaded(requested_model: str) -> None:
+    """Ensure llama.cpp is serving the requested model at its configured/Settings context."""
+    if not requested_model or requested_model == "unknown":
+        return
+    try:
+        inventory = llamacpp.list_models()
+    except Exception:
+        return
+    prefixed = requested_model if llamacpp.owns_model(requested_model) else f"llamacpp/{requested_model}"
+    entry = next((m for m in inventory if m.get("id") in (requested_model, prefixed)), None)
+    if entry is None:
+        return
+    desired = llamacpp.load_context_for(entry["id"], max_context=entry.get("max_context_length"))
+    loaded_ctx = entry.get("loaded_context_length")
+    if entry.get("state") == "loaded" and isinstance(loaded_ctx, int) and loaded_ctx >= desired:
+        return
+    with _load_lock:
+        try:
+            inventory = llamacpp.list_models()
+        except Exception:
+            return
+        entry = next((m for m in inventory if m.get("id") in (requested_model, prefixed)), None)
+        if entry is None:
+            return
+        desired = llamacpp.load_context_for(entry["id"], max_context=entry.get("max_context_length"))
+        loaded_ctx = entry.get("loaded_context_length")
+        if entry.get("state") == "loaded" and isinstance(loaded_ctx, int) and loaded_ctx >= desired:
+            return
+        llamacpp.load_model(entry["id"], context_length=desired)
+
+
 @app.route("/v1/chat/completions", methods=["POST"])
 def chat_completions():
     stream_id = request.headers.get("X-Hearth-Stream-ID")
@@ -221,6 +255,18 @@ def chat_completions():
         model=model, max_tokens=max_tokens, is_npu=False,
         request_content=_request_trace(body),
     )
+
+    try:
+        _ensure_model_loaded(model)
+    except llamacpp.LlamaCppError as exc:
+        model_stream_cancel.streams.finish(stream_id)
+        detail = str(exc)[:300]
+        live_report.finish(live_id, status="error", error_detail=detail)
+        _record_chat_metric(
+            started=started, source=source, model=model,
+            status=502, usage={}, client_ip=client_ip, skip=caller_logged,
+        )
+        return {"error": {"message": detail, "type": "server_error"}}, 502, {"X-Hearth-Metrics-Recorded": "1"}
 
     try:
         upstream = requests.post(

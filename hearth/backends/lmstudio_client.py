@@ -66,14 +66,24 @@ def _auth_headers() -> dict:
 
 def load_context_for(model_id: str) -> int:
     """Context the next hearth-controlled load of this model will use: the admin's
-    saved per-model value, else DEFAULT_LOAD_CONTEXT. The shim's preload and the
-    advertised-context resolution must agree on this, or clients get told a window
-    the loaded model doesn't actually have."""
+    saved per-model value, else the Settings fallback (`opencode_context_fallback`),
+    else DEFAULT_LOAD_CONTEXT. The shim's preload and the advertised-context
+    resolution must agree on this, or clients get told a window the loaded model
+    doesn't actually have."""
     try:
         saved = model_metadata_store.get_model_configured_context("lmstudio", model_id)
     except Exception:
         saved = None
-    return saved if isinstance(saved, int) and saved > 0 else DEFAULT_LOAD_CONTEXT
+    if isinstance(saved, int) and not isinstance(saved, bool) and saved > 0:
+        return saved
+    try:
+        raw_fallback = settings_store.get("opencode_context_fallback")
+        fallback = int(str(raw_fallback).strip()) if raw_fallback not in (None, "") else 0
+    except Exception:
+        fallback = 0
+    if fallback >= 512:
+        return fallback
+    return DEFAULT_LOAD_CONTEXT
 
 
 def load_parallel() -> int:

@@ -38,7 +38,7 @@ import requests
 from hearth.models import model_test_profiles
 
 from hearth.integrations import hf_auth
-from hearth.storage import settings_store
+from hearth.storage import model_metadata_store, settings_store
 from hearth.backends import gguf_header
 from hearth.backends import q38rocm_client
 from hearth.backends import flm_context, lemonade_templates
@@ -875,11 +875,39 @@ def load_model(model_key: str, context_length: int | None = None, **_ignored) ->
             model_size_gb=model_size,
             rocm_available=llamacpp_backend_installed("rocm"),
         ))
-    # Default to a 4096-token context window when none is specified; Lemonade's own
-    # default (1280) is far too small for real chat, but large windows can fail to
-    # load on memory-constrained systems. Users can increase via the Models page.
-    if not context_length:
-        context_length = 4096
+    # Honor explicit context_length, then per-model saved context, then template
+    # defaults (e.g. large-context recipes), then Settings fallback, then Lemonade's
+    # chat default (65536) — keeping 4096 only for non-chat support models.
+    model_type = (inventory_entry or {}).get("type")
+    is_support = model_type in {"embedding", "embeddings", "transcription", "tts", "image", "video"}
+    if not context_length or (isinstance(context_length, int) and context_length <= 0):
+        saved_ctx = None
+        try:
+            saved_ctx = model_metadata_store.get_model_configured_context("lemonade", model_key)
+        except Exception:
+            saved_ctx = None
+        if isinstance(saved_ctx, int) and not isinstance(saved_ctx, bool) and saved_ctx >= 512:
+            context_length = saved_ctx
+        elif isinstance(payload.get("ctx_size"), int) and payload["ctx_size"] >= 512:
+            context_length = payload["ctx_size"]
+        elif is_support:
+            context_length = 4096
+        else:
+            fallback_ctx = None
+            try:
+                raw_fb = settings_store.get("opencode_context_fallback")
+                parsed_fb = int(str(raw_fb).strip()) if raw_fb not in (None, "") else 0
+                if parsed_fb >= 512:
+                    fallback_ctx = parsed_fb
+            except Exception:
+                fallback_ctx = None
+            context_length = fallback_ctx or 65536
+        max_ctx = (inventory_entry or {}).get("max_context_length")
+        if isinstance(max_ctx, int) and not isinstance(max_ctx, bool) and max_ctx >= 512:
+            context_length = min(context_length, max_ctx)
+    refusal = context_memory_refusal(model_key, context_length)
+    if refusal:
+        raise LemonadeError(refusal)
     payload["ctx_size"] = flm_context.lemonade_load_context(model_key, context_length)
 
     # A cold load of a large MoE GGUF (or Lemonade mid-evicting a previous model) can return a

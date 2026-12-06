@@ -18,7 +18,7 @@ import time
 import requests
 
 from hearth.backends import backend_broker_client
-from hearth.storage import settings_store
+from hearth.storage import model_metadata_store, settings_store
 
 SERVICE_NAME = "hearth-npu.service"
 DEFAULT_PORT = 52630
@@ -83,6 +83,44 @@ def npu_status(timeout: float = 4.0) -> dict | None:
         return None
 
 
+def _positive_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _saved_context(model_id: str) -> int | None:
+    try:
+        value = model_metadata_store.get_model_configured_context("hearth_npu", model_id)
+    except Exception:
+        return None
+    return _positive_int(value)
+
+
+def _settings_fallback_context() -> int | None:
+    try:
+        raw = settings_store.get("opencode_context_fallback")
+        parsed = int(str(raw).strip()) if raw not in (None, "") else 0
+    except Exception:
+        return None
+    return parsed if parsed >= 512 else None
+
+
+def load_context_for(model_id: str, *, max_context: int | None = None, default: int | None = None) -> int:
+    """Resolve the context window Hearth-NPU should load with: per-model saved context,
+    else Settings fallback (`opencode_context_fallback`), else recommended/default."""
+    full_id = model_id if owns_model(model_id) else f"{_ID_PREFIX}{resolve_model(model_id)}"
+    ctx = _saved_context(full_id) or _settings_fallback_context() or _positive_int(default) or _DEFAULT_CONTEXT
+    cap = _positive_int(max_context)
+    if cap is not None and ctx > cap:
+        ctx = cap
+    return ctx
+
+
 def list_models() -> list[dict]:
     try:
         response = requests.get(f"{base_url()}/v1/models", headers=_auth_headers(), timeout=4)
@@ -100,18 +138,33 @@ def list_models() -> list[dict]:
         arch = str(meta.get("architecture") or "").strip()
         if arch and arch != "qwen4exp":
             continue
+        full_id = f"{_ID_PREFIX}{raw_id}"
         size_gb = meta.get("size_gb")
+        raw_state = str(item.get("state") or "not-loaded").strip().lower()
+        state = "loaded" if raw_state == "loaded" else "not-loaded"
+        max_ctx = _positive_int(item.get("max_context_length")) or _positive_int(meta.get("max_context_length"))
+        rec_ctx = (
+            _positive_int(item.get("recommended_context_length"))
+            or _positive_int(meta.get("recommended_context_length"))
+            or _DEFAULT_CONTEXT
+        )
+        loaded_ctx = (
+            _positive_int(item.get("loaded_context_length"))
+            or _positive_int(meta.get("loaded_context_length"))
+            if state == "loaded" else None
+        )
+        configured_ctx = load_context_for(full_id, max_context=max_ctx, default=loaded_ctx or rec_ctx)
         models.append({
-            "id": f"{_ID_PREFIX}{raw_id}",
+            "id": full_id,
             "name": raw_id,
             "type": "llm",
             "publisher": "hearth-npu",
-            "state": "loaded",
+            "state": state,
             "size_gb": round(float(size_gb), 2) if isinstance(size_gb, (int, float)) else None,
-            "loaded_context_length": _DEFAULT_CONTEXT,
-            "configured_context_length": _DEFAULT_CONTEXT,
-            "max_context_length": _DEFAULT_CONTEXT,
-            "context_editable": False,
+            "loaded_context_length": loaded_ctx,
+            "configured_context_length": configured_ctx,
+            "max_context_length": max_ctx,
+            "context_editable": True,
             "compatibility_type": "q4nx",
             "architecture": meta.get("architecture") or "qwen4exp",
             "npu_target": meta.get("npu_target") or "aie2p",
@@ -122,31 +175,68 @@ def list_models() -> list[dict]:
     return models
 
 
+def model_size_gb(model_id: str) -> float | None:
+    for m in list_models():
+        if m.get("id") == model_id:
+            sz = m.get("size_gb")
+            return float(sz) if isinstance(sz, (int, float)) and sz > 0 else None
+    return None
+
+
+def npu_tops_max() -> float:
+    return 50.0
+
+
 def load_model(model_id: str, context_length: int | None = None) -> None:
-    """Ensure `hearth-npu.service` is running and serves the requested model."""
+    """Load the model onto AMD XDNA2 NPU via Hearth-NPU's HTTP `/v1/load` API."""
     target = resolve_model(model_id)
-    if any(resolve_model(m.get("id", "")) == target for m in list_models()):
-        return
-    _systemctl("start", timeout=60)
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if any(resolve_model(m.get("id", "")) == target for m in list_models()):
-            return
-        time.sleep(1)
-    raise HearthNpuError(
-        f"Hearth-NPU did not report '{target}' ready on {base_url()}; check hearth-npu.service logs."
-    )
+    explicit_ctx = _positive_int(context_length)
+    saved_or_settings = _saved_context(model_id) or _settings_fallback_context()
+    ctx = explicit_ctx or saved_or_settings
+    payload: dict[str, object] = {"model": target}
+    if ctx is not None:
+        payload["context_length"] = ctx
+    try:
+        resp = requests.post(
+            f"{base_url()}/v1/load",
+            headers=_auth_headers(),
+            json=payload,
+            timeout=(10, 180),
+        )
+    except requests.RequestException as exc:
+        raise HearthNpuError(
+            f"Could not reach Hearth-NPU at {base_url()} to load '{target}': {exc}"
+        ) from exc
+    if resp.status_code >= 400:
+        detail = ""
+        try:
+            err = resp.json().get("error")
+            detail = err.get("message") if isinstance(err, dict) else str(err or "")
+        except ValueError:
+            detail = (resp.text or "").strip()
+        raise HearthNpuError(f"Hearth-NPU failed to load '{target}' (HTTP {resp.status_code}): {detail[:400]}")
 
 
 def unload_model(model_id: str | None = None, *, npu_lock_held: bool = False) -> None:
-    """Stop `hearth-npu.service` when another NPU runtime needs exclusive access to `/dev/accel/accel0`."""
+    """Release the loaded model and XDNA2 `/dev/accel/accel0` pool via HTTP `/v1/unload`."""
+    payload = {"model": resolve_model(model_id)} if model_id else {}
     try:
-        state = _systemctl("is-active", timeout=10).strip()
-    except HearthNpuError:
-        return
-    if state != "active":
-        return
-    _systemctl("stop", timeout=60)
+        resp = requests.post(
+            f"{base_url()}/v1/unload",
+            headers=_auth_headers(),
+            json=payload,
+            timeout=(10, 60),
+        )
+    except requests.RequestException as exc:
+        # If the server isn't running, nothing is holding the NPU anyway.
+        if model_id is None:
+            return
+        raise HearthNpuError(
+            f"Could not reach Hearth-NPU at {base_url()} to unload '{resolve_model(model_id)}': {exc}"
+        ) from exc
+    if resp.status_code >= 400:
+        detail = (resp.text or "").strip()
+        raise HearthNpuError(f"Hearth-NPU failed to unload (HTTP {resp.status_code}): {detail[:400]}")
 
 
 def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_penalty=None,

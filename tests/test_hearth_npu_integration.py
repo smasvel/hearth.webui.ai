@@ -30,6 +30,10 @@ class HearthNpuIntegrationTests(unittest.TestCase):
             "data": [
                 {
                     "id": "Qwen4-35B-A3B-NPU2",
+                    "state": "loaded",
+                    "max_context_length": 1048576,
+                    "recommended_context_length": 32768,
+                    "loaded_context_length": 65536,
                     "hearth_npu": {
                         "architecture": "qwen4exp",
                         "size_gb": 20.84,
@@ -38,13 +42,20 @@ class HearthNpuIntegrationTests(unittest.TestCase):
                 }
             ],
         }
-        with mock.patch("hearth.backends.hearth_npu_client.requests.get", return_value=fake_resp):
+        with (
+            mock.patch("hearth.backends.hearth_npu_client.requests.get", return_value=fake_resp),
+            mock.patch("hearth.backends.hearth_npu_client.model_metadata_store.get_model_configured_context", return_value=None),
+        ):
             models = hearth_npu_client.list_models()
         self.assertEqual(len(models), 1)
         m = models[0]
         self.assertEqual(m["id"], "hearth-npu/Qwen4-35B-A3B-NPU2")
         self.assertEqual(m["state"], "loaded")
         self.assertEqual(m["size_gb"], 20.84)
+        self.assertEqual(m["max_context_length"], 1048576)
+        self.assertEqual(m["loaded_context_length"], 65536)
+        self.assertEqual(m["configured_context_length"], 65536)
+        self.assertTrue(m["context_editable"])
         self.assertEqual(m["compatibility_type"], "q4nx")
         self.assertTrue(m["lan_compatible"])
 
@@ -81,7 +92,13 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         payload = {
             "choices": [{"message": {"role": "assistant", "content": "4"}}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14},
-            "hearth_npu_timings": {"decode_tok_per_s": 7.71},
+            "hearth_npu_timings": {
+                "decode_tok_per_s": 7.71,
+                "prefill_ms": 400.0,
+                "decode_ms": 260.0,
+                "prefill_npu_kernel_ms": 60.0,
+                "decode_npu_kernel_ms": 72.0,
+            },
         }
         fake_upstream.content = json.dumps(payload).encode("utf-8")
         fake_upstream.json.return_value = payload
@@ -90,6 +107,7 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         with (
             mock.patch("hearth.backends.hearth_npu_shim.requests.post", return_value=fake_upstream) as post_mock,
             mock.patch("hearth.backends.hearth_npu_shim.live_report.start", return_value=77) as start_mock,
+            mock.patch("hearth.backends.hearth_npu_shim.live_report.update") as update_mock,
             mock.patch("hearth.backends.hearth_npu_shim.live_report.finish") as finish_mock,
             mock.patch("hearth.backends.hearth_npu_shim.live_report.record_metric") as metric_mock,
         ):
@@ -103,13 +121,41 @@ class HearthNpuIntegrationTests(unittest.TestCase):
                 headers={"X-Hearth-Client": "opencode"},
             )
         self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get("X-Hearth-Metrics-Recorded"), "1")
         sent_json = post_mock.call_args.kwargs["json"]
         self.assertEqual(sent_json["model"], "Qwen4-35B-A3B-NPU2")
         start_mock.assert_called_once()
         self.assertEqual(start_mock.call_args.kwargs["backend"], "hearth_npu")
         finish_mock.assert_called_once()
         metric_mock.assert_called_once()
-        self.assertEqual(metric_mock.call_args.kwargs["tokens_per_second"], 7.71)
+        mk = metric_mock.call_args.kwargs
+        self.assertEqual(mk["tokens_per_sec"], 7.71)
+        self.assertEqual(mk["status"], 200)
+        self.assertEqual(mk["request_type"], "chat_completion")
+        self.assertEqual(mk["ask_category"], "code")
+        self.assertTrue(mk["is_npu"])
+        self.assertEqual(mk["npu_percent"], 20.0)
+        self.assertEqual(mk["tops_used"], 10.0)
+
+    def test_client_load_and_unload_call_http_endpoints(self):
+        fake_resp = mock.Mock()
+        fake_resp.status_code = 200
+        with (
+            mock.patch("hearth.backends.hearth_npu_client.requests.post", return_value=fake_resp) as post_mock,
+            mock.patch("hearth.backends.hearth_npu_client.model_metadata_store.get_model_configured_context", return_value=None),
+        ):
+            hearth_npu_client.load_model("hearth-npu/Qwen4-35B-A3B-NPU2")
+            hearth_npu_client.load_model("hearth-npu/Qwen4-35B-A3B-NPU2", context_length=65536)
+            hearth_npu_client.unload_model("hearth-npu/Qwen4-35B-A3B-NPU2")
+        self.assertEqual(post_mock.call_count, 3)
+        self.assertTrue(post_mock.call_args_list[0].args[0].endswith("/v1/load"))
+        self.assertEqual(post_mock.call_args_list[0].kwargs["json"], {"model": "Qwen4-35B-A3B-NPU2"})
+        self.assertEqual(
+            post_mock.call_args_list[1].kwargs["json"],
+            {"model": "Qwen4-35B-A3B-NPU2", "context_length": 65536},
+        )
+        self.assertTrue(post_mock.call_args_list[2].args[0].endswith("/v1/unload"))
+        self.assertEqual(post_mock.call_args_list[2].kwargs["json"], {"model": "Qwen4-35B-A3B-NPU2"})
 
     def test_wire_proxy_finds_hearth_npu_upstream_52630(self):
         cfg = {
@@ -121,6 +167,70 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         }
         paths = list(wire_lmstudio_proxy.upstream_paths(cfg, port=52630))
         self.assertEqual(paths, ["/srv0/routes/0/handle/0/upstreams/0/dial"])
+
+    def test_host_profile_includes_hearth_npu_backend_without_error(self):
+        from hearth.core import host_profile
+        data = host_profile.detect_host_profile().to_dict()
+        self.assertIn("hearth_npu", data["backends"])
+        self.assertEqual(data["backends"]["hearth_npu"]["label"], "Hearth-NPU (XDNA2)")
+
+    def test_configured_load_context_honors_settings_and_precedence(self):
+        with (
+            mock.patch("hearth.core.help_data.model_metadata_store.get_model_configured_context", return_value=None),
+            mock.patch("hearth.core.help_data.settings_store.get", side_effect=lambda k, d=None: "65536" if k == "opencode_context_fallback" else d),
+        ):
+            self.assertEqual(help_data.configured_load_context("lemonade", "some-chat-model"), 65536)
+            self.assertEqual(help_data.configured_load_context("lmstudio", "some-chat-model"), 65536)
+            self.assertEqual(help_data.configured_load_context("hearth_npu", "hearth-npu/Qwen4-35B-A3B-NPU2"), 65536)
+            self.assertEqual(help_data.configured_load_context("hearth_npu", "hearth-npu/Qwen4-35B-A3B-NPU2", max_context=32768), 32768)
+            self.assertEqual(help_data.configured_load_context("lemonade", "embed", support_model=True), 4096)
+
+        with (
+            mock.patch("hearth.core.help_data.model_metadata_store.get_model_configured_context", return_value=131072),
+            mock.patch("hearth.core.help_data.settings_store.get", side_effect=lambda k, d=None: "65536" if k == "opencode_context_fallback" else d),
+        ):
+            self.assertEqual(help_data.configured_load_context("hearth_npu", "hearth-npu/Qwen4-35B-A3B-NPU2"), 131072)
+            self.assertEqual(help_data.configured_load_context("hearth_npu", "hearth-npu/Qwen4-35B-A3B-NPU2", explicit=16384), 16384)
+
+    def test_lmstudio_shim_reloads_undersized_loaded_model_to_configured_context(self):
+        from hearth.backends import lmstudio_shim
+        models = [{"id": "qwen4-35b-a3b", "state": "loaded", "type": "llm",
+                   "loaded_context_length": 8192, "max_context_length": 1048576}]
+        with (
+            mock.patch.object(lmstudio_shim.lms, "list_models", return_value=models),
+            mock.patch.object(lmstudio_shim.lms, "load_context_for", return_value=65536),
+            mock.patch.object(lmstudio_shim.lms, "load_parallel", return_value=1),
+            mock.patch.object(lmstudio_shim.lms, "model_size_gb", return_value=10.0),
+            mock.patch.object(lmstudio_shim.resource_guard, "check_available_memory", return_value=None),
+            mock.patch.object(lmstudio_shim.lms, "unload_model") as unload_mock,
+            mock.patch.object(lmstudio_shim.lms, "load_model") as load_mock,
+        ):
+            lmstudio_shim._ensure_model_loaded("qwen4-35b-a3b")
+        unload_mock.assert_called_once_with("qwen4-35b-a3b")
+        load_mock.assert_called_once_with("qwen4-35b-a3b", context_length=65536, parallel=1)
+
+    def test_hearth_npu_shim_preloads_with_configured_context_before_chat(self):
+        models = [{"id": "hearth-npu/Qwen4-35B-A3B-NPU2", "state": "not-loaded",
+                   "loaded_context_length": None, "max_context_length": 1048576}]
+        with (
+            mock.patch.object(hearth_npu_shim.hearth_npu, "list_models", return_value=models),
+            mock.patch.object(hearth_npu_shim.hearth_npu, "load_context_for", return_value=65536),
+            mock.patch.object(hearth_npu_shim.hearth_npu, "load_model") as load_mock,
+        ):
+            hearth_npu_shim._ensure_model_loaded("hearth-npu/Qwen4-35B-A3B-NPU2")
+        load_mock.assert_called_once_with("hearth-npu/Qwen4-35B-A3B-NPU2", context_length=65536)
+
+    def test_llamacpp_shim_reloads_undersized_model_to_configured_context(self):
+        from hearth.backends import llamacpp_shim
+        models = [{"id": "llamacpp/Qwen4-35B-A3B-Q4_K_M", "state": "loaded",
+                   "loaded_context_length": 4096, "max_context_length": 1048576}]
+        with (
+            mock.patch.object(llamacpp_shim.llamacpp, "list_models", return_value=models),
+            mock.patch.object(llamacpp_shim.llamacpp, "load_context_for", return_value=65536),
+            mock.patch.object(llamacpp_shim.llamacpp, "load_model") as load_mock,
+        ):
+            llamacpp_shim._ensure_model_loaded("llamacpp/Qwen4-35B-A3B-Q4_K_M")
+        load_mock.assert_called_once_with("llamacpp/Qwen4-35B-A3B-Q4_K_M", context_length=65536)
 
 
 if __name__ == "__main__":

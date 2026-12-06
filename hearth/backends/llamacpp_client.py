@@ -37,7 +37,7 @@ _DEFAULT_MODEL_DIRS = (
     Path.home() / ".cache/huggingface/hub",
     Path.home() / ".lmstudio/models",
 )
-_DEFAULT_CONTEXT = 8192
+_DEFAULT_CONTEXT = 16384
 
 
 class LlamaCppError(RuntimeError):
@@ -49,11 +49,23 @@ def base_url() -> str:
 
 
 def configured_context() -> int:
-    try:
-        value = int(settings_store.get("llamacpp_context") or _DEFAULT_CONTEXT)
-    except ValueError:
-        value = _DEFAULT_CONTEXT
-    return max(512, value)
+    for key in ("llamacpp_context", "opencode_context_fallback"):
+        try:
+            raw = settings_store.get(key)
+            if raw not in (None, ""):
+                parsed = int(str(raw).strip())
+                if parsed >= 512:
+                    return parsed
+        except (TypeError, ValueError):
+            continue
+    return _DEFAULT_CONTEXT
+
+
+def load_context_for(model_id: str, *, max_context: int | None = None) -> int:
+    ctx = _saved_context(model_id) or configured_context()
+    if isinstance(max_context, int) and not isinstance(max_context, bool) and max_context >= 512:
+        ctx = min(ctx, max_context)
+    return max(512, ctx)
 
 
 def binary_path() -> str:
@@ -288,7 +300,10 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
     path = _path_for_id(model_id) if owns_model(model_id) else None
     if path is None:
         raise LlamaCppError(f"Unknown llama.cpp model: {model_id}")
-    ctx = int(context_length or _saved_context(model_id) or configured_context())
+    maximum = gguf_header.trained_context_length(str(path))
+    ctx = int(context_length) if isinstance(context_length, int) and not isinstance(context_length, bool) and context_length >= 512 else load_context_for(model_id, max_context=maximum)
+    if isinstance(maximum, int) and maximum >= 512:
+        ctx = min(ctx, maximum)
     ngl = _gpu_layers(path)
     _write_env(path, ctx, gpu_layers=ngl)
     _systemctl("restart", timeout=60)

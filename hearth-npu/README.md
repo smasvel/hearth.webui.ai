@@ -1,0 +1,85 @@
+# Hearth-NPU
+
+Custom open-source **AMD Ryzen AI NPU2 (AIE2P / XDNA2)** kernel & OpenAI-compatible inference backend built to run Qwen4 (`qwen4exp`) and other Q4NX models directly on `/dev/accel/accel0` via **MLIR-AIE (IRON)**, **Peano (`llvm-aie`)**, and **XRT**.
+
+## Architecture
+
+| Layer | Files | Purpose |
+|---|---|---|
+| AIE2P BF16 GEMM (1-col & 8-col SIMD) | `kernels/bf16_gemm_tile.cc`, `kernels/bf16_gemm_vec_tile.cc` | C++20 scalar & 512-bit `aie::mac` vectorized BF16 `32×32` kernels compiled with Peano (`--target=aie2p-none-unknown-elf`) |
+| AIE2P FLM `Q4_K` Dequant + GEMV (16/32-core SIMD) | `kernels/q4k_gemv_tile.cc` | Zero-scalar-loop SIMD nibble unpack (`aie::bit_and` + `aie::downshift` + `aie::interleave_zip`) + `aie::mac` over 4,736-byte `q4k_block_t` (`512×2048`, `2048×512`, and 4-expert `2048×2048` 32-core mega-kernel) |
+| AIE2P FLM `Q8NX` Dequant + GEMV (16/32-core SIMD) | `kernels/q8nx_gemv_tile.cc` | 512-bit 2-column unrolled `aie::load_v<64>` + `aie::mac` over 8,704-byte `Q8NX` (`512×2048`, `2048×512`, and `2048×2048` 32-core mega-kernel) |
+| MLIR-AIE IRON Dataflow | `kernels/build_aie2p_multicore.py` | 16-core (`8×2`) & 32-core (`8×4`) MemTile `.split()`/`.join()` + 4D Shim DMA strided graphs lowered via `aiecc` to `.xclbin` + `insts_main_sequence.bin` |
+| AIE2P FLM `Q8NX` Host-Pre-Quantized & `M=16` `mmul<8,8,8>` | `kernels/q8nx_m7_tile.cc`, `kernels/q8nx_gemm_m16_m7_tile.cc`, `kernels/build_aie2p_m7.py` | 1-BD contiguous 32-core (`8×4`) host-pre-quantized `int16` GEMV (`q8nx_1024_m7`) + native `aie::mmul<8,8,8,int8,int8,acc32>` 512 MACs/cycle batched `M=16` GEMM (`q8nx_gemm_m16_m7`, `115 GFLOP/s`) |
+| C++20 Heterogeneous XRT Pool & 40-Layer Qwen4 Runner | `include/hearth_npu.h`, `src/npu_engine.cpp`, `src/qwen4_runner.cpp` | Lock-free double-ended NPU + 11-core Zen 5 AVX-512 work-stealing (`hearth_npu_pool_exec_steal_front`), `AVX512_BF16` batched Hyper-Connections (`_mm512_dpbf16_ps`), and expert-grouped batched `M≤16` MoE prefill |
+| OpenAI Backend Server & Tokenizer | `hearth_npu/runtime.py`, `hearth_npu/qwen4_engine.py`, `hearth_npu/tokenizer.py`, `hearth_npu/server.py` | Flask OpenAI-compatible server (`/v1/models`, `/v1/npu/status`, `/v1/npu/*_verify`, streaming SSE & JSON `/v1/chat/completions`) + zero-dependency Qwen4 BPE tokenizer |
+
+## Build Kernels & C++ Host Engine
+
+```bash
+cd hearth-npu
+
+# 1. Compile all custom AIE2P kernels (1-col, 8-col, 16/32-core SIMD, M6 fast, and M7 mmul<8,8,8> kernels)
+.venv/bin/python kernels/build_aie2p_gemm.py
+.venv/bin/python kernels/build_aie2p_gemm_8col.py
+.venv/bin/python kernels/build_aie2p_multicore.py
+.venv/bin/python kernels/build_aie2p_m6_fast.py
+.venv/bin/python kernels/build_aie2p_m7.py
+
+# 2. Build C++20 OpenMP/AVX-512 XRT engine & 40-layer Qwen4 runner
+cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cpp -j"$(nproc)"
+```
+
+## Verified Hardware Results (`RyzenAI-npu4`, `/dev/accel/accel0`)
+
+| Kernel / Workload | Real Qwen4-35B-A3B Shape | AIE2P Cores | Measured Performance | Accuracy / Verification |
+|---|---|---|---|---|
+| `gemm_1col` (M1 scalar BF16) | 16 × `32×32` BF16 tiles | 1 | `3,598 µs` (`0.29 GFLOP/s`) | `cos = 0.99999195`, `max_err = 0.03125` |
+| `gemm_8col` (M2 512-bit `aie::mac` BF16) | 128 × `32×32` BF16 tiles | 8 | `251.4 µs` (`33.37 GFLOP/s`, **115× speedup**) | `cos = 0.99999565`, `max_err = 0.0625` |
+| `q4k_gemv_8col` / `q4k_down_8col` (M5 SIMD `Q4_K`) | MoE `gate`/`up` `512×2048` & `down` `2048×512` | 16 / 32 | `1.39 ms` / `2.76 ms` single-shot | `cos = 0.99999237`, `max_err = 0.003906` |
+| `q8nx_2048_32core` (M5 SIMD `Q8NX` mega-kernel) | `qkv_proj` (`8192×2048`), `ssm_out_proj`, `lm_head` (`248k×2048`) | **32** | **`61.2 ms` full `lm_head` (`8.8 GB/s`)** | `cos = 0.99999195`, `max_err = 0.007812` |
+| **Full 256×8 MoE + Shared Expert** | 8 routed + 1 shared expert (**27 NPU dispatches**) | 16 / 32 | `14.77 ms` warm NPU kernel | **`cos = 0.99997509`**, `max_err = 0.000193` |
+| **Full 40-Layer Qwen4-35B-A3B (M4 Python loop)** | End-to-end `/v1/chat/completions` (JSON + SSE) | 8 | `0.26 tok/s` decode / `0.22 tok/s` prefill | Exact (`"2 + 2 = **4**"`, `"Paris"`) |
+| **Full 40-Layer Qwen4-35B-A3B (M5 Dual-32-Core C++20)** | End-to-end `/v1/chat/completions` (0 NPU evicts, `60 ms/tok` CPU) | 32 | `1.79 tok/s` decode / `1.77 tok/s` prefill | Fluent exact multi-sentence answers |
+| **Full 40-Layer Qwen4-35B-A3B (M6 Zero-Switch `int16×int8` + `M=8` GEMM)** | End-to-end `/v1/chat/completions` (0 evicts, 0 intra-layer switches, `9.54 GB/s` NPU) | 32 | `3.68 tok/s` decode (14.1×) / `11.64 tok/s` prefill (52×) | Fluent exact multi-sentence answers |
+| `q8nx_gemm_m16_m7` (M7 native `aie::mmul<8,8,8>`) | `16 × 8192×2048` (`qkv_proj`, 512 MACs/cycle/core) | **32** | **`4.67 ms` (`115.0 GFLOP/s`, 3.77× over M6)** | **`cos = 0.99998862`**, `max_err = 0.015625` |
+| **Full 40-Layer Qwen4-35B-A3B (M7 Hetero Work-Stealing + `M=16` `mmul`)** | End-to-end `/v1/chat/completions` (`17.4 ms/tok` `lm_head`, `0` evicts) | **32 + 12 Zen 5** | **`7.71 tok/s` decode (29.7×) / `38.00 tok/s` prefill (173×)** | Fluent exact JSON & SSE streaming |
+
+## Enable AMD NPU Memlock Limit & Run on `/dev/accel/accel0`
+
+The Linux `amdxdna` driver allocates a 64 MiB `MAP_LOCKED` buffer when opening `xrt::device(0)`. Interactive Ubuntu shells default to `ulimit -l = 8192` (8 MiB), so either:
+
+1. **Allow interactive NPU runs for the `render` group (recommended for kernel dev):**
+   ```bash
+   echo '@render soft memlock unlimited' | sudo tee /etc/security/limits.d/99-amd-npu-memlock.conf
+   echo '@render hard memlock unlimited' | sudo tee -a /etc/security/limits.d/99-amd-npu-memlock.conf
+   # Open a new login shell, then run:
+   ./build/cpp/hearth_npu_bench build/kernels/aie.xclbin build/kernels/insts_main_sequence.bin 16 5
+   ```
+2. **Or run via systemd (with `LimitMEMLOCK=infinity`):**
+   ```bash
+   sudo cp deploy/hearth-npu.service /etc/systemd/system/hearth-npu.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now hearth-npu.service
+   curl -s http://127.0.0.1:52630/v1/npu/status
+   curl -sS -N -X POST http://127.0.0.1:52630/v1/chat/completions \
+     -H "Content-Type: application/json" \
+     -d '{"model":"Qwen4-35B-A3B-NPU2","messages":[{"role":"user","content":"Capital of France? One word."}],"max_tokens":16,"temperature":0.0,"stream":true}'
+   ```
+
+## Connect Hearth to `hearth-npu`
+
+In Hearth (`https://127.0.0.1:5443`), add a local OpenAI-compatible provider pointing to:
+- **Base URL**: `http://127.0.0.1:52630/v1`
+- **Model**: `Qwen4-35B-A3B-NPU2`
+
+## Qwen4 (`qwen4exp`) NPU2 Kernel Roadmap
+
+1. **Milestone 1 (Complete)**: MLIR-AIE IRON + Peano toolchain, custom AIE2P BF16 `32×32` tiled GEMM `.xclbin`, C++ XRT engine (`libhearth_npu.so`), and OpenAI server discovering `~/.config/flm/models/Qwen4-35B-A3B-NPU2`.
+2. **Milestone 2 (Complete)**: Vectorized 8-column AIE2P `aie::mac` BF16 GEMM (`33.37 GFLOP/s`) + native 8-column FLM `Q4_K` (`32×256` `q4k_block_t`) dequant+GEMV verified directly on real Qwen4-35B-A3B MoE expert weights from `model.q4nx` (`cos = 0.999993`, `1 BF16 ULP`).
+3. **Milestone 3 (Complete)**: Multi-slot persistent XRT pool (`q4k_gemv_8col`, `q4k_down_8col`, `q8nx_gemv_8col`, `q8nx_down_8col`), full 256×8 MoE + shared expert verified on silicon (`cos = 0.999975`, 27 NPU dispatches), 4-stream Hyper-Connections, Gated DeltaNet SSM, Full GQA + Sparse Attention Indexer, and zero-RAM 72-byte `IQ4_NL` PLE sidecar lookup (`827 µs`).
+4. **Milestone 4 (Complete)**: Full 40-layer autoregressive Qwen4-35B-A3B engine (`Qwen4Tokenizer` → `embed_tokens` → 40 layers with persistent DeltaNet SSM + KV caches + Layer 1 16-head PLE → `output_hc_*` → NPU `lm_head`) with verified live JSON & SSE streaming `POST /v1/chat/completions`.
+5. **Milestone 5 (Complete)**: Upgraded to **32-core (`8×4`) SIMD AIE2P mega-kernels** (`q8nx_2048_32core`, `q4k_2048_32core` batching 4 MoE experts/launch) with ping-pong async XRT pool (0 evictions) + pure C++20 40-layer runner + Zen 5 AVX-512 (12 physical cores) zero-copy BF16 HC/down/shared ops → **`1.79 tok/s` decode (6.8×)** and **`1.77 tok/s` prefill (7.9×)**, with `61 ms/tok` `lm_head` (`8.8 GB/s`) and `60 ms/tok` total CPU ops.
+6. **Milestone 6 (Complete)**: 1-BD contiguous 32-core `int16 × int8` / `int16 × uint8` SIMD AIE2P kernels (`q8nx_1024_fast`, `q4k_1024_fast`, `q8nx_gemm_m8_fast`, `insts` cut 10–24× to `3–10 KB`) + batched `M = 8` GEMM prompt prefill + zero-switch NPU/Zen 5 fused MoE hybrid → **`11.64 tok/s` prefill (52× over M4)** and **`3.68 tok/s` decode (14.1× over M4)** at **`9.54 GB/s`** sustained on all 32 AIE2P cores with `0` evicts.
+7. **Milestone 7 (Complete)**: Host-pre-quantized `q8nx_1024_m7` + native AIE2P **`aie::mmul<8,8,8,int8,int8,acc32>`** (`512` MACs/cycle/core, **`115.0 GFLOP/s`**) batched `M = 16` prefill kernel (`q8nx_gemm_m16_m7`) + lock-free double-ended **heterogeneous NPU + 11-core Zen 5 AVX-512 work-stealing** (`hearth_npu_pool_exec_steal_front`) + `AVX512_BF16` (`_mm512_dpbf16_ps`) batched Hyper-Connections + expert-grouped batched `M ≤ 16` MoE prefill → **`38.00 tok/s` prefill (173× over M4)** and **`7.71 tok/s` decode (29.7× over M4)**, cutting `lm_head` (`540 MB`) from `59 ms` → **`17.4 ms/tok`** with `0` NPU evicts.

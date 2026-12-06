@@ -229,11 +229,11 @@ class HostProfile:
                 "Linux · Windows (AMD NPU)", "section-fastflowlm",
             ),
             "hearth_npu": _entry(
-                "hearth_npu", "Hearth-NPU (XDNA2)", npu_ok and self.os_family == "linux",
-                "AMD XDNA2 NPU + AVX-512" if (npu_ok and self.os_family == "linux") else "Unavailable",
+                "hearth_npu", "Hearth-NPU (XDNA2)", npu_ok and self.os_name == "linux",
+                "AMD XDNA2 NPU + AVX-512" if (npu_ok and self.os_name == "linux") else "Unavailable",
                 (
                     "Supported on Linux with AMD XDNA2 NPU (/dev/accel/accel0) for Q4NX models."
-                    if (npu_ok and self.os_family == "linux")
+                    if (npu_ok and self.os_name == "linux")
                     else "Requires Linux with an AMD XDNA2 NPU (/dev/accel/accel0)."
                 ),
                 "Linux (AMD XDNA2 NPU)", "section-fastflowlm",

@@ -1,0 +1,20 @@
+[Unit]
+Description=Hearth-NPU custom AMD XDNA2 (AIE2P) inference backend
+After=network.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+SupplementaryGroups=render
+WorkingDirectory=/path/to/hearth-npu
+Environment=HOME=/home/YOUR_USER
+Environment=HEARTH_NPU_HOST=127.0.0.1
+Environment=HEARTH_NPU_PORT=52630
+# Required by the Linux amdxdna driver (allocates a 64 MiB MAP_LOCKED device buffer on open)
+LimitMEMLOCK=infinity
+ExecStart=/path/to/hearth-npu/.venv/bin/python -m hearth_npu.server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

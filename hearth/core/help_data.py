@@ -157,6 +157,64 @@ def opencode_context_settings() -> dict:
     return {"advertise_loaded": advertise, "fallback": fallback}
 
 
+def configured_load_context(
+    backend: str,
+    model_id: str,
+    *,
+    explicit: int | None = None,
+    max_context: int | None = None,
+    default: int | None = None,
+    support_model: bool = False,
+) -> int:
+    """Resolve the context window a backend should actually load a model with.
+
+    Precedence (shared across Models load, agent prep, NPU claims, and shims so
+    clients and servers never drift into compaction loops):
+      1. Explicit per-request `context_length`
+      2. Saved per-model context (`model_configured_context`)
+      3. Backend-specific Settings value (`llamacpp_context` for llama.cpp)
+      4. Global Settings fallback (`opencode_context_fallback`)
+      5. Backend tuned default (`_CTX[backend]`, or 4096 for support models)
+    Clamped to `max_context` (when known) and FLM kernel ceilings for Lemonade FLM models.
+    """
+    def _pos(val) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            parsed = int(str(val).strip())
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed >= 512 else None
+
+    ctx = _pos(explicit)
+    if ctx is None:
+        try:
+            ctx = _pos(model_metadata_store.get_model_configured_context(backend, model_id))
+        except Exception:
+            ctx = None
+    if ctx is None and backend == "llamacpp":
+        try:
+            ctx = _pos(settings_store.get("llamacpp_context"))
+        except Exception:
+            ctx = None
+    if ctx is None and not support_model:
+        try:
+            ctx = _pos(opencode_context_settings().get("fallback"))
+        except Exception:
+            ctx = None
+    if ctx is None:
+        if support_model:
+            ctx = 4096
+        else:
+            ctx = _pos(default) or _CTX.get(backend, 8192)
+    cap = _pos(max_context)
+    if cap is not None and ctx > cap:
+        ctx = cap
+    if backend == "lemonade":
+        ctx = flm_context.lemonade_load_context(model_id, ctx)
+    return ctx
+
+
 def _advertised_context(be: str, model_id: str, ctx_by_model: dict, fallback: int | None) -> int:
     """Context to advertise: loaded/configured context, reported model maximum, admin
     fallback, or backend default. FastFlowLM uses its live --ctx-len because Hearth cannot
@@ -197,9 +255,13 @@ def _resolved_model_context(model: dict) -> int | None:
     LM Studio model with no saved value falls through to the same default the load uses.
     """
     context = _configured_or_loaded_context(model)
-    if not context and model.get("state") != "loaded" and model.get("backend") != "lmstudio":
+    if not context and model.get("state") != "loaded":
+        fallback = opencode_context_settings().get("fallback")
         reported_max = model.get("max_context_length")
-        if type(reported_max) is int and reported_max > 0:
+        has_max = type(reported_max) is int and reported_max > 0
+        if fallback:
+            return min(fallback, reported_max) if has_max else fallback
+        if model.get("backend") not in ("lmstudio", "hearth_npu", "llamacpp") and has_max:
             context = reported_max
     return context
 

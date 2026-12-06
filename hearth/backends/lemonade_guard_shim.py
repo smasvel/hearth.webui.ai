@@ -612,15 +612,36 @@ def _unload_before_implicit_load(model_id: str) -> None:
         health = requests.get(f"{LEMONADE_BASE}/v1/health", timeout=5)
         health.raise_for_status()
         models = health.json().get("all_models_loaded", [])
-        saved_context = flm_context.lemonade_load_context(model_id, _saved_model_context(model_id))
+        raw_saved = _saved_model_context(model_id)
+        if not raw_saved:
+            try:
+                from hearth.storage import settings_store as _settings_store
+                raw_fb = _settings_store.get("opencode_context_fallback")
+                parsed_fb = int(str(raw_fb).strip()) if raw_fb not in (None, "") else 0
+                if parsed_fb >= 512:
+                    raw_saved = parsed_fb
+            except Exception:
+                pass
+        is_support = model_info.get("type") in {"embedding", "embeddings", "transcription", "tts", "image", "video"}
+        default_chat_ctx = None if is_support else 65536
+        max_ctx = model_info.get("max_context_length")
+        desired_raw = raw_saved or default_chat_ctx
+        if desired_raw and isinstance(max_ctx, int) and not isinstance(max_ctx, bool) and max_ctx >= 512:
+            desired_raw = min(desired_raw, max_ctx)
+        saved_context = flm_context.lemonade_load_context(model_id, desired_raw) if desired_raw else None
         for entry in models:
             if entry.get("model_name") == model_id and entry.get("loaded", True):
+                current_opts = entry.get("recipe_options") or {}
                 options = lemonade_templates.load_options(
-                    model_id, entry.get("recipe_options"), model_size_gb=model_size_gb,
+                    model_id, current_opts, model_size_gb=model_size_gb,
                     rocm_available=rocm_available,
                 )
-                if saved_context:
-                    options["ctx_size"] = saved_context
+                current_ctx = current_opts.get("ctx_size")
+                target_ctx = flm_context.lemonade_load_context(model_id, raw_saved) if raw_saved else (
+                    saved_context if not isinstance(current_ctx, int) or current_ctx < (saved_context or 0) else current_ctx
+                )
+                if target_ctx:
+                    options["ctx_size"] = target_ctx
                 if options and options != entry.get("recipe_options"):
                     resp = requests.post(f"{LEMONADE_BASE}/v1/load", json={"model_name": model_id, **options}, timeout=600)
                     resp.raise_for_status()
@@ -643,8 +664,9 @@ def _unload_before_implicit_load(model_id: str) -> None:
         if saved_context:
             # Load explicitly before forwarding the chat request so Lemonade cannot
             # auto-load this model at its catalog/default context and ignore Hearth's
-            # per-model ctx-size setting (notably during OpenCode tool invocations).
-            options["ctx_size"] = saved_context
+            # per-model or Settings ctx-size (notably during OpenCode tool invocations).
+            if raw_saved or not options.get("ctx_size"):
+                options["ctx_size"] = saved_context
         if options:
             resp = requests.post(f"{LEMONADE_BASE}/v1/load", json={"model_name": model_id, **options}, timeout=600)
             resp.raise_for_status()

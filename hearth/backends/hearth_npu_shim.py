@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -140,6 +141,73 @@ def _extract_usage(obj: dict) -> tuple[int | None, int | None]:
     )
 
 
+def _extract_npu_stats(usage: dict | None, timings: dict | None) -> tuple[float | None, float | None, float | None]:
+    """Return (tokens_per_sec, npu_percent, tops_used) from Hearth-NPU usage/timings."""
+    tps = None
+    npu_pct = None
+    tops_used = None
+    if isinstance(usage, dict):
+        if isinstance(usage.get("decoding_speed_tps"), (int, float)) and usage["decoding_speed_tps"] > 0:
+            tps = float(usage["decoding_speed_tps"])
+        if isinstance(usage.get("npu_percent"), (int, float)):
+            npu_pct = float(usage["npu_percent"])
+        if isinstance(usage.get("tops_used"), (int, float)):
+            tops_used = float(usage["tops_used"])
+    if isinstance(timings, dict):
+        if tps is None and isinstance(timings.get("decode_tok_per_s"), (int, float)) and timings["decode_tok_per_s"] > 0:
+            tps = float(timings["decode_tok_per_s"])
+        if npu_pct is None:
+            wall_ms = float(timings.get("prefill_ms") or 0.0) + float(timings.get("decode_ms") or 0.0)
+            npu_ms = float(timings.get("prefill_npu_kernel_ms") or 0.0) + float(timings.get("decode_npu_kernel_ms") or 0.0)
+            if wall_ms > 0 and npu_ms > 0:
+                npu_pct = round(min(100.0, (npu_ms / wall_ms) * 100.0), 1)
+                tops_used = round((npu_pct / 100.0) * 50.0, 1)
+    return tps, npu_pct, tops_used
+
+
+def _ask_category(source: str) -> str:
+    return "code" if source in ("opencode", "vscode", "vscode_continue") else "chat"
+
+
+_load_lock = threading.Lock()
+
+
+def _ensure_model_loaded(model_label: str) -> None:
+    """Ensure the requested Hearth-NPU model is loaded at its configured/Settings context.
+
+    Without this, direct OpenCode/Continue traffic arriving on :8450 while the model is
+    unloaded (or loaded at a smaller window) would lazily load with the server default
+    instead of the admin's configured ctx-size. Fail-soft when /v1/models is unreachable.
+    """
+    if not model_label:
+        return
+    prefixed = model_label if hearth_npu.owns_model(model_label) else f"hearth-npu/{hearth_npu.resolve_model(model_label)}"
+    try:
+        models = hearth_npu.list_models()
+    except Exception:
+        return
+    entry = next((m for m in models if m.get("id") == prefixed), None)
+    if entry is None:
+        return
+    desired = hearth_npu.load_context_for(prefixed, max_context=entry.get("max_context_length"))
+    loaded_ctx = entry.get("loaded_context_length")
+    if entry.get("state") == "loaded" and isinstance(loaded_ctx, int) and loaded_ctx >= desired:
+        return
+    with _load_lock:
+        try:
+            models = hearth_npu.list_models()
+        except Exception:
+            return
+        entry = next((m for m in models if m.get("id") == prefixed), None)
+        if entry is None:
+            return
+        desired = hearth_npu.load_context_for(prefixed, max_context=entry.get("max_context_length"))
+        loaded_ctx = entry.get("loaded_context_length")
+        if entry.get("state") == "loaded" and isinstance(loaded_ctx, int) and loaded_ctx >= desired:
+            return
+        hearth_npu.load_model(prefixed, context_length=desired)
+
+
 def _proxy_chat(path: str):
     raw = request.get_data()
     try:
@@ -151,6 +219,12 @@ def _proxy_chat(path: str):
         return _proxy_passthrough(path)
 
     model_label = _apply_model_defaults(body)
+    try:
+        _ensure_model_loaded(model_label)
+    except hearth_npu.HearthNpuError as exc:
+        out_err = Response(json.dumps({"error": {"message": str(exc)}}), status=502, mimetype="application/json")
+        out_err.headers["X-Hearth-Metrics-Recorded"] = "1"
+        return out_err
     is_stream = bool(body.get("stream"))
     logged = _caller_logged(request.headers)
     source = _source_from_headers(request.headers)
@@ -184,53 +258,66 @@ def _proxy_chat(path: str):
         except requests.RequestException as exc:
             if req_id:
                 live_report.finish(req_id, status="error", status_code=502, error_detail=str(exc))
-            return Response(json.dumps({"error": {"message": str(exc)}}), status=502, mimetype="application/json")
+            if not logged:
+                live_report.record_metric(
+                    source=source, backend="hearth_npu", model=model_label,
+                    request_type="chat_completion", ask_category=_ask_category(source),
+                    duration_ms=round((time.monotonic() - start_ts) * 1000.0, 1),
+                    status=502, client_ip=ip, is_npu=True,
+                )
+            out_err = Response(json.dumps({"error": {"message": str(exc)}}), status=502, mimetype="application/json")
+            out_err.headers["X-Hearth-Metrics-Recorded"] = "1"
+            return out_err
+        pt, ct = None, None
+        reply_text = ""
+        decode_tps = npu_pct = tops_used = None
+        try:
+            data = resp.json()
+            pt, ct = _extract_usage(data)
+            decode_tps, npu_pct, tops_used = _extract_npu_stats(data.get("usage"), data.get("hearth_npu_timings"))
+            choices = data.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                reply_text = str(msg.get("content") or "")
+        except ValueError:
+            pass
+        elapsed = max(1e-6, time.monotonic() - start_ts)
+        total_toks = (pt or 0) + (ct or 0) if (pt is not None or ct is not None) else None
         if req_id:
-            pt, ct = None, None
-            reply_text = ""
-            decode_tps = None
-            try:
-                data = resp.json()
-                pt, ct = _extract_usage(data)
-                choices = data.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    msg = choices[0].get("message") or {}
-                    reply_text = str(msg.get("content") or "")
-                timings = data.get("hearth_npu_timings")
-                if isinstance(timings, dict) and isinstance(timings.get("decode_tok_per_s"), (int, float)):
-                    decode_tps = float(timings["decode_tok_per_s"])
-            except ValueError:
-                pass
-            elapsed = max(1e-6, time.monotonic() - start_ts)
-            total_toks = (pt or 0) + (ct or 0) if (pt is not None or ct is not None) else None
+            if reply_text:
+                live_report.update(req_id, delta_chars=len(reply_text), delta_content=reply_text)
             live_report.finish(
                 req_id,
                 status="done" if resp.status_code < 400 else "error",
-                total_tokens=total_toks,
+                total_tokens=ct or total_toks,
                 status_code=resp.status_code,
             )
+        if not logged:
             live_report.record_metric(
                 source=source,
                 backend="hearth_npu",
                 model=model_label,
-                request_type="chat",
-                status="ok" if resp.status_code < 400 else "error",
-                status_code=resp.status_code,
+                request_type="chat_completion",
+                ask_category=_ask_category(source),
                 duration_ms=round(elapsed * 1000.0, 1),
                 prompt_tokens=pt,
                 completion_tokens=ct,
                 total_tokens=total_toks,
-                tokens_per_second=round(decode_tps if decode_tps is not None else (ct / elapsed), 2) if ct else None,
+                tokens_per_sec=round(decode_tps if decode_tps is not None else (ct / elapsed), 2) if ct else None,
+                tops_used=tops_used,
+                npu_percent=npu_pct,
+                status=int(resp.status_code),
                 client_ip=ip,
-                request_content=trace,
-                response_content=reply_text[:4000],
+                is_npu=True,
             )
-        return Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
+        out = Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
+        out.headers["X-Hearth-Metrics-Recorded"] = "1"
+        return out
 
     def stream_gen():
         prompt_tokens = None
         output_tokens = 0
-        decode_tps = None
+        decode_tps = npu_pct = tops_used = None
         parts: list[str] = []
         status = "done"
         http_status = 200
@@ -257,9 +344,15 @@ def _proxy_chat(path: str):
                                     prompt_tokens = pt
                                 if ct is not None:
                                     output_tokens = ct
-                                timings = chunk.get("hearth_npu_timings")
-                                if isinstance(timings, dict) and isinstance(timings.get("decode_tok_per_s"), (int, float)):
-                                    decode_tps = float(timings["decode_tok_per_s"])
+                                t_tps, t_pct, t_tops = _extract_npu_stats(
+                                    chunk.get("usage"), chunk.get("hearth_npu_timings")
+                                )
+                                if t_tps is not None:
+                                    decode_tps = t_tps
+                                if t_pct is not None:
+                                    npu_pct = t_pct
+                                if t_tops is not None:
+                                    tops_used = t_tops
                                 choices = chunk.get("choices") or []
                                 if choices and isinstance(choices[0], dict):
                                     delta = choices[0].get("delta") or {}
@@ -278,34 +371,38 @@ def _proxy_chat(path: str):
             http_status = 502
             err_msg = str(exc)
         finally:
+            elapsed = max(1e-6, time.monotonic() - start_ts)
+            total_toks = (prompt_tokens or 0) + (output_tokens or 0) if (prompt_tokens is not None or output_tokens) else None
             if req_id:
-                elapsed = max(1e-6, time.monotonic() - start_ts)
-                total_toks = (prompt_tokens or 0) + (output_tokens or 0) if (prompt_tokens is not None or output_tokens) else None
                 live_report.finish(
                     req_id,
                     status=status,
-                    total_tokens=total_toks,
+                    total_tokens=output_tokens or total_toks,
                     status_code=http_status,
                     error_detail=err_msg,
                 )
+            if not logged:
                 live_report.record_metric(
                     source=source,
                     backend="hearth_npu",
                     model=model_label,
-                    request_type="chat",
-                    status="ok" if status == "done" else "error",
-                    status_code=http_status,
+                    request_type="chat_completion",
+                    ask_category=_ask_category(source),
                     duration_ms=round(elapsed * 1000.0, 1),
                     prompt_tokens=prompt_tokens,
                     completion_tokens=output_tokens or None,
                     total_tokens=total_toks,
-                    tokens_per_second=round(decode_tps if decode_tps is not None else (output_tokens / elapsed), 2) if output_tokens else None,
+                    tokens_per_sec=round(decode_tps if decode_tps is not None else (output_tokens / elapsed), 2) if output_tokens else None,
+                    tops_used=tops_used,
+                    npu_percent=npu_pct,
+                    status=int(http_status),
                     client_ip=ip,
-                    request_content=trace,
-                    response_content="".join(parts)[:4000],
+                    is_npu=True,
                 )
 
-    return Response(stream_gen(), mimetype="text/event-stream")
+    resp_stream = Response(stream_gen(), mimetype="text/event-stream")
+    resp_stream.headers["X-Hearth-Metrics-Recorded"] = "1"
+    return resp_stream
 
 
 def _proxy_passthrough(path: str):

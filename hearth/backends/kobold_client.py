@@ -522,8 +522,24 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
     path = meta.get("path") if meta else (model_id if os.path.exists(model_id) else None)
     if not path or not os.path.exists(path):
         raise KoboldError(f"No GGUF on disk for '{model_id}'. Download it first.")
-    configured = (context_length or model_metadata_store.get_model_configured_context("kobold", model_id)
-                  or _gguf_max_context(path) or _DEFAULT_CONTEXT)
+    fallback_ctx = None
+    try:
+        raw_fb = settings_store.get("opencode_context_fallback")
+        parsed_fb = int(str(raw_fb).strip()) if raw_fb not in (None, "") else 0
+        if parsed_fb >= 512:
+            fallback_ctx = parsed_fb
+    except Exception:
+        fallback_ctx = None
+    gguf_max = _gguf_max_context(path)
+    configured = (
+        context_length
+        or model_metadata_store.get_model_configured_context("kobold", model_id)
+        or fallback_ctx
+        or gguf_max
+        or _DEFAULT_CONTEXT
+    )
+    if isinstance(gguf_max, int) and gguf_max >= 512 and configured > gguf_max:
+        configured = gguf_max
     mname = model_id[len(_ID_PREFIX):] if model_id.startswith(_ID_PREFIX) else None
     used_gpu_layers = _write_service_env(path, model_name=mname, context=configured)
     if model_id not in reg:

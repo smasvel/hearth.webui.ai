@@ -2981,6 +2981,16 @@ def api_list_models():
             configured_context = None
         if configured_context:
             model["configured_context_length"] = configured_context
+        elif (
+            model.get("type") not in _SUPPORT_MODEL_TYPES
+            and model.get("backend") in ("lmstudio", "lemonade", "llamacpp", "vllm", "kobold", "hearth_npu")
+            and not model.get("configured_context_length")
+        ):
+            model["configured_context_length"] = _desired_model_context(
+                model.get("backend"),
+                model.get("id") or "",
+                max_context=model.get("max_context_length"),
+            )
     def positive_context(value):
         if isinstance(value, bool):
             return None
@@ -3172,7 +3182,26 @@ def _saved_model_context(backend: str, model_id: str) -> int | None:
         value = model_metadata_store.get_model_configured_context(backend, model_id)
     except Exception:
         return None
-    return value if isinstance(value, int) and value > 0 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _desired_model_context(
+    backend: str,
+    model_id: str,
+    *,
+    explicit: int | None = None,
+    max_context: int | None = None,
+    support_model: bool = False,
+) -> int:
+    """Resolve the context window a model load should use from explicit request,
+    per-model saved setting, backend/OpenCode Settings, and backend defaults."""
+    return help_data.configured_load_context(
+        backend,
+        model_id,
+        explicit=explicit,
+        max_context=max_context,
+        support_model=support_model,
+    )
 
 
 @app.post("/api/models/context")
@@ -3191,7 +3220,7 @@ def api_set_model_context():
     if not model_id or len(model_id) > 512:
         return jsonify({"error": "model is required"}), 400
     backend = body.get("backend", "lemonade")
-    clients = {"lemonade": lemonade, "lmstudio": lms, "vllm": vllm, "kobold": kobold, "q38rocm": q38rocm, "fastflowlm": fastflowlm, "llamacpp": llamacpp}
+    clients = {"lemonade": lemonade, "lmstudio": lms, "vllm": vllm, "kobold": kobold, "q38rocm": q38rocm, "fastflowlm": fastflowlm, "llamacpp": llamacpp, "hearth_npu": hearth_npu}
     if backend not in clients:
         return jsonify({"error": f"{backend} does not support changing its served context from Hearth."}), 400
     try:
@@ -3242,7 +3271,7 @@ def api_set_max_model_contexts():
     models (that would interrupt work), but every later Load uses the saved maximum. Models
     whose backend does not report a maximum, or that are not chat models, are left alone.
     """
-    clients = {"lemonade": lemonade, "lmstudio": lms, "vllm": vllm, "kobold": kobold, "q38rocm": q38rocm, "fastflowlm": fastflowlm}
+    clients = {"lemonade": lemonade, "lmstudio": lms, "vllm": vllm, "kobold": kobold, "q38rocm": q38rocm, "fastflowlm": fastflowlm, "llamacpp": llamacpp, "hearth_npu": hearth_npu}
     updated, skipped, failures = [], [], []
     for backend, client in clients.items():
         try:
@@ -3465,30 +3494,31 @@ def _prepare_agent_model(job):
         client = {'lemonade': lemonade, 'lmstudio': lms, 'vllm': vllm,
                   'kobold': kobold, 'q38rocm': q38rocm, 'llamacpp': llamacpp,
                   'hearth_npu': hearth_npu}.get(model['providerID'])
+        backend = model['providerID']
+        model_info = {}
+        loaded = None
         if client:
             try:
-                loaded = next((entry for entry in client.list_models()
-                               if entry.get('id') == model['id']
-                               and entry.get('state') == 'loaded'), None)
-                context = (loaded or {}).get('loaded_context_length')
-                if loaded and (type(context) is not int or context >= 16384):
-                    return
+                inventory = client.list_models()
+                model_info = next((entry for entry in inventory if entry.get('id') == model['id']), {})
+                if model_info.get('state') == 'loaded':
+                    loaded = model_info
             except Exception:
                 # Keep the existing explicit load path as the authoritative fallback
                 # when a backend cannot confirm its current model state.
                 pass
-        backend = model['providerID']
-        saved_context = _saved_model_context(backend, model['id'])
-        if saved_context is None:
-            saved_context = 16384
-        if saved_context < 16384:
-            model_info = next((entry for entry in client.list_models()
-                               if entry.get('id') == model['id']), {}) if client else {}
-            maximum = model_info.get('max_context_length')
-            if type(maximum) is int and maximum >= 16384:
-                saved_context = 16384
+        maximum = model_info.get('max_context_length')
+        explicit_saved = _saved_model_context(backend, model['id'])
+        target_context = _desired_model_context(backend, model['id'], max_context=maximum)
+        if explicit_saved is None and target_context < 16384:
+            if not (type(maximum) is int and maximum < 16384):
+                target_context = 16384
+        if loaded:
+            live_context = loaded.get('loaded_context_length')
+            if type(live_context) is int and live_context >= target_context:
+                return
         _test_load_model({'backend': backend, 'id': model['id'],
-                          **({'context_length': saved_context} if saved_context else {})})
+                          **({'context_length': target_context} if target_context else {})})
 
 
 @app.get('/agents')
@@ -4930,6 +4960,7 @@ def _unload_reasoning_models_before_load(requested: str, *, npu_lock_held: bool 
         ("q38rocm", q38rocm.list_models, q38rocm.unload_model),
         ("llama.cpp", llamacpp.list_models, llamacpp.unload_model),
         ("FastFlowLM", fastflowlm.list_models, fastflowlm.unload_model),
+        ("Hearth-NPU", hearth_npu.list_models, hearth_npu.unload_model),
     )
     inventories = []
     for label, list_models, unload_model in backends:
@@ -5003,6 +5034,8 @@ def _model_load_size_gb(requested: str) -> float | None:
     try:
         if fastflowlm.owns_model(requested):
             models = fastflowlm.list_models()
+        elif hearth_npu.owns_model(requested):
+            return hearth_npu.model_size_gb(requested)
         elif vllm.owns_model(requested):
             models = vllm.list_models()
         elif kobold.owns_model(requested):
@@ -5040,27 +5073,40 @@ def _claim_selected_npu(backend, model: str):
             fastflowlm.load_model(model)
         elif backend is hearth_npu:
             _free_npu_except("hearth_npu", npu_lock_held=True)
-            hearth_npu.load_model(model)
+            inventory = hearth_npu.list_models()
+            entry = next((m for m in inventory if m.get("id") == model), None)
+            loaded_entry = entry if (entry and entry.get("state") == "loaded") else None
+            target_context = _desired_model_context(
+                "hearth_npu", model, max_context=(entry or {}).get("max_context_length"),
+            )
+            loaded_ctx = (loaded_entry or {}).get("loaded_context_length")
+            if not loaded_entry or (type(loaded_ctx) is int and loaded_ctx != target_context) or loaded_ctx is None:
+                hearth_npu.load_model(model, context_length=target_context)
         elif backend is lemonade:
             _free_npu_except("lemonade", npu_lock_held=True)
-            loaded_entry = next((m for m in lemonade.list_models()
-                                 if m.get("id") == model and m.get("state") == "loaded"), None)
+            inventory = lemonade.list_models()
+            entry = next((m for m in inventory if m.get("id") == model), None)
+            loaded_entry = entry if (entry and entry.get("state") == "loaded") else None
             # An already-loaded Lemonade model may still have a smaller --ctx-size
-            # than the window Hearth advertises to OpenCode. In that case OpenCode
-            # compacts at the smaller live limit even though its model config says
-            # 65,536. Reapply the saved/default context when the live model is
-            # undersized; otherwise keep the warm model in place.
+            # than the window Hearth advertises to OpenCode. Reapply the saved/Settings
+            # context when the live model is undersized; otherwise keep the warm model in place.
             saved_context = _saved_model_context("lemonade", model)
-            if lemonade.is_npu_model(model) and not saved_context:
+            settings_fallback = help_data.opencode_context_settings().get("fallback")
+            if lemonade.is_npu_model(model) and not saved_context and not settings_fallback:
                 if not loaded_entry:
                     lemonade.load_model(model, context_length=-1)
                 return handle
             is_k2_horizon = 'k2-horizon' in str(model).lower()
-            target_context = saved_context or (32768 if is_k2_horizon else 65536)
+            target_context = _desired_model_context(
+                "lemonade",
+                model,
+                max_context=(entry or {}).get("max_context_length"),
+                support_model=(entry or {}).get("type") in _SUPPORT_MODEL_TYPES,
+            )
             if is_k2_horizon and target_context < 32768:
                 target_context = 32768
-            if loaded_entry and isinstance(loaded_entry.get("max_context_length"), int):
-                target_context = min(target_context, loaded_entry["max_context_length"])
+            if entry and isinstance(entry.get("max_context_length"), int):
+                target_context = min(target_context, entry["max_context_length"])
             loaded_context = (loaded_entry or {}).get("loaded_context_length")
             if (not loaded_entry or type(loaded_context) is not int
                     or loaded_context < target_context):
@@ -5079,7 +5125,8 @@ def _track_model_load_status(view):
         if not isinstance(model_id, str) or not model_id:
             return view(*args, **kwargs)
         backend = next((name for name, client in (
-            ("opencode", zen), ("fastflowlm", fastflowlm), ("q38rocm", q38rocm), ("vllm", vllm),
+            ("opencode", zen), ("hearth_npu", hearth_npu), ("fastflowlm", fastflowlm),
+            ("llamacpp", llamacpp), ("q38rocm", q38rocm), ("vllm", vllm),
             ("kobold", kobold), ("lemonade", lemonade),
         ) if client.owns_model(model_id)), None)
         if backend is None:
@@ -5111,7 +5158,8 @@ def _track_model_load_status(view):
                         print(f"[models] Could not record load event for {model_id}: {exc}", flush=True)
                     # Update service status to reflect that the backend is running
                     _svc_name = {"lemonade": "Lemonade", "lmstudio": "LM Studio", "vllm": "vLLM",
-                                 "kobold": "KoboldCPP", "q38rocm": "q38rocm", "fastflowlm": "FastFlowLM"}.get(backend, backend)
+                                 "kobold": "KoboldCPP", "q38rocm": "q38rocm", "fastflowlm": "FastFlowLM",
+                                 "llamacpp": "llama.cpp", "hearth_npu": "Hearth-NPU"}.get(backend, backend)
                     try:
                         model_metadata_store.record_service_status(_svc_name, "started", detail=f"Model {model_id} loaded")
                     except Exception:
@@ -5166,7 +5214,10 @@ def api_load_model():
             refusal = resource_guard.check_available_memory(_model_load_size_gb(model_key))
             if refusal:
                 return jsonify({"error": refusal}), 422
-            llamacpp.load_model(model_key, context_length=body.get("context_length") or _saved_model_context("llamacpp", model_key))
+            llamacpp.load_model(
+                model_key,
+                context_length=_desired_model_context("llamacpp", model_key, explicit=body.get("context_length")),
+            )
         except (llamacpp.LlamaCppError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
         return jsonify({"ok": True, "unloaded": unloaded})
@@ -5187,12 +5238,16 @@ def api_load_model():
             return jsonify({"error": str(exc)}), 409
         try:
             _free_npu_except("hearth_npu", npu_lock_held=True)
-            hearth_npu.load_model(model_key)
+            unloaded = _unload_reasoning_models_before_load(model_key, npu_lock_held=True)
+            hearth_npu.load_model(
+                model_key,
+                context_length=_desired_model_context("hearth_npu", model_key, explicit=body.get("context_length")),
+            )
         except (hearth_npu.HearthNpuError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
         finally:
             npu_request_lock.release(npu_handle)
-        return jsonify({"ok": True, "unloaded": []})
+        return jsonify({"ok": True, "unloaded": unloaded})
     if fastflowlm.owns_model(model_key):
         # Reject incomplete engine-development profiles before unloading the working
         # reasoning model. Once kernels/catalog registration exist, the ordinary
@@ -5240,7 +5295,7 @@ def api_load_model():
                 return jsonify({"error": refusal}), 422
             vllm.load_model(
                 model_key,
-                max_model_len=body.get("context_length") or _saved_model_context("vllm", model_key) or None,
+                max_model_len=body.get("context_length") or _saved_model_context("vllm", model_key) or help_data.opencode_context_settings().get("fallback") or None,
             )
         except (vllm.VLLMError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
@@ -5256,7 +5311,10 @@ def api_load_model():
             refusal = resource_guard.check_available_memory(_model_load_size_gb(model_key))
             if refusal:
                 return jsonify({"error": refusal}), 422
-            kobold.load_model(model_key, context_length=body.get("context_length") or _saved_model_context("kobold", model_key))
+            kobold.load_model(
+                model_key,
+                context_length=body.get("context_length") or _saved_model_context("kobold", model_key) or help_data.opencode_context_settings().get("fallback") or None,
+            )
         except (kobold.KoboldError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
         return jsonify({"ok": True, "unloaded": unloaded})
@@ -5295,8 +5353,15 @@ def api_load_model():
             refusal = resource_guard.check_available_memory(_model_load_size_gb(model_key))
             if refusal:
                 return jsonify({"error": refusal}), 422
-            lemonade.load_model(model_key, context_length=(
-                body.get("context_length") or (_saved_model_context("lemonade", model_key) or 4096)))
+            lemonade_entry = next((m for m in lemonade.list_models() if m.get("id") == model_key), None)
+            lemonade_ctx = _desired_model_context(
+                "lemonade",
+                model_key,
+                explicit=body.get("context_length"),
+                max_context=(lemonade_entry or {}).get("max_context_length"),
+                support_model=(lemonade_entry or {}).get("type") in _SUPPORT_MODEL_TYPES,
+            )
+            lemonade.load_model(model_key, context_length=lemonade_ctx)
         except (lemonade.LemonadeError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
         finally:
@@ -5370,8 +5435,9 @@ def api_load_model():
                         # tools (Continue, OpenCode) routinely send 8-10k+ tokens of system prompt
                         # and tool definitions before the user's first word, which otherwise fails
                         # with exceed_context_size_error. An explicit `context_length` still overrides.
-                        context_length=(body.get("context_length")
-                                        or _saved_model_context("lmstudio", model_key) or 32768),
+                        context_length=_desired_model_context(
+                            "lmstudio", model_key, explicit=body.get("context_length"),
+                        ),
                         ttl=body.get("ttl") or None,
                         # Prefer full offload, reserving runtime headroom when the
                         # model approaches the shared GPU memory budget.
@@ -8240,23 +8306,21 @@ def api_chat():
                     duration = time.monotonic() - start_time
                     npu_percent = tops_used = tops_max = None
                     if backend is lemonade:
-                        # Sampled after the fact, not averaged over the response —
-                        # neither backend reports per-request compute the way they
-                        # report per-request tokens, so this is an instantaneous
-                        # GET /v1/system-stats reading taken right as generation
-                        # finishes, the closest real signal available. LM Studio has no
-                        # NPU/TOPS concept at all, hence the backend-is-lemonade guard.
                         npu_percent = lemonade.npu_utilization_percent()
                         tops_max = lemonade.npu_tops_max()
                         if npu_percent is not None and tops_max is not None:
                             tops_used = round(npu_percent / 100 * tops_max, 1)
-                        # Queued for the client same as before (a trailing chunk after
-                        # [DONE], picked up if the client's still connected) - but
-                        # queuing never raises the way a direct yield-to-a-dead-socket
-                        # would, so this can no longer take the DB save down with it.
                         result_queue.put(
                             f"data: {json.dumps({'tops': {'npu_percent': npu_percent, 'tops_used': tops_used, 'tops_max': tops_max}})}\n\n"
                         )
+                    elif backend is hearth_npu and isinstance(usage, dict):
+                        npu_percent = usage.get("npu_percent")
+                        tops_used = usage.get("tops_used")
+                        tops_max = usage.get("tops_max") or hearth_npu.npu_tops_max()
+                        if npu_percent is not None or tops_used is not None:
+                            result_queue.put(
+                                f"data: {json.dumps({'tops': {'npu_percent': npu_percent, 'tops_used': tops_used, 'tops_max': tops_max}})}\n\n"
+                            )
                     chat_store.add_message(
                         conversation_id,
                         "assistant",

@@ -46,7 +46,7 @@ runtime or optional hosted provider.
 | [vLLM](https://github.com/vllm-project/vllm) | Local model serving | Connect Hearth to a configured vLLM OpenAI-compatible endpoint |
 | [KoboldCPP](https://github.com/LostRuins/koboldcpp) | Local GGUF chat models | CPU or GPU execution supported by the installed build |
 | [FastFlowLM](https://github.com/ROCm/FastFlowLM) | Ryzen AI NPU chat models | Runs as a separate host service |
-| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models | Runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) |
+| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models | Source in `hearth-npu/`; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
 | q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend; see the setup guide |
 | [opencode.ai](https://opencode.ai) | Optional hosted chat and coding models | Account and plan access are managed by the provider |
 
@@ -144,9 +144,9 @@ The first visit (`https://localhost:5443`) prompts you to create the administrat
 
 ## Local model evaluation
 
-The **Model tests** page evaluates supported chat models with compatibility, reasoning,
-safety, and tool-use checks. Results include per-check details and response previews.
-Administrators can save reusable test scenarios with expected answers.
+The **Model tests** page separates **Test execution**, **Test results**, and **Test scenarios**
+into dedicated tabs. It evaluates supported chat models with compatibility, reasoning,
+safety, and tool-use checks, and lets administrators save reusable custom scenarios with expected answers.
 
 ## Coding agents and client access
 

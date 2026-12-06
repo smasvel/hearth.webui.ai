@@ -986,8 +986,17 @@ from Models; Hearth rewrites `~/.config/llamacpp/service.env` and restarts
 ### Optional Hearth-NPU backend (AMD XDNA2 / AIE2P)
 
 Hearth can serve Q4NX models (such as `Qwen4-35B-A3B-NPU2`) directly on AMD Ryzen AI XDNA2
-NPUs (`/dev/accel/accel0`) through the standalone `hearth-npu` backend on port `52630`
-(`hearth-npu.service`, running with `LimitMEMLOCK=infinity`).
+NPUs (`/dev/accel/accel0`) through the custom `hearth-npu` backend included in `hearth-npu/`
+on port `52630` (`hearth-npu.service`, running with `LimitMEMLOCK=infinity`). See
+`hearth-npu/README.md` for building the AIE2P kernels and C++20 runtime, and customize
+`YOUR_USER` / `/path/to/hearth-npu` in `hearth-npu/deploy/hearth-npu.service` before installing
+it to `/etc/systemd/system/hearth-npu.service`.
+
+From **Models**, Hearth-NPU appears in its own **Hearth-NPU (XDNA2)** panel with editable
+per-model `model loading ctx-size`, maximum supported context, and live loaded context labels.
+All local backends (LM Studio, Lemonade, llama.cpp, Hearth-NPU, vLLM, and KoboldCPP) load with
+the per-model `ctx-size` saved on **Models** or the fallback context configured in **Settings**
+(**OpenCode & Clients → OpenCode context** and **Backends → llama.cpp**).
 
 Install and enable the user metrics/live-logs proxy shim once:
 

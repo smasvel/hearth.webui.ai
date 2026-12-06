@@ -546,6 +546,8 @@ class ModelTestAPITests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         html = page.get_data(as_text=True)
         self.assertIn('id="model-tests-view-execution-tab"', html)
+        self.assertIn('id="model-tests-view-results-tab"', html)
+        self.assertIn('id="model-tests-results-view"', html)
         self.assertIn('id="model-tests-view-scenarios-tab"', html)
         self.assertIn('id="scenarios-catalog-table"', html)
         self.assertIn('id="scenarios-catalog-pagination"', html)
@@ -587,7 +589,7 @@ class ModelHandoffTests(unittest.TestCase):
             stack.enter_context(patch.object(app.fastflowlm, '_PAUSED_FILE', root / 'paused'))
             stack.enter_context(patch.object(app.fastflowlm, '_systemctl'))
             stack.enter_context(patch.object(app.fastflowlm, '_write_active'))
-            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm, app.llamacpp):
+            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm, app.llamacpp, app.hearth_npu):
                 stack.enter_context(patch.object(client, 'list_models', return_value=[]))
             stack.enter_context(patch.object(app.fastflowlm, 'list_models', return_value=[
                 {'id':'flm/previous','state':'loaded','type':'llm'}]))
@@ -603,7 +605,7 @@ class ModelHandoffTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             directory = stack.enter_context(tempfile.TemporaryDirectory())
             stack.enter_context(patch.object(app.fastflowlm, '_PAUSED_FILE', Path(directory) / 'paused'))
-            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm, app.llamacpp):
+            for client in (app.lms, app.lemonade, app.vllm, app.kobold, app.q38rocm, app.llamacpp, app.hearth_npu):
                 stack.enter_context(patch.object(client, 'list_models', return_value=[]))
             stack.enter_context(patch.object(app.fastflowlm, 'list_models', return_value=[
                 {'id':'flm/previous','state':'loaded','type':'llm'}]))

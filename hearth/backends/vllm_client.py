@@ -455,8 +455,23 @@ def load_model(model_id: str, max_model_len: int | None = None, dtype: str | Non
     confirmed case), so the earlier 4,096 default caused an immediate crash loop on
     the first Docker-side reload of such a model."""
     existing = _load_registry().get(model_id, {})
+    saved_ctx = None
+    try:
+        saved_ctx = model_metadata_store.get_model_configured_context("vllm", model_id)
+    except Exception:
+        saved_ctx = None
+    fallback_ctx = None
+    try:
+        raw_fb = settings_store.get("opencode_context_fallback")
+        parsed_fb = int(str(raw_fb).strip()) if raw_fb not in (None, "") else 0
+        if parsed_fb >= 512:
+            fallback_ctx = parsed_fb
+    except Exception:
+        fallback_ctx = None
     resolved_max_len = (
         max_model_len
+        or saved_ctx
+        or fallback_ctx
         or _current_reload_default(model_id)
         or existing.get("max_model_len")
         or _DEFAULT_MAX_MODEL_LEN

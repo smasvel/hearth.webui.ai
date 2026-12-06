@@ -443,7 +443,13 @@
     // shows fewer segments instead of stray separators.
     const size = formatModelSize(m.size_gb);
     const partsLabel = m.part_count && m.part_count > 1 ? `${m.part_count} file parts` : null;
-    const metaParts = [m.publisher, m.quantization, m.type, partsLabel].filter(Boolean).map(escapeHtml);
+    const maxCtx = Number(m.max_context_length);
+    const loadedCtx = loaded ? Number(m.loaded_context_length) : NaN;
+    const maxCtxLabel = Number.isSafeInteger(maxCtx) && maxCtx > 0
+      ? `Max context: ${maxCtx.toLocaleString()} tokens` : null;
+    const loadedCtxLabel = Number.isSafeInteger(loadedCtx) && loadedCtx > 0
+      ? `Loaded context: ${loadedCtx.toLocaleString()} tokens` : null;
+    const metaParts = [m.publisher, m.quantization, m.type, partsLabel, maxCtxLabel, loadedCtxLabel].filter(Boolean).map(escapeHtml);
     const metaHtml = metaParts.join(" &middot; ")
       + (size ? ` &middot; <span class="model-size">${escapeHtml(size)}</span>` : "");
     card.innerHTML = `
@@ -569,8 +575,14 @@
     for (const m of loaded) {
       const opt = document.createElement("option");
       opt.value = m.id;
-      opt.textContent = formatModelDropdownLabel(m);
-      opt.title = `${opt.textContent} (${m.id})`;
+      const baseLabel = formatModelDropdownLabel(m);
+      opt.textContent = baseLabel;
+      const loadedCtx = Number(m.loaded_context_length);
+      const maxCtx = Number(m.max_context_length);
+      const details = [m.id];
+      if (Number.isSafeInteger(loadedCtx) && loadedCtx > 0) details.push(`Loaded context: ${loadedCtx.toLocaleString()} tokens`);
+      if (Number.isSafeInteger(maxCtx) && maxCtx > 0) details.push(`Max tokens: ${maxCtx.toLocaleString()}`);
+      opt.title = `${baseLabel} (${details.join(" · ")})`;
       modelSelectEl.appendChild(opt);
     }
     if (loaded.some((m) => m.id === previous)) {
