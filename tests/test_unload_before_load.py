@@ -50,9 +50,22 @@ class UnloadBeforeLoadTests(unittest.TestCase):
 
         lemonade_guard_shim._unload_before_implicit_load("new")
 
-        post.assert_called_once_with(
-            f"{lemonade_guard_shim.LEMONADE_BASE}/v1/unload",
-            json={"model_name": "old"}, timeout=60,
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(
+            post.call_args_list[0].args,
+            (f"{lemonade_guard_shim.LEMONADE_BASE}/v1/unload",),
+        )
+        self.assertEqual(
+            post.call_args_list[0].kwargs,
+            {"json": {"model_name": "old"}, "timeout": 60},
+        )
+        self.assertEqual(
+            post.call_args_list[1].args,
+            (f"{lemonade_guard_shim.LEMONADE_BASE}/v1/load",),
+        )
+        self.assertEqual(
+            post.call_args_list[1].kwargs,
+            {"json": {"model_name": "new", "ctx_size": 65536}, "timeout": 600},
         )
 
 

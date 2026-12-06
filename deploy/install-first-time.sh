@@ -106,18 +106,31 @@ if [[ $install_service -eq 1 ]]; then
   fi
 fi
 # Install the optional llama.cpp user service (single-slot `--parallel 1`) and the
-# llama.cpp live-logs/metrics proxy shim (`llamacpp-shim.service` on 127.0.0.1:13309),
-# keeping existing customized `llamacpp.service` units intact.
+# llama.cpp & Hearth-NPU live-logs/metrics proxy shims (`llamacpp-shim.service` on
+# 127.0.0.1:13309 and `hearth-npu-shim.service` on 127.0.0.1:13310), keeping existing
+# customized `llamacpp.service` units intact and preparing the Hearth-NPU models folder.
 if [[ $install_service -eq 1 && -d /run/systemd/system ]]; then
-  mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/llamacpp"
+  mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/llamacpp" "$HOME/.local/share/hearth-npu/models"
   if [[ ! -f "$HOME/.config/systemd/user/llamacpp.service" && -f "$project_dir/deploy/systemd/llamacpp.service" ]]; then
     cp "$project_dir/deploy/systemd/llamacpp.service" "$HOME/.config/systemd/user/llamacpp.service"
   fi
   if [[ -f "$project_dir/deploy/systemd/llamacpp-shim.service" ]]; then
     sed "s|%h/ai-webui|$project_dir|g" "$project_dir/deploy/systemd/llamacpp-shim.service" \
       > "$HOME/.config/systemd/user/llamacpp-shim.service"
-    systemctl --user daemon-reload
+  fi
+  if [[ -f "$project_dir/deploy/systemd/hearth-npu-shim.service" ]]; then
+    sed "s|%h/ai-webui|$project_dir|g" "$project_dir/deploy/systemd/hearth-npu-shim.service" \
+      > "$HOME/.config/systemd/user/hearth-npu-shim.service"
+  fi
+  systemctl --user daemon-reload
+  if [[ -f "$HOME/.config/systemd/user/llamacpp-shim.service" ]]; then
     systemctl --user enable --now llamacpp-shim.service || true
+  fi
+  if [[ -f "$HOME/.config/systemd/user/hearth-npu-shim.service" ]]; then
+    systemctl --user enable --now hearth-npu-shim.service || true
+  fi
+  if [[ -c /dev/accel/accel0 ]] && ! systemctl list-unit-files hearth-npu.service 2>/dev/null | grep -q '^hearth-npu\.service'; then
+    echo 'AMD NPU (/dev/accel/accel0) detected. To enable the Hearth-NPU backend, build hearth-npu/ and install hearth-npu.service (see deploy/FIRST_TIME_INSTALL.md).'
   fi
   # Hearth no longer auto-updates the local OpenCode config. The generated config
   # is shown in Help for manual copy/save.

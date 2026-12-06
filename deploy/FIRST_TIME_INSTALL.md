@@ -8,8 +8,10 @@ Fixture passwords belong only in the git-ignored local `test-user` mapping file.
 ## Features
 
 Hearth provides streaming chat with saved conversations and attachments, local and
-hosted model management with configurable context and reasoning, model evaluation and
-saved test reports, durable OpenCode coding agents with schedules and skills, web
+hosted model management with Settings-enforced context loading and reasoning controls,
+an AMD XDNA2 Hearth-NPU backend with a built-in **Tools → Hearth-NPU Converter** for
+converting local GGUF models to Q4NX format, separated model evaluation tabs with saved
+test reports, durable OpenCode coding agents with schedules and skills, web
 research with verified browser output and searchable history, and cross-chat recall
 using local embeddings. Voice support includes accurate local speech recognition,
 spoken replies, and a floating hands-free voice call with an animated assistant.
@@ -220,11 +222,16 @@ history and buffer. After changing a model's loading ctx-size, copy the new LAN 
 configuration from Help and restart OpenCode, or run `python3 tools/sync_opencode_config.py`
 to refresh the desktop configuration. The generated limit uses the actual served context
 for a loaded model; a saved larger maximum applies only after the model is reloaded.
-OpenCode requests routed through Hearth's Lemonade relay load an unloaded model
-with its saved Models-page ctx-size, and reapply that size if the model is already loaded
-with a smaller context. The LM Studio gateway likewise preloads an unloaded chat model with
-its saved Models-page ctx-size (default 32,768) before forwarding, so LM Studio's own
-just-in-time load cannot serve its smaller stock window in place of the advertised one.
+OpenCode and Chat requests routed through Hearth's backend shims (LM Studio, Lemonade,
+llama.cpp, and Hearth-NPU) and direct model loads across all local backends (including
+vLLM and KoboldCPP) enforce the resolved target context window automatically: explicit
+load parameter → per-model `model loading ctx-size` saved on **Models** → backend context
+setting (for example `llamacpp_context` in **Settings → Backends**) → **Settings →
+OpenCode & Clients → OpenCode context** (`opencode_context_fallback`) → backend default,
+clamped to the model's reported `max_context_length`. If a model is already loaded with
+a smaller runtime context than the configured target, Hearth automatically reloads it
+with the configured context before serving so coding agents do not fall into repeated
+compaction loops.
 Hearth-controlled loads run one prediction at a time by default: each extra parallel slot
 multiplies KV/compute memory, and concurrent large prompts on a multi-slot load can drive a
 memory-constrained host into swap thrash and stall the engine. Administrators with RAM
@@ -261,10 +268,14 @@ that client file updated.
 Load models from Hearth's **Models** page, not directly in LM Studio: Hearth applies the
 saved ctx-size (for example 65,536 tokens), while a direct LM Studio load defaults to
 8,192 and fails on larger OpenCode prompts with `exceed_context_size_error`.
-Loaded models show a separate **loaded ctx-size** line with the runtime's active context;
-unloaded models do not show this line.
+Model cards on **Models** permanently display **Max context** (maximum supported tokens)
+and **Loaded context** (currently loaded runtime tokens, or `Not loaded`), along with an
+editable **model loading ctx-size** input for configurable backends (`LM Studio`,
+`Lemonade`, `llama.cpp`, `Hearth-NPU`, `vLLM`, and `KoboldCPP`). Chat and picker dropdowns
+keep concise `<short model name> - <backend>` labels without context suffixes.
 Under **Models → Local models**, the **Loaded models** section lists every loaded local
-model with its backend. Other local models appear below, grouped by backend. Search and
+model with its backend, while every backend panel below (including **Hearth-NPU (XDNA2)**
+near the top) stays populated with its models even while one is loaded. Search and
 warning filters apply to both.
 For standalone greetings such as “hi” or “hello,” OpenCode Desktop through the
 Lemonade gateway receives a short reply directly from Hearth without model inference.
@@ -371,14 +382,17 @@ CSV attachment extraction is built into Hearth.
 - Displays a one-time administrator setup form on the first page visit. The
   password is saved only as a salted, one-way hash in PostgreSQL.
 - Creates and enables `~/.config/systemd/user/ai-webui.service`, using this checkout's
-  absolute path. Existing customized service files are preserved.
+  absolute path. Existing customized service files are preserved. Also creates
+  `~/.local/share/hearth-npu/models` and installs/enables the `llamacpp-shim.service`
+  (`:13309`) and `hearth-npu-shim.service` (`:13310`) user proxy units.
 - Enables systemd lingering for the installing account, so Hearth starts after a
   machine restart even before that account logs in.
 - Starts Hearth's persistent agent worker with the service. The worker checks
   PostgreSQL for due schedules while Hearth is running.
 - When Caddy is already installed, generates the model gateway bearer tokens and local
-  CA, and publishes the managed gateway block through passwordless sudo when available
-  (otherwise it prints the exact `sudo` command).
+  CA (covering LM Studio, Lemonade, vLLM, KoboldCPP, FastFlowLM, llama.cpp, and
+  Hearth-NPU on `:8450`), and publishes the managed gateway block through passwordless
+  sudo when available (otherwise it prints the exact `sudo` command).
 
 Existing credentials, users, and database contents are preserved on reruns. The basic
 installer does not install model backends, Tailscale, or Caddy; the full host backend
@@ -985,35 +999,111 @@ from Models; Hearth rewrites `~/.config/llamacpp/service.env` and restarts
 
 ### Optional Hearth-NPU backend (AMD XDNA2 / AIE2P)
 
-Hearth can serve Q4NX models (such as `Qwen4-35B-A3B-NPU2`) directly on AMD Ryzen AI XDNA2
-NPUs (`/dev/accel/accel0`) through the custom `hearth-npu` backend included in `hearth-npu/`
-on port `52630` (`hearth-npu.service`, running with `LimitMEMLOCK=infinity`). See
-`hearth-npu/README.md` for building the AIE2P kernels and C++20 runtime, and customize
-`YOUR_USER` / `/path/to/hearth-npu` in `hearth-npu/deploy/hearth-npu.service` before installing
-it to `/etc/systemd/system/hearth-npu.service`.
+Hearth can serve Q4NX models directly on AMD Ryzen AI XDNA2 (AIE2P) NPUs
+(`/dev/accel/accel0`) through the custom open-source `hearth-npu` backend bundled in
+`hearth-npu/` on port `52630` (`hearth-npu.service`, running with `LimitMEMLOCK=infinity`).
 
-From **Models**, Hearth-NPU appears in its own **Hearth-NPU (XDNA2)** panel with editable
-per-model `model loading ctx-size`, maximum supported context, and live loaded context labels.
-All local backends (LM Studio, Lemonade, llama.cpp, Hearth-NPU, vLLM, and KoboldCPP) load with
-the per-model `ctx-size` saved on **Models** or the fallback context configured in **Settings**
-(**OpenCode & Clients → OpenCode context** and **Backends → llama.cpp**).
+#### 1. Supported architectures and model folders
 
-Install and enable the user metrics/live-logs proxy shim once:
+- **`qwen4exp`** (such as `Qwen4-35B-A3B-NPU2`): runs on the C++20 heterogeneous
+  32-core AIE2P + Zen 5 AVX-512 runner (`Qwen4Engine`).
+- **`qwen35`** and **`dense_transformer`** (standard Llama-, Mistral-, Qwen-, and
+  Gemma-style dense models converted from GGUF): run on `GenericNpuEngine`, which caps its
+  RAM weight cache at 4 GiB (streaming larger models such as 30B dense checkpoints from
+  zero-copy `mmap`) and pads non-multiple-of-2048 `kc` tails so matrices continue to
+  dispatch on the AMD XDNA2 NPU kernel.
+- **Model discovery folders**: `hearth-npu.service` automatically scans both
+  `~/.local/share/hearth-npu/models` (default converter output folder) and
+  `~/.config/flm/models` (or `HEARTH_NPU_MODELS_DIR` if set). Hearth's **Models** page
+  also scans these local folders directly so newly converted models appear immediately in
+  the **Hearth-NPU (XDNA2)** panel; if the running `hearth-npu.service` predates a code
+  update or newly discovered folder, restart it (`sudo systemctl restart hearth-npu.service`
+  or via Hearth's **Services** page) to make the new models loadable.
+
+#### 2. Build and install `hearth-npu.service` (AMD XDNA2 Linux hosts)
+
+Prerequisites on an AMD Ryzen AI XDNA2 host: Linux `amdxdna` driver exposing
+`/dev/accel/accel0`, XRT, the MLIR-AIE (IRON) + Peano (`llvm-aie`) kernel toolchain for
+compiling `.xclbin` kernels, `cmake`, and a C++20 compiler. See `hearth-npu/README.md`
+for the full kernel and runtime build details:
 
 ```bash
-mkdir -p ~/.config/systemd/user
+cd hearth-npu
+python3 -m venv .venv
+.venv/bin/python -m pip install -U pip numpy flask requests
+
+# Compile the AIE2P kernels (requires MLIR-AIE / Peano environment)
+.venv/bin/python kernels/build_aie2p_gemm.py
+.venv/bin/python kernels/build_aie2p_gemm_8col.py
+.venv/bin/python kernels/build_aie2p_multicore.py
+.venv/bin/python kernels/build_aie2p_m6_fast.py
+.venv/bin/python kernels/build_aie2p_m7.py
+
+# Build the C++20 XRT + AVX-512 host engine (build/cpp/libhearth_npu.so)
+cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cpp -j"$(nproc)"
+```
+
+Customize `YOUR_USER` and `/path/to/hearth-npu` in `hearth-npu/deploy/hearth-npu.service`,
+install it as a system unit (required for `LimitMEMLOCK=infinity`, because `amdxdna`
+allocates a 64 MiB `MAP_LOCKED` buffer when opening `/dev/accel/accel0`), and verify:
+
+```bash
+sed -e "s|YOUR_USER|$(id -un)|g" -e "s|/path/to/hearth-npu|$(pwd)|g" \
+  deploy/hearth-npu.service | sudo tee /etc/systemd/system/hearth-npu.service >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable --now hearth-npu.service
+curl -s http://127.0.0.1:52630/v1/npu/status
+curl -s http://127.0.0.1:52630/v1/models
+```
+
+#### 3. Metrics/live-logs shim and Caddy gateway (`:13310` and `:8450`)
+
+`deploy/install-first-time.sh` installs and enables `hearth-npu-shim.service` and creates
+`~/.local/share/hearth-npu/models` automatically. To install or refresh the shim manually:
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.local/share/hearth-npu/models
 sed "s|%h/ai-webui|$(pwd)|g" deploy/systemd/hearth-npu-shim.service > ~/.config/systemd/user/hearth-npu-shim.service
 systemctl --user daemon-reload
 systemctl --user enable --now hearth-npu-shim.service
 ```
 
-Add an authenticated Caddy proxy block on port `8450` (see `deploy/caddy/hearth-npu-caddy-block.txt`,
-or run `sudo bash deploy/wire-hearth-npu-caddy.sh` to add the block, validate, reload Caddy,
-and restart `hearth-npu.service`).
-`hearth-npu-shim.service` listens on `127.0.0.1:13310`, patches Caddy's live `:8450` upstream
-through the shim via Caddy's `:2019` admin API, and reports streaming token counts and timings
-into Hearth's **Live logs** and **Metrics** pages. Configure optional overrides (`hearth_npu_base_url`,
-`hearth_npu_api_key`) in **Settings → Backends → Hearth-NPU**.
+Fresh Caddy setups run through `tools/caddy_gateway_setup.py` automatically include the
+authenticated `:8450` Hearth-NPU gateway block. On an existing host that does not yet have
+`:8450` in `/etc/caddy/Caddyfile`, run `sudo bash deploy/wire-hearth-npu-caddy.sh` (or add
+`deploy/caddy/hearth-npu-caddy-block.txt`) to add the block, validate and reload Caddy,
+and restart `hearth-npu.service`. `hearth-npu-shim.service` listens on `127.0.0.1:13310`,
+patches Caddy's live `:8450` upstream through the shim via Caddy's `:2019` admin API,
+enforces the model's configured context window on load, and reports streaming token counts
+and NPU timings into Hearth's **Live logs** and **Metrics** pages. Configure optional
+overrides (`hearth_npu_base_url`, `hearth_npu_api_key`) in **Settings → Backends →
+Hearth-NPU**.
+
+#### 4. Loading and converting local GGUF models (`Tools → Hearth-NPU Converter`)
+
+From **Models**, Hearth-NPU appears in its own **Hearth-NPU (XDNA2)** panel with editable
+per-model `model loading ctx-size`, **Max context**, **Loaded context**, and an **Enable
+thinking** toggle. Loading a Hearth-NPU model coordinates exclusive access to
+`/dev/accel/accel0` with FastFlowLM and Lemonade NPU recipes.
+
+To convert any compatible downloaded local GGUF model to Hearth-NPU Q8NX format without
+external PyTorch or Safetensors dependencies, open **Tools → Hearth-NPU Converter**
+(`/tools` or `/tools/hearth-npu-converter`):
+
+1. Hearth scans local downloaded `.gguf` files across LM Studio, Lemonade, llama.cpp,
+   KoboldCPP, and Hearth upload directories and flags each candidate as supported
+   (`qwen4exp`, `qwen35`, or `dense_transformer`) or unsupported (such as non-Qwen4 MoE
+   architectures).
+2. Choose a supported GGUF model, verify or edit the output model name and destination
+   folder (`~/.local/share/hearth-npu/models` by default, or `~/.config/flm/models`), and
+   start the conversion.
+3. The pure-NumPy streaming converter dequantizes GGUF blocks (`F32`, `F16`, `BF16`,
+   `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS`) directly
+   into `model.q4nx`, `config.json`, `tokenizer.json`, and `npu_conversion_manifest.json`
+   while reporting live per-tensor progress, ETA, and cancellation controls.
+4. Once complete, the converted model appears in **Models → Hearth-NPU (XDNA2)** ready to
+   load at your configured context size.
 
 You can also search any public Hugging Face model from **Downloads → Search Hugging Face
 (any model)** by keyword, author, exact `owner/repo`, or Hugging Face URL, with format
@@ -1170,20 +1260,22 @@ on the next request. Some models may ignore the thinking controls.
 OpenCode assignments send both LM Studio thinking controls. The LM Studio gateway
 forwards streamed reasoning before buffered tool arguments finish; restart Hearth
 and `lmstudio-shim.service` after updating to activate this behavior.
-The **Model tests** page is organized into two primary tabs: **Execution & results**
-(suite selector, model runner, live test execution progress with pause/cancel/resume controls,
-repair summaries, and saved report results) and **Test scenarios** (a paginated, searchable,
-type- and mode-filterable catalog table listing 4,623 strictly unique, non-duplicated built-in
-scenarios plus saved custom scenarios across 23 test domains with detailed descriptions and
-test types, alongside the inline **Design a test with AI** assistant and saved custom scenario
-library). Active runs can be paused cleanly after the current request finishes
-(`Pause after current request`) or stopped/cancelled, and any paused, cancelled, interrupted
-(for example after a Hearth restart), or errored run can be resumed (`Resume run`) from the
-exact next pending scenario while preserving all previously completed scenario results in the
-same report. Within **Execution & results**, **All tests** is selected by default and runs the
-complete non-duplicated 4,623-check benchmark across all 23 domains while displaying clickable
-live **Total**, **Completed**, **Passed**, and **Failed** metric cards (click **Failed**,
-**Passed**, or **Blocked** to filter the results table) plus a progress bar. Focused suite tabs
+The **Model tests** page is organized into three primary tabs: **Test execution**
+(suite selector, model runner, and live test execution progress with pause/cancel/resume
+controls), **Test results** (saved report history, live and historical pass/fail/blocked
+metric filters, repair summaries, and per-check output), and **Test scenarios** (a
+paginated, searchable, type- and mode-filterable catalog table listing 4,623 strictly
+unique, non-duplicated built-in scenarios plus saved custom scenarios across 23 test
+domains with detailed descriptions and test types, alongside the inline **Design a test
+with AI** assistant and saved custom scenario library). Active runs can be paused cleanly
+after the current request finishes (`Pause after current request`) or stopped/cancelled,
+and any paused, cancelled, interrupted (for example after a Hearth restart), or errored
+run can be resumed (`Resume run`) from the exact next pending scenario while preserving
+all previously completed scenario results in the same report. Within **Test execution**,
+**All tests** is selected by default and runs the complete non-duplicated 4,623-check
+benchmark across all 23 domains while **Test results** displays clickable **Total**,
+**Completed**, **Passed**, and **Failed** metric cards (click **Failed**, **Passed**, or
+**Blocked** to filter the results table) plus a progress bar. Focused suite tabs
 cover **Compatibility** (core chat/tool/OpenCode protocol checks), core checks, OpenCode coding
 workflows, extra tool-behavior checks,
 tool calling, model reasoning, security testing, instruction & formatting, extended reasoning,

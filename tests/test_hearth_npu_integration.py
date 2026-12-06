@@ -44,6 +44,7 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         }
         with (
             mock.patch("hearth.backends.hearth_npu_client.requests.get", return_value=fake_resp),
+            mock.patch("hearth.backends.hearth_npu_client._local_q4nx_entries", return_value=[]),
             mock.patch("hearth.backends.hearth_npu_client.model_metadata_store.get_model_configured_context", return_value=None),
         ):
             models = hearth_npu_client.list_models()
@@ -105,6 +106,7 @@ class HearthNpuIntegrationTests(unittest.TestCase):
 
         client = hearth_npu_shim.app.test_client()
         with (
+            mock.patch.object(hearth_npu_shim, "_ensure_model_loaded"),
             mock.patch("hearth.backends.hearth_npu_shim.requests.post", return_value=fake_upstream) as post_mock,
             mock.patch("hearth.backends.hearth_npu_shim.live_report.start", return_value=77) as start_mock,
             mock.patch("hearth.backends.hearth_npu_shim.live_report.update") as update_mock,
@@ -231,6 +233,118 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         ):
             llamacpp_shim._ensure_model_loaded("llamacpp/Qwen4-35B-A3B-Q4_K_M")
         load_mock.assert_called_once_with("llamacpp/Qwen4-35B-A3B-Q4_K_M", context_length=65536)
+
+    def test_hearth_npu_converter_q8nx_pack_and_dequant_roundtrip(self):
+        import numpy as np
+        from hearth.backends import hearth_npu_converter as conv
+
+        rng = np.random.default_rng(123)
+        w = rng.normal(0.0, 0.2, size=(64, 512)).astype(np.float32)
+        packed = conv.pack_q8nx_np(w)
+        self.assertEqual(packed.shape, (2, 2, 8704))
+        u8 = packed.view(np.uint8)
+        scales_u16 = u8[..., 0:512].copy().view(np.uint16).reshape(2, 2, 8, 32)
+        scales = conv._bf16_u16_to_f32(scales_u16)
+        quants = u8[..., 512:8704].view(np.int8).astype(np.float32).reshape(2, 2, 8, 32, 32)
+        deq = (quants * scales[:, :, :, None, :]).transpose(0, 4, 1, 2, 3).reshape(64, 512)
+        cos = float(np.sum(w * deq) / (np.linalg.norm(w) * np.linalg.norm(deq) + 1e-12))
+        self.assertGreater(cos, 0.9998)
+
+    def test_hearth_npu_converter_sanitize_output_name(self):
+        from hearth.backends import hearth_npu_converter as conv
+        self.assertEqual(conv.sanitize_output_name("Qwen3.8-2B Q8_0 / NPU2"), "Qwen3.8-2B-Q8_0-NPU2")
+        self.assertEqual(conv.sanitize_output_name("..bad/../../name.."), "bad-name")
+
+    def test_client_accepts_qwen35_and_dense_transformer_architectures(self):
+        fake_resp = mock.Mock()
+        fake_resp.raise_for_status.return_value = None
+        fake_resp.json.return_value = {
+            "object": "list",
+            "data": [
+                {
+                    "id": "Qwen3.8-2B-Q8_0-NPU2",
+                    "state": "not-loaded",
+                    "max_context_length": 262144,
+                    "hearth_npu": {"architecture": "qwen35", "size_gb": 2.4},
+                },
+                {
+                    "id": "Llama-3-8B-NPU2",
+                    "state": "not-loaded",
+                    "max_context_length": 131072,
+                    "hearth_npu": {"architecture": "dense_transformer", "size_gb": 8.5},
+                },
+            ],
+        }
+        with (
+            mock.patch("hearth.backends.hearth_npu_client.requests.get", return_value=fake_resp),
+            mock.patch("hearth.backends.hearth_npu_client._local_q4nx_entries", return_value=[]),
+            mock.patch("hearth.backends.hearth_npu_client.model_metadata_store.get_model_configured_context", return_value=None),
+        ):
+            models = hearth_npu_client.list_models()
+        self.assertEqual([m["id"] for m in models], [
+            "hearth-npu/Qwen3.8-2B-Q8_0-NPU2",
+            "hearth-npu/Llama-3-8B-NPU2",
+        ])
+
+    def test_client_list_models_surfaces_local_disk_models_before_service_restart(self):
+        fake_resp = mock.Mock()
+        fake_resp.raise_for_status.return_value = None
+        fake_resp.json.return_value = {
+            "object": "list",
+            "data": [
+                {
+                    "id": "Qwen4-35B-A3B-NPU2",
+                    "state": "loaded",
+                    "max_context_length": 1048576,
+                    "loaded_context_length": 65536,
+                    "hearth_npu": {"architecture": "qwen4exp", "size_gb": 31.57},
+                },
+            ],
+        }
+        disk_entries = [
+            {
+                "id": "Qwen4-35B-A3B-NPU2",
+                "architecture": "qwen4exp",
+                "size_gb": 31.57,
+                "max_context_length": 1048576,
+                "recommended_context_length": 32768,
+                "npu_target": "aie2p",
+            },
+            {
+                "id": "Muse-Glimmer-30B-UD-Q4_K_XL-NPU2",
+                "architecture": "dense_transformer",
+                "size_gb": 29.0,
+                "max_context_length": 131072,
+                "recommended_context_length": 32768,
+                "npu_target": "aie2p",
+            },
+        ]
+        with (
+            mock.patch("hearth.backends.hearth_npu_client.requests.get", return_value=fake_resp),
+            mock.patch("hearth.backends.hearth_npu_client._local_q4nx_entries", return_value=disk_entries),
+            mock.patch("hearth.backends.hearth_npu_client.model_metadata_store.get_model_configured_context", return_value=None),
+        ):
+            models = hearth_npu_client.list_models()
+        self.assertEqual([m["id"] for m in models], [
+            "hearth-npu/Qwen4-35B-A3B-NPU2",
+            "hearth-npu/Muse-Glimmer-30B-UD-Q4_K_XL-NPU2",
+        ])
+        self.assertNotIn("loadable", models[0])
+        self.assertIs(models[1]["loadable"], False)
+        self.assertIn("restart hearth-npu.service", models[1]["load_error"])
+        self.assertEqual(models[1]["max_context_length"], 131072)
+
+    def test_tools_page_template_renders_hearth_npu_converter(self):
+        import app as hearth_app
+        from flask import session
+        with hearth_app.app.test_request_context("/tools"):
+            session["role"] = "admin"
+            session["username"] = "admin"
+            html = hearth_app.tools_page.__wrapped__()
+        self.assertIn('id="tool-tab-hearth-npu-converter"', html)
+        self.assertIn('id="npu-convert-source"', html)
+        self.assertIn('id="npu-candidates-table"', html)
+        self.assertIn("Hearth-NPU Converter", html)
 
 
 if __name__ == "__main__":

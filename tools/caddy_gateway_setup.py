@@ -33,6 +33,7 @@ BACKENDS = (
     ("kobold", 8446, 5001),
     ("fastflowlm", 8447, 52626),
     ("llamacpp", 8448, 5016),
+    ("hearth_npu", 8450, 52630),
 )
 TOKEN_LABELS = ("opencode", "vscode", "lan")
 

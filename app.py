@@ -70,6 +70,7 @@ from hearth.backends import q38rocm_client as q38rocm
 from hearth.backends import llamacpp_client as llamacpp
 from hearth.backends import fastflowlm_client as fastflowlm
 from hearth.backends import hearth_npu_client as hearth_npu
+from hearth.backends import hearth_npu_converter
 from hearth.integrations import mcp_tools_client
 from hearth.storage import memory_store
 from hearth.core import npu_request_lock
@@ -2436,6 +2437,14 @@ def model_tests_page():
     return render_template("model_tests.html", username=session.get("username"))
 
 
+@app.get("/tools")
+@app.get("/tools/hearth-npu-converter")
+@admin_required
+def tools_page():
+    """Admin tools hub (Hearth-NPU GGUF -> Q4NX converter and local utilities)."""
+    return render_template("tools.html", username=session.get("username"))
+
+
 @app.get("/metrics")
 @admin_required
 def metrics_page():
@@ -3298,6 +3307,80 @@ def api_set_max_model_contexts():
             except Exception as exc:
                 failures.append({"backend": backend, "model": model_id, "error": str(exc)})
     return jsonify({"updated": updated, "skipped": skipped, "failures": failures})
+
+
+@app.get("/api/hearth-npu/gguf-candidates")
+@admin_required
+def api_hearth_npu_gguf_candidates():
+    """List downloaded local GGUF models that can be converted to Hearth-NPU Q4NX."""
+    try:
+        candidates = hearth_npu_converter.discover_gguf_candidates()
+    except Exception as exc:
+        return jsonify({"error": f"Could not scan downloaded GGUF models: {exc}"}), 500
+    output_dirs = [str(d) for d in hearth_npu_converter.npu_model_dirs()]
+    return jsonify({
+        "candidates": candidates,
+        "default_output_dir": str(hearth_npu_converter.DEFAULT_OUTPUT_ROOT),
+        "output_dirs": output_dirs,
+    })
+
+
+@app.post("/api/hearth-npu/convert")
+@admin_required
+def api_hearth_npu_convert():
+    """Start converting a downloaded GGUF model into a Hearth-NPU Q4NX model folder."""
+    body = request.get_json(force=True, silent=True) or {}
+    source_raw = str(body.get("source_path") or "").strip()
+    if not source_raw:
+        return jsonify({"error": "source_path is required"}), 400
+    home_root = Path.home().resolve()
+    try:
+        source_path = Path(source_raw).expanduser().resolve()
+    except OSError:
+        return jsonify({"error": "Invalid source_path"}), 400
+    if not source_path.is_file() or source_path.suffix.lower() != ".gguf":
+        return jsonify({"error": "Selected source GGUF file was not found."}), 404
+    try:
+        source_path.relative_to(home_root)
+    except ValueError:
+        return jsonify({"error": "Source GGUF must reside under the user home directory."}), 400
+
+    output_name = hearth_npu_converter.sanitize_output_name(str(body.get("output_name") or source_path.stem))
+    allowed_dirs = [d.resolve() for d in hearth_npu_converter.npu_model_dirs()]
+    requested_dir_raw = str(body.get("output_dir") or "").strip()
+    if requested_dir_raw:
+        try:
+            base_dir = Path(requested_dir_raw).expanduser().resolve()
+        except OSError:
+            return jsonify({"error": "Invalid output_dir"}), 400
+        if base_dir not in allowed_dirs:
+            return jsonify({"error": "output_dir must be one of the configured Hearth-NPU model directories."}), 400
+    else:
+        base_dir = hearth_npu_converter.DEFAULT_OUTPUT_ROOT.resolve()
+    output_dir = (base_dir / output_name).resolve()
+    try:
+        output_dir.relative_to(base_dir)
+    except ValueError:
+        return jsonify({"error": "Invalid output model folder name."}), 400
+
+    overwrite = bool(body.get("overwrite", False))
+    try:
+        state = hearth_npu_converter.manager.start(source_path, output_dir, overwrite=overwrite)
+    except hearth_npu_converter.HearthNpuConversionError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify(state), 202
+
+
+@app.get("/api/hearth-npu/convert/status")
+@admin_required
+def api_hearth_npu_convert_status():
+    return jsonify(hearth_npu_converter.manager.status())
+
+
+@app.post("/api/hearth-npu/convert/cancel")
+@admin_required
+def api_hearth_npu_convert_cancel():
+    return jsonify(hearth_npu_converter.manager.cancel())
 
 
 _model_test_context = threading.local()

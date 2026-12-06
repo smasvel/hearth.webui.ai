@@ -97,7 +97,7 @@ class DevstralTemplateTests(unittest.TestCase):
     @patch.object(lemonade_guard_shim.requests, "get")
     def test_loaded_model_is_repaired_once(self, get, post, saved_context):
         model = "Devstral-Small-2507-GGUF"
-        options = {"ctx_size": 63569, "llamacpp_args": "--parallel 1"}
+        options = {"ctx_size": 65536, "llamacpp_args": "--parallel 1"}
         response = Mock()
         response.json.return_value = {"all_models_loaded": [
             {"model_name": model, "loaded": True, "recipe_options": options}

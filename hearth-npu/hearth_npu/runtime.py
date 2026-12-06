@@ -40,6 +40,7 @@ DEFAULT_Q8NX_M7_INSTS = ROOT / "build" / "kernels_q8nx_1024_m7" / "insts_main_se
 DEFAULT_Q8NX_M16_M7_XCLBIN = ROOT / "build" / "kernels_q8nx_gemm_m16_m7" / "aie.xclbin"
 DEFAULT_Q8NX_M16_M7_INSTS = ROOT / "build" / "kernels_q8nx_gemm_m16_m7" / "insts_main_sequence.bin"
 DEFAULT_MODELS_DIR = Path(os.environ.get("HEARTH_NPU_MODELS_DIR", str(Path.home() / ".config/flm/models"))).expanduser()
+DEFAULT_HEARTH_MODELS_DIR = Path(os.environ.get("HEARTH_NPU_USER_MODELS_DIR", str(Path.home() / ".local/share/hearth-npu/models"))).expanduser()
 
 
 class _RunStats(ctypes.Structure):
@@ -78,53 +79,62 @@ def memlock_status() -> dict[str, Any]:
 
 
 def discover_q4nx_models(models_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Scan FLM / Hearth-NPU model directories containing `model.q4nx`."""
-    base = Path(models_dir or DEFAULT_MODELS_DIR).expanduser()
-    if not base.is_dir():
-        return []
+    """Scan Hearth-NPU / FLM model directories containing `model.q4nx`."""
+    if models_dir is not None:
+        search_dirs = [Path(models_dir).expanduser()]
+    else:
+        search_dirs = []
+        for candidate in (DEFAULT_HEARTH_MODELS_DIR, DEFAULT_MODELS_DIR):
+            if candidate not in search_dirs:
+                search_dirs.append(candidate)
     found: list[dict[str, Any]] = []
-    for entry in sorted(base.iterdir()):
-        if not entry.is_dir():
+    seen_ids: set[str] = set()
+    for base in search_dirs:
+        if not base.is_dir():
             continue
-        q4nx = entry / "model.q4nx"
-        if not q4nx.is_file():
-            continue
-        cfg = {}
-        cfg_path = entry / "config.json"
-        if cfg_path.is_file():
-            try:
-                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            except ValueError:
-                cfg = {}
-        manifest = {}
-        man_path = entry / "npu_conversion_manifest.json"
-        if man_path.is_file():
-            try:
-                manifest = json.loads(man_path.read_text(encoding="utf-8"))
-            except ValueError:
-                manifest = {}
-        ple_path = entry / "ple_table.safetensors"
-        size_bytes = q4nx.stat().st_size + (ple_path.stat().st_size if ple_path.is_file() else 0)
-        raw_max_ctx = cfg.get("max_position_embeddings") or cfg.get("max_context_length")
-        max_ctx = int(raw_max_ctx) if isinstance(raw_max_ctx, int) and not isinstance(raw_max_ctx, bool) and raw_max_ctx > 0 else None
-        raw_rec_ctx = cfg.get("recommended_context_length")
-        rec_ctx = int(raw_rec_ctx) if isinstance(raw_rec_ctx, int) and not isinstance(raw_rec_ctx, bool) and raw_rec_ctx > 0 else 32768
-        if max_ctx is not None:
-            rec_ctx = min(rec_ctx, max_ctx)
-        found.append({
-            "id": entry.name,
-            "path": str(entry),
-            "model_q4nx": str(q4nx),
-            "ple_sidecar": str(ple_path) if ple_path.is_file() else None,
-            "size_gb": round(size_bytes / (1024 ** 3), 2),
-            "architecture": cfg.get("model_type") or manifest.get("model", {}).get("architecture") or "unknown",
-            "hidden_size": cfg.get("hidden_size"),
-            "num_hidden_layers": cfg.get("num_hidden_layers"),
-            "max_context_length": max_ctx,
-            "recommended_context_length": rec_ctx,
-            "npu_target": cfg.get("npu_target") or {},
-            "has_manifest": bool(manifest),
-        })
+        for entry in sorted(base.iterdir()):
+            if not entry.is_dir() or entry.name in seen_ids:
+                continue
+            q4nx = entry / "model.q4nx"
+            if not q4nx.is_file():
+                continue
+            seen_ids.add(entry.name)
+            cfg = {}
+            cfg_path = entry / "config.json"
+            if cfg_path.is_file():
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    cfg = {}
+            manifest = {}
+            man_path = entry / "npu_conversion_manifest.json"
+            if man_path.is_file():
+                try:
+                    manifest = json.loads(man_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    manifest = {}
+            ple_path = entry / "ple_table.safetensors"
+            size_bytes = q4nx.stat().st_size + (ple_path.stat().st_size if ple_path.is_file() else 0)
+            raw_max_ctx = cfg.get("max_position_embeddings") or cfg.get("max_context_length")
+            max_ctx = int(raw_max_ctx) if isinstance(raw_max_ctx, int) and not isinstance(raw_max_ctx, bool) and raw_max_ctx > 0 else None
+            raw_rec_ctx = cfg.get("recommended_context_length")
+            rec_ctx = int(raw_rec_ctx) if isinstance(raw_rec_ctx, int) and not isinstance(raw_rec_ctx, bool) and raw_rec_ctx > 0 else 32768
+            if max_ctx is not None:
+                rec_ctx = min(rec_ctx, max_ctx)
+            found.append({
+                "id": entry.name,
+                "path": str(entry),
+                "model_q4nx": str(q4nx),
+                "ple_sidecar": str(ple_path) if ple_path.is_file() else None,
+                "size_gb": round(size_bytes / (1024 ** 3), 2),
+                "architecture": cfg.get("model_type") or manifest.get("model", {}).get("architecture") or "unknown",
+                "hidden_size": cfg.get("hidden_size"),
+                "num_hidden_layers": cfg.get("num_hidden_layers"),
+                "max_context_length": max_ctx,
+                "recommended_context_length": rec_ctx,
+                "npu_target": cfg.get("npu_target") or {},
+                "has_manifest": bool(manifest),
+            })
     return found
 
 
@@ -435,17 +445,24 @@ class NpuGemmEngine:
                 )
             return y_u16.view(bfloat16), {"kernel_us": float(st.kernel_us), "total_us": float(st.total_us), "dispatches": float(n_tiles)}
 
-        if kc == 16 and (rb % 16) == 0:
-            # Split K=4096 into two K=2048 halves (e.g. ssm_out_proj, o_proj) and sum on host.
-            w0 = np.ascontiguousarray(w_blocks[:, 0:8, :])
-            w1 = np.ascontiguousarray(w_blocks[:, 8:16, :])
-            y0, s0 = self.npu_q8nx_matvec(x_c[0:2048], w0)
-            y1, s1 = self.npu_q8nx_matvec(x_c[2048:4096], w1)
-            y_sum = (y0.astype(np.float32) + y1.astype(np.float32)).astype(bfloat16)
-            return y_sum, {
-                "kernel_us": s0["kernel_us"] + s1["kernel_us"],
-                "total_us": s0["total_us"] + s1["total_us"],
-                "dispatches": s0["dispatches"] + s1["dispatches"],
+        if kc > 8 and (kc % 8) == 0 and (rb % 16) == 0:
+            # Split K = 2048 * chunks into K=2048 NPU chunks (e.g. 4096, 6144, 10240, 17408) and sum on host.
+            y_acc = np.zeros((rb * 32,), dtype=np.float32)
+            k_us = 0.0
+            t_us = 0.0
+            disp = 0.0
+            for c0 in range(0, kc, 8):
+                w_chunk = np.ascontiguousarray(w_blocks[:, c0 : c0 + 8, :])
+                x_chunk = x_c[c0 * 256 : (c0 + 8) * 256]
+                yc, sc = self.npu_q8nx_matvec(x_chunk, w_chunk)
+                y_acc += yc.astype(np.float32)
+                k_us += sc["kernel_us"]
+                t_us += sc["total_us"]
+                disp += sc["dispatches"]
+            return y_acc.astype(bfloat16), {
+                "kernel_us": k_us,
+                "total_us": t_us,
+                "dispatches": disp,
             }
 
         if kc == 2 and (rb % 64) == 0:

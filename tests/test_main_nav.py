@@ -18,6 +18,7 @@ ADMIN_TAB_ROUTES = (
     ("/models", "Models"),
     ("/model-tests", "Model tests"),
     ("/downloads", "Downloads"),
+    ("/tools", "Tools"),
     ("/browse-history", "History"),
     ("/metrics", "Metrics"),
     ("/live-logs", "Live logs"),
@@ -28,7 +29,7 @@ ADMIN_TAB_ROUTES = (
 )
 
 ALL_ADMIN_LABELS = (
-    "Chat", "Agents", "Models", "Model tests", "Downloads",
+    "Chat", "Agents", "Models", "Model tests", "Downloads", "Tools",
     "History", "Metrics", "Live logs", "Quizzes", "Users", "Settings", "DMV",
 )
 

@@ -1122,7 +1122,7 @@ class AgentAPITests(unittest.TestCase):
     def test_healthy_loaded_lemonade_model_is_reused_for_agent(self):
         model = {'providerID': 'lemonade', 'id': 'Ornith-1.5-9B-GGUF'}
         with patch.object(app.lemonade, 'list_models', return_value=[{
-                'id': model['id'], 'state': 'loaded', 'loaded_context_length': 32768,
+                'id': model['id'], 'state': 'loaded', 'loaded_context_length': 65536,
         }]), patch.object(app, '_test_load_model') as load:
             app._prepare_agent_model({'model': model})
         load.assert_not_called()
@@ -1156,7 +1156,7 @@ class AgentAPITests(unittest.TestCase):
              patch.object(app, '_test_load_model') as load:
             app._prepare_agent_model({'model': model})
         load.assert_called_once_with({'backend': 'lemonade', 'id': model['id'],
-                                      'context_length': 16384})
+                                      'context_length': 65536})
 
     def test_agent_reload_passes_saved_model_context(self):
         model = {'providerID': 'lemonade', 'id': 'Ornith-1.5-9B-GGUF'}

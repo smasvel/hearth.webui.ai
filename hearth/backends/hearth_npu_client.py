@@ -12,6 +12,9 @@ Never raises from list_models(): a stopped or unreachable server simply reports 
 """
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
 import subprocess
 import time
 
@@ -121,23 +124,72 @@ def load_context_for(model_id: str, *, max_context: int | None = None, default: 
     return ctx
 
 
+def _local_q4nx_entries() -> list[dict]:
+    """Scan local Hearth-NPU home model folders so converted models are always visible."""
+    dirs = []
+    env_dir = os.environ.get("HEARTH_NPU_MODELS_DIR")
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
+    for d in (Path.home() / ".local/share/hearth-npu/models", Path.home() / ".config/flm/models"):
+        if d not in dirs:
+            dirs.append(d)
+    found: list[dict] = []
+    seen: set[str] = set()
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir()):
+            if not entry.is_dir() or entry.name in seen:
+                continue
+            q4nx = entry / "model.q4nx"
+            if not q4nx.is_file():
+                continue
+            seen.add(entry.name)
+            cfg = {}
+            cfg_path = entry / "config.json"
+            if cfg_path.is_file():
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    cfg = {}
+            arch = str(cfg.get("model_type") or "").strip()
+            if arch not in {"qwen4exp", "qwen35", "dense_transformer"}:
+                continue
+            ple_path = entry / "ple_table.safetensors"
+            size_bytes = q4nx.stat().st_size + (ple_path.stat().st_size if ple_path.is_file() else 0)
+            found.append({
+                "id": entry.name,
+                "architecture": arch,
+                "size_gb": round(size_bytes / (1024 ** 3), 2),
+                "max_context_length": _positive_int(cfg.get("max_position_embeddings") or cfg.get("max_context_length")),
+                "recommended_context_length": _positive_int(cfg.get("recommended_context_length")) or _DEFAULT_CONTEXT,
+                "npu_target": cfg.get("npu_target") or "aie2p",
+            })
+    return found
+
+
 def list_models() -> list[dict]:
+    server_reachable = False
+    entries: list[dict] = []
     try:
         response = requests.get(f"{base_url()}/v1/models", headers=_auth_headers(), timeout=4)
         response.raise_for_status()
         entries = response.json().get("data", [])
+        server_reachable = True
     except (requests.RequestException, ValueError, TypeError):
-        return []
+        entries = []
 
     models: list[dict] = []
+    seen_raw_ids: set[str] = set()
     for item in entries:
         if not isinstance(item, dict) or not item.get("id"):
             continue
         raw_id = str(item["id"]).strip()
         meta = item.get("hearth_npu") if isinstance(item.get("hearth_npu"), dict) else {}
         arch = str(meta.get("architecture") or "").strip()
-        if arch and arch != "qwen4exp":
+        if arch and arch not in {"qwen4exp", "qwen35", "dense_transformer"}:
             continue
+        seen_raw_ids.add(raw_id)
         full_id = f"{_ID_PREFIX}{raw_id}"
         size_gb = meta.get("size_gb")
         raw_state = str(item.get("state") or "not-loaded").strip().lower()
@@ -171,6 +223,40 @@ def list_models() -> list[dict]:
             "supports_tool_calling": False,
             "deletable": False,
             "lan_compatible": True,
+        })
+
+    # Surface newly converted on-disk models even before hearth-npu.service restarts.
+    for local in _local_q4nx_entries():
+        raw_id = local["id"]
+        if raw_id in seen_raw_ids:
+            continue
+        full_id = f"{_ID_PREFIX}{raw_id}"
+        max_ctx = local["max_context_length"]
+        configured_ctx = load_context_for(full_id, max_context=max_ctx, default=local["recommended_context_length"])
+        models.append({
+            "id": full_id,
+            "name": raw_id,
+            "type": "llm",
+            "publisher": "hearth-npu",
+            "state": "not-loaded",
+            "size_gb": local["size_gb"],
+            "loaded_context_length": None,
+            "configured_context_length": configured_ctx,
+            "max_context_length": max_ctx,
+            "context_editable": True,
+            "compatibility_type": "q4nx",
+            "architecture": local["architecture"],
+            "npu_target": local["npu_target"],
+            "supports_tool_calling": False,
+            "deletable": False,
+            "lan_compatible": True,
+            "loadable": False,
+            "load_error": (
+                "Restart hearth-npu.service (sudo systemctl restart hearth-npu.service) "
+                "so the NPU runtime discovers models in ~/.local/share/hearth-npu/models."
+                if server_reachable
+                else "Start hearth-npu.service to load this Hearth-NPU model."
+            ),
         })
     return models
 

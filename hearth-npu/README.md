@@ -1,6 +1,6 @@
 # Hearth-NPU
 
-Custom open-source **AMD Ryzen AI NPU2 (AIE2P / XDNA2)** kernel & OpenAI-compatible inference backend built to run Qwen4 (`qwen4exp`) and other Q4NX models directly on `/dev/accel/accel0` via **MLIR-AIE (IRON)**, **Peano (`llvm-aie`)**, and **XRT**.
+Custom open-source **AMD Ryzen AI NPU2 (AIE2P / XDNA2)** kernel & OpenAI-compatible inference backend built to run Qwen4 (`qwen4exp`), Qwen3.5 (`qwen35`), and dense transformer (`dense_transformer`) Q4NX models directly on `/dev/accel/accel0` via **MLIR-AIE (IRON)**, **Peano (`llvm-aie`)**, and **XRT**.
 
 ## Architecture
 
@@ -12,7 +12,7 @@ Custom open-source **AMD Ryzen AI NPU2 (AIE2P / XDNA2)** kernel & OpenAI-compati
 | MLIR-AIE IRON Dataflow | `kernels/build_aie2p_multicore.py` | 16-core (`8×2`) & 32-core (`8×4`) MemTile `.split()`/`.join()` + 4D Shim DMA strided graphs lowered via `aiecc` to `.xclbin` + `insts_main_sequence.bin` |
 | AIE2P FLM `Q8NX` Host-Pre-Quantized & `M=16` `mmul<8,8,8>` | `kernels/q8nx_m7_tile.cc`, `kernels/q8nx_gemm_m16_m7_tile.cc`, `kernels/build_aie2p_m7.py` | 1-BD contiguous 32-core (`8×4`) host-pre-quantized `int16` GEMV (`q8nx_1024_m7`) + native `aie::mmul<8,8,8,int8,int8,acc32>` 512 MACs/cycle batched `M=16` GEMM (`q8nx_gemm_m16_m7`, `115 GFLOP/s`) |
 | C++20 Heterogeneous XRT Pool & 40-Layer Qwen4 Runner | `include/hearth_npu.h`, `src/npu_engine.cpp`, `src/qwen4_runner.cpp` | Lock-free double-ended NPU + 11-core Zen 5 AVX-512 work-stealing (`hearth_npu_pool_exec_steal_front`), `AVX512_BF16` batched Hyper-Connections (`_mm512_dpbf16_ps`), and expert-grouped batched `M≤16` MoE prefill |
-| OpenAI Backend Server & Tokenizer | `hearth_npu/runtime.py`, `hearth_npu/qwen4_engine.py`, `hearth_npu/tokenizer.py`, `hearth_npu/server.py` | Flask OpenAI-compatible server (`/v1/models`, `/v1/npu/status`, `/v1/npu/*_verify`, streaming SSE & JSON `/v1/chat/completions`) + zero-dependency Qwen4 BPE tokenizer |
+| OpenAI Backend Server, Generic Engine & Tokenizer | `hearth_npu/runtime.py`, `hearth_npu/qwen4_engine.py`, `hearth_npu/generic_engine.py`, `hearth_npu/tokenizer.py`, `hearth_npu/server.py` | Flask OpenAI-compatible server (`/v1/models`, `/v1/load`, `/v1/unload`, `/v1/npu/status`, streaming SSE & JSON `/v1/chat/completions`), multi-folder discovery (`~/.local/share/hearth-npu/models` + `~/.config/flm/models`), `Qwen4Engine` (`qwen4exp`), `GenericNpuEngine` (`qwen35` & `dense_transformer` with 4 GiB mmap cache cap and `kc` tail padding), and multi-format BPE tokenizer |
 
 ## Build Kernels & C++ Host Engine
 
@@ -70,9 +70,7 @@ The Linux `amdxdna` driver allocates a 64 MiB `MAP_LOCKED` buffer when opening `
 
 ## Connect Hearth to `hearth-npu`
 
-In Hearth (`https://127.0.0.1:5443`), add a local OpenAI-compatible provider pointing to:
-- **Base URL**: `http://127.0.0.1:52630/v1`
-- **Model**: `Qwen4-35B-A3B-NPU2`
+Hearth includes native integration for Hearth-NPU on `http://127.0.0.1:52630` (behind `hearth-npu-shim.service` on `:13310` and Caddy on `:8450`). Discovered models in `~/.local/share/hearth-npu/models` and `~/.config/flm/models` appear in **Models → Hearth-NPU (XDNA2)** with configurable context length and thinking toggles, and local GGUF models can be converted directly from **Tools → Hearth-NPU Converter**. See `../deploy/FIRST_TIME_INSTALL.md` for full setup instructions.
 
 ## Qwen4 (`qwen4exp`) NPU2 Kernel Roadmap
 

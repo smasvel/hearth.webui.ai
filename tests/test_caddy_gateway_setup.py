@@ -20,6 +20,8 @@ class CaddyGatewaySetupTests(unittest.TestCase):
         self.assertIn('@vscode header Authorization "Bearer ' + tokens["vscode"] + '"', text)
         self.assertIn('@lan header Authorization "Bearer ' + tokens["lan"] + '"', text)
         self.assertIn("192.0.2.10:9443, localhost:9443, 127.0.0.1:9443", text)
+        self.assertIn("192.0.2.10:8450, localhost:8450, 127.0.0.1:8450", text)
+        self.assertIn("reverse_proxy @lan localhost:52630", text)
         for _name, port, upstream in gateway.BACKENDS:
             self.assertIn(f":{port}", text)
             self.assertIn(f"reverse_proxy @lan localhost:{upstream}", text)

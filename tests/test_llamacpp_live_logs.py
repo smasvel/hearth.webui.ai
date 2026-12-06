@@ -37,6 +37,7 @@ class LlamaCppLiveLogsTests(unittest.TestCase):
         self.enterContext(patch.object(llamacpp_shim.live_report, "finish", live_requests.finish))
         self.record_metric = self.enterContext(patch.object(llamacpp_shim.live_report, "record_metric"))
         self.enterContext(patch.object(llamacpp_shim.settings_store, "get", return_value=None))
+        self.enterContext(patch.object(llamacpp_shim, "_ensure_model_loaded"))
         self.client = llamacpp_shim.app.test_client()
 
     def test_streaming_opencode_request_appears_in_live_logs_and_records_metrics(self):

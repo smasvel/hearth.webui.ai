@@ -10,6 +10,7 @@
     <a class="console-tab{{ ' active' if _ep == 'models_page' else '' }}" href="{{ url_for('models_page') }}"{% if _ep == 'models_page' %} aria-current="page"{% endif %}>Models</a>
     <a class="console-tab{{ ' active' if _ep == 'model_tests_page' else '' }}" href="{{ url_for('model_tests_page') }}"{% if _ep == 'model_tests_page' %} aria-current="page"{% endif %}>Model tests</a>
     <a class="console-tab{{ ' active' if _ep == 'downloads_page' else '' }}" href="{{ url_for('downloads_page') }}"{% if _ep == 'downloads_page' %} aria-current="page"{% endif %}>Downloads</a>
+    <a class="console-tab{{ ' active' if _ep == 'tools_page' else '' }}" href="{{ url_for('tools_page') }}"{% if _ep == 'tools_page' %} aria-current="page"{% endif %}>Tools</a>
     <a class="console-tab{{ ' active' if _ep == 'browse_history_page' else '' }}" href="{{ url_for('browse_history_page') }}"{% if _ep == 'browse_history_page' %} aria-current="page"{% endif %}>History</a>
     <a class="console-tab{{ ' active' if _ep == 'metrics_page' else '' }}" href="{{ url_for('metrics_page') }}"{% if _ep == 'metrics_page' %} aria-current="page"{% endif %}>Metrics</a>
     <a class="console-tab{{ ' active' if _ep == 'live_logs_page' else '' }}" href="{{ url_for('live_logs_page') }}"{% if _ep == 'live_logs_page' %} aria-current="page"{% endif %}>Live logs</a>

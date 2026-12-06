@@ -40,12 +40,17 @@ class Qwen4Tokenizer:
         self.token_types: list[int] = data.get("token_type", [])
         self.encoder: dict[str, int] = {tok: i for i, tok in enumerate(self.tokens)}
         self.decoder: list[str] = self.tokens
-        self.eos_token_id: int = int(data.get("eos_token_id", 248046))
-        self.pad_token_id: int = int(data.get("pad_token_id", 248044))
-        self.im_start_id: int = self.encoder.get("<|im_start|>", 248045)
-        self.im_end_id: int = self.encoder.get("<|im_end|>", 248046)
-        self.eot_id: int = self.encoder.get("<|endoftext|>", 248044)
-        self.stop_token_ids: set[int] = {self.eos_token_id, self.im_end_id, self.eot_id}
+        self.eos_token_id: int = int(data["eos_token_id"]) if data.get("eos_token_id") is not None else 248046
+        self.bos_token_id: int | None = int(data["bos_token_id"]) if data.get("bos_token_id") is not None else None
+        self.pad_token_id: int = int(data["pad_token_id"]) if data.get("pad_token_id") is not None else self.eos_token_id
+        self.im_start_id: int | None = self.encoder.get("<|im_start|>")
+        self.im_end_id: int | None = self.encoder.get("<|im_end|>")
+        self.eot_id: int | None = self.encoder.get("<|endoftext|>")
+        self.stop_token_ids: set[int] = {self.eos_token_id}
+        for stop_tok in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "</s>"):
+            sid = self.encoder.get(stop_tok)
+            if sid is not None:
+                self.stop_token_ids.add(sid)
 
         self.bpe_ranks: dict[tuple[str, str], int] = {}
         for rank, merge in enumerate(data.get("merges", [])):
@@ -159,29 +164,60 @@ class Qwen4Tokenizer:
         return "".join(parts)
 
     def format_chat(self, messages: list[dict[str, Any]], *, enable_thinking: bool = False) -> list[int]:
-        """Render OpenAI messages using Qwen4's `<|im_start|>role\\n...<|im_end|>\\n` chat format."""
-        ids: list[int] = []
-        for msg in messages:
-            role = str(msg.get("role") or "user").strip()
+        """Render OpenAI messages using the model's native chat markers (ChatML/Qwen, Llama-3, Gemma, or generic)."""
+        def _content(msg: dict[str, Any]) -> str:
             raw_content = msg.get("content")
             if isinstance(raw_content, list):
-                content = "".join(
+                return "".join(
                     str(item.get("text", "")) if isinstance(item, dict) else str(item)
                     for item in raw_content
                 )
-            else:
-                content = str(raw_content or "")
-            ids.append(self.im_start_id)
-            ids.extend(self.encode(f"{role}\n", allow_special=False))
-            ids.extend(self.encode(content, allow_special=False))
-            ids.append(self.im_end_id)
-            ids.extend(self.encode("\n", allow_special=False))
+            return str(raw_content or "")
 
-        # Assistant generation prompt
-        ids.append(self.im_start_id)
-        ids.extend(self.encode("assistant\n", allow_special=False))
-        if enable_thinking:
-            ids.extend(self.encode("<think>\n", allow_special=True))
-        else:
-            ids.extend(self.encode("<think></think>", allow_special=True))
+        if self.im_start_id is not None and self.im_end_id is not None:
+            ids: list[int] = []
+            for msg in messages:
+                role = str(msg.get("role") or "user").strip()
+                ids.append(self.im_start_id)
+                ids.extend(self.encode(f"{role}\n", allow_special=False))
+                ids.extend(self.encode(_content(msg), allow_special=False))
+                ids.append(self.im_end_id)
+                ids.extend(self.encode("\n", allow_special=False))
+            ids.append(self.im_start_id)
+            ids.extend(self.encode("assistant\n", allow_special=False))
+            if "<think>" in self.encoder and "</think>" in self.encoder:
+                if enable_thinking:
+                    ids.extend(self.encode("<think>\n", allow_special=True))
+                else:
+                    ids.extend(self.encode("<think>\n\n</think>\n\n", allow_special=True))
+            return ids
+
+        if "<|start_header_id|>" in self.encoder and "<|eot_id|>" in self.encoder:
+            ids = [self.bos_token_id] if self.bos_token_id is not None else []
+            sh = self.encoder["<|start_header_id|>"]
+            eh = self.encoder["<|end_header_id|>"]
+            eot = self.encoder["<|eot_id|>"]
+            for msg in messages:
+                role = str(msg.get("role") or "user").strip()
+                ids.extend([sh, *self.encode(role, allow_special=False), eh])
+                ids.extend(self.encode("\n\n" + _content(msg), allow_special=False))
+                ids.append(eot)
+            ids.extend([sh, *self.encode("assistant", allow_special=False), eh, *self.encode("\n\n", allow_special=False)])
+            return ids
+
+        if "<start_of_turn>" in self.encoder and "<end_of_turn>" in self.encoder:
+            ids = [self.bos_token_id] if self.bos_token_id is not None else []
+            st = self.encoder["<start_of_turn>"]
+            et = self.encoder["<end_of_turn>"]
+            for msg in messages:
+                role = "model" if str(msg.get("role") or "").strip() == "assistant" else "user"
+                ids.extend([st, *self.encode(f"{role}\n{_content(msg)}", allow_special=False), et, *self.encode("\n", allow_special=False)])
+            ids.extend([st, *self.encode("model\n", allow_special=False)])
+            return ids
+
+        ids = [self.bos_token_id] if self.bos_token_id is not None else []
+        for msg in messages:
+            role = str(msg.get("role") or "user").strip()
+            ids.extend(self.encode(f"{role}: {_content(msg)}\n\n", allow_special=False))
+        ids.extend(self.encode("assistant: ", allow_special=False))
         return ids

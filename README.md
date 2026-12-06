@@ -11,7 +11,7 @@
 | Area | Capabilities |
 |---|---|
 | Chat | Streaming, saved conversations, remembered model selection, attachments, Markdown, inline charts, and HTML previews |
-| Model management | Device-aware OS/hardware compatibility checks, universal Hugging Face search (including encrypted Hugging Face credentials for gated/private repos), automatic tool-calling detection, multi-part GGUF downloads with aggregate progress, consistent `<short model name> - <backend>` labels, model upload, load/unload, and per-model context and reasoning preferences |
+| Model management | Device-aware OS/hardware compatibility checks, universal Hugging Face search (including encrypted Hugging Face credentials for gated/private repos), automatic tool-calling detection, multi-part GGUF downloads with aggregate progress, consistent `<short model name> - <backend>` labels, model upload, load/unload with Settings-enforced context windows, max/loaded context labels, per-model reasoning preferences, and **Tools → Hearth-NPU Converter** for converting local GGUF models to AMD XDNA2 Q4NX format |
 | Model evaluation | 4,600+ strictly unique, zero-clone executable model evaluations across 23 domains (compatibility, coding workflows, instruction formatting, reasoning, multi-language coding & 2,300 program solutions covering SQL and data read/write across Python, Java, Node.js, JavaScript, Groovy, C, C++, Embedded, .NET/C#, Ruby, and SQL, extraction & grounding, tool calling, safety/injection defense, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, multimodal image recognition & vision, software testing & QA, agentic workflows, and decision making), paginated & searchable test scenario catalog seeded via first-time SQL, pause/resume from interrupted or stopped runs, saved reports, and AI-assisted custom scenarios |
 | Coding agents | OpenCode tasks, live progress, workspace checkpoints, verification commands, schedules, and reusable skills |
 | Research and memory | AI-direct online research and DuckDuckGo-backed Playwright browser retrieval across chat and voice calls, searchable browse history, and cross-chat recall using local embeddings |
@@ -46,7 +46,7 @@ runtime or optional hosted provider.
 | [vLLM](https://github.com/vllm-project/vllm) | Local model serving | Connect Hearth to a configured vLLM OpenAI-compatible endpoint |
 | [KoboldCPP](https://github.com/LostRuins/koboldcpp) | Local GGUF chat models | CPU or GPU execution supported by the installed build |
 | [FastFlowLM](https://github.com/ROCm/FastFlowLM) | Ryzen AI NPU chat models | Runs as a separate host service |
-| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models | Source in `hearth-npu/`; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
+| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models (`qwen4exp`, `qwen35`, `dense_transformer`) | Source in `hearth-npu/`; discovers `~/.local/share/hearth-npu/models` and `~/.config/flm/models`; includes **Tools → Hearth-NPU Converter** for local GGUFs; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
 | q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend; see the setup guide |
 | [opencode.ai](https://opencode.ai) | Optional hosted chat and coding models | Account and plan access are managed by the provider |
 

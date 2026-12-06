@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="csrf-token" content="{{ csrf_token }}" />
+  <script src="{{ asset('csrf.js') }}"></script>
+  <title>Tools — Hearth</title>
+  <link rel="stylesheet" href="{{ asset('style.css') }}" />
+</head>
+<body class="models-page tools-page">
+  <div class="app">
+    <main class="chat">
+      <header class="chat-header">
+        {% include '_main_nav.html' %}
+        {% include '_system_stats.html' %}
+        <div class="chat-header-actions" style="margin-left:auto;">
+          <button id="tools-refresh" class="panel-btn" type="button">Refresh</button>
+          <span class="hint">{{ username }}</span>
+          <form method="post" action="{{ url_for('logout') }}" class="logout-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <button type="submit" class="logout-button hint">Sign out</button>
+          </form>
+        </div>
+      </header>
+
+      <div class="console-body">
+        <div class="console-head">
+          <h1>Tools</h1>
+          <p class="hint">
+            Local model utilities and hardware converters. Converted Hearth-NPU models are saved into your home models folder and appear automatically on the <a href="{{ url_for('models_page') }}">Models page</a>.
+          </p>
+        </div>
+
+        <nav class="model-view-tabs" role="tablist" aria-label="Hearth tools">
+          <button type="button" class="model-view-tab active" role="tab" id="tool-tab-hearth-npu-converter"
+                  aria-selected="true" aria-controls="tool-panel-hearth-npu-converter"
+                  data-tool-tab="hearth-npu-converter">
+            Hearth-NPU Converter
+          </button>
+        </nav>
+
+        <div id="tool-panel-hearth-npu-converter" role="tabpanel" aria-labelledby="tool-tab-hearth-npu-converter" data-tool-panel="hearth-npu-converter">
+          <section class="console-card span-all" aria-labelledby="hearth-npu-convert-heading">
+            <h2 id="hearth-npu-convert-heading">Hearth-NPU Converter (GGUF &rarr; XDNA2 Q4NX)</h2>
+            <p class="hint">
+              Select any downloaded GGUF model from your local model folders and convert it into Hearth-NPU Q4NX format
+              (<code class="inline-code">model.q4nx</code>, <code class="inline-code">config.json</code>, <code class="inline-code">tokenizer.json</code>).
+              Converted models live in your home directory just like LM Studio, llama.cpp, and FastFlowLM models.
+            </p>
+            <form id="npu-convert-form" class="download-form">
+              <div class="download-row" style="flex-wrap:wrap;gap:8px;align-items:center;">
+                <select id="npu-convert-source" class="panel-input" aria-label="Downloaded GGUF model to convert" style="flex:2 1 300px;" required>
+                  <option value="">Scanning downloaded GGUF models…</option>
+                </select>
+                <input id="npu-convert-name" class="panel-input" type="text" aria-label="Output model folder name" placeholder="Output model folder name" style="flex:1 1 220px;" required />
+                <select id="npu-convert-dir" class="panel-input" aria-label="Destination models folder" style="flex:1 1 250px;"></select>
+                <label class="hint" style="display:inline-flex;align-items:center;gap:4px;white-space:nowrap;">
+                  <input id="npu-convert-overwrite" type="checkbox" /> Overwrite
+                </label>
+                <button id="npu-convert-btn" class="panel-btn" type="submit" disabled>Convert to Hearth-NPU</button>
+                <button id="npu-convert-cancel" class="panel-btn secondary" type="button" hidden>Cancel</button>
+              </div>
+            </form>
+            <div id="npu-convert-hint" class="hint" style="margin-top:8px;"></div>
+            <div id="npu-convert-status" class="hint" role="status" aria-live="polite" style="margin-top:6px;"></div>
+            <div id="npu-convert-progress" class="progress-bar-track hidden" style="margin-top:8px;"><div class="progress-bar-fill"></div></div>
+          </section>
+
+          <section class="console-card span-all" style="margin-top:16px;" aria-labelledby="npu-candidates-heading">
+            <h2 id="npu-candidates-heading">Downloaded GGUF models on this host</h2>
+            <p class="hint">Click <strong>Select</strong> on any supported GGUF to populate the converter above. Multi-shard GGUFs are grouped automatically.</p>
+            <div class="model-test-results" role="region" aria-label="Downloaded GGUF models" tabindex="0">
+              <table id="npu-candidates-table" aria-label="Downloaded GGUF models">
+                <thead>
+                  <tr>
+                    <th scope="col">Model</th>
+                    <th scope="col">Architecture</th>
+                    <th scope="col">Size</th>
+                    <th scope="col">Max context</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="npu-candidates-body">
+                  <tr><td colspan="6" class="hint">Scanning downloaded GGUF models…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast" class="users-toast" style="display:none;"></div>
+  {% if is_admin %}<script src="{{ asset('system_stats.js') }}"></script>{% endif %}
+  <script src="{{ asset('tools.js') }}"></script>
+</body>
+</html>

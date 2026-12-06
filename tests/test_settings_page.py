@@ -85,7 +85,7 @@ class SettingsPageOrganizationTests(unittest.TestCase):
             self.assertTrue(dom.section_panels[other], f"panel {other} should start hidden")
 
         expected_backends = [
-            "lmstudio", "lemonade", "fastflowlm", "q38rocm",
+            "lmstudio", "lemonade", "fastflowlm", "hearth_npu", "q38rocm",
             "llamacpp", "kobold", "vllm", "opencode", "huggingface",
         ]
         self.assertEqual(dom.backend_tabs, expected_backends)

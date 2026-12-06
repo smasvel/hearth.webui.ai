@@ -12,21 +12,28 @@ import uuid
 from flask import Flask, Response, jsonify, request, stream_with_context
 
 from hearth_npu import __version__
+from hearth_npu.generic_engine import GenericNpuEngine
 from hearth_npu.qwen4_engine import Qwen4AutoregressiveEngine
 from hearth_npu.qwen4_layer import run_qwen4_layer_step, verify_qwen4_moe_block
 from hearth_npu.runtime import NpuGemmEngine, discover_q4nx_models
+
+SUPPORTED_ARCHITECTURES = frozenset({"qwen4exp", "qwen35", "dense_transformer"})
 
 
 def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask:
     app = Flask("hearth-npu")
     npu = engine or NpuGemmEngine()
-    qwen4_runners: dict[str, Qwen4AutoregressiveEngine] = {}
+    qwen4_runners: dict[str, Qwen4AutoregressiveEngine | GenericNpuEngine] = {}
 
-    def _get_qwen4_runner(model_entry: dict) -> Qwen4AutoregressiveEngine:
+    def _get_runner(model_entry: dict) -> Qwen4AutoregressiveEngine | GenericNpuEngine:
         mid = model_entry["id"]
         runner = qwen4_runners.get(mid)
         if runner is None:
-            runner = Qwen4AutoregressiveEngine(npu, model_dir=Path(model_entry["path"]))
+            arch = model_entry.get("architecture")
+            if arch == "qwen4exp":
+                runner = Qwen4AutoregressiveEngine(npu, model_dir=Path(model_entry["path"]))
+            else:
+                runner = GenericNpuEngine(npu, model_dir=Path(model_entry["path"]))
             qwen4_runners[mid] = runner
         return runner
 
@@ -199,7 +206,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                 "error": {"message": f"Unknown model '{model_id}'. Available: {sorted(models.keys())}"},
             }), 404
         entry = models[model_id]
-        if entry.get("architecture") != "qwen4exp":
+        if entry.get("architecture") not in SUPPORTED_ARCHITECTURES:
             return jsonify({
                 "ok": False,
                 "error": {"message": f"Architecture '{entry.get('architecture')}' is not supported for loading."},
@@ -221,11 +228,11 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         for other_id, other_runner in list(qwen4_runners.items()):
             if other_id != model_id and other_runner.is_loaded:
                 other_runner.close()
-        runner = _get_qwen4_runner(entry)
+        runner = _get_runner(entry)
         if not runner.is_ready:
             return jsonify({
                 "ok": False,
-                "error": {"message": f"Model '{model_id}' is missing model.q4nx or qwen4_tokenizer.json."},
+                "error": {"message": f"Model '{model_id}' is missing model.q4nx, config.json, or tokenizer.json."},
             }), 503
         try:
             info = runner.load(context_length=ctx_int)
@@ -270,12 +277,12 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
             }), 404
 
         entry = models[model_id]
-        if entry.get("architecture") != "qwen4exp":
+        if entry.get("architecture") not in SUPPORTED_ARCHITECTURES:
             return jsonify({
                 "error": {
                     "message": (
                         f"Model '{model_id}' uses architecture '{entry.get('architecture')}'; "
-                        "Hearth-NPU currently implements full 40-layer autoregressive inference for `qwen4exp`."
+                        f"Hearth-NPU currently supports {sorted(SUPPORTED_ARCHITECTURES)}."
                     ),
                     "type": "not_implemented_error",
                 }
@@ -299,11 +306,11 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         enable_thinking = bool(body.get("enable_thinking", False))
         stream = bool(body.get("stream", False))
 
-        runner = _get_qwen4_runner(entry)
+        runner = _get_runner(entry)
         if not runner.is_ready:
             return jsonify({
                 "error": {
-                    "message": f"Model '{model_id}' is missing model.q4nx or qwen4_tokenizer.json in {entry['path']}",
+                    "message": f"Model '{model_id}' is missing model.q4nx, config.json, or tokenizer.json in {entry['path']}",
                     "type": "server_error",
                 }
             }), 503
