@@ -1,13 +1,13 @@
-# User service template: adjust the checkout path before installing.
+# User service template: rendered from the relative checkout directory by Hearth installers.
 [Unit]
 Description=LM Studio tool-calling compatibility shim
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/ai-webui
-Environment=PYTHONPATH=%h/ai-webui
-ExecStart=%h/ai-webui/.venv/bin/python -m hearth.backends.lmstudio_tool_shim
+WorkingDirectory=HEARTH_PROJECT_DIR
+Environment=PYTHONPATH=HEARTH_PROJECT_DIR
+ExecStart=HEARTH_PROJECT_DIR/.venv/bin/python -m hearth.backends.lmstudio_tool_shim
 Restart=on-failure
 RestartSec=2
 

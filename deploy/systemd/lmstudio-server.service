@@ -1,3 +1,4 @@
+# User service template: installed with relative checkout paths via deploy/install-lmstudio-server.sh.
 [Unit]
 Description=LM Studio continuous API server
 # lmstudio.service is the existing (optional, user-installed) LM Studio headless
@@ -9,7 +10,7 @@ After=network-online.target
 Type=oneshot
 # The helper runs `lms server start --port 1234` and does nothing when the API is
 # already reachable, so this is safe on every login/start/restart.
-ExecStart=/bin/bash %h/hearth/ai-webui/deploy/ensure-lmstudio-server.sh
+ExecStart=/bin/bash HEARTH_PROJECT_DIR/deploy/ensure-lmstudio-server.sh
 Restart=on-failure
 RestartSec=3
 TimeoutStartSec=120

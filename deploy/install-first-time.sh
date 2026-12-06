@@ -114,12 +114,15 @@ if [[ $install_service -eq 1 && -d /run/systemd/system ]]; then
   if [[ ! -f "$HOME/.config/systemd/user/llamacpp.service" && -f "$project_dir/deploy/systemd/llamacpp.service" ]]; then
     cp "$project_dir/deploy/systemd/llamacpp.service" "$HOME/.config/systemd/user/llamacpp.service"
   fi
+  escaped_project_dir="${project_dir//%/%%}"
   if [[ -f "$project_dir/deploy/systemd/llamacpp-shim.service" ]]; then
-    sed "s|%h/ai-webui|$project_dir|g" "$project_dir/deploy/systemd/llamacpp-shim.service" \
+    sed "s|HEARTH_PROJECT_DIR|$escaped_project_dir|g; s|%h/ai-webui|$escaped_project_dir|g" \
+      "$project_dir/deploy/systemd/llamacpp-shim.service" \
       > "$HOME/.config/systemd/user/llamacpp-shim.service"
   fi
   if [[ -f "$project_dir/deploy/systemd/hearth-npu-shim.service" ]]; then
-    sed "s|%h/ai-webui|$project_dir|g" "$project_dir/deploy/systemd/hearth-npu-shim.service" \
+    sed "s|HEARTH_PROJECT_DIR|$escaped_project_dir|g; s|%h/ai-webui|$escaped_project_dir|g" \
+      "$project_dir/deploy/systemd/hearth-npu-shim.service" \
       > "$HOME/.config/systemd/user/hearth-npu-shim.service"
   fi
   systemctl --user daemon-reload

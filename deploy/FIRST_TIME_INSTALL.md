@@ -2,8 +2,11 @@
 
 Before pushing from a new clone, run `bash tools/install_push_checks.sh` once. This
 installs a hard pre-push hook that rejects credentials, tokens, private keys, private
-IPs, Tailnet DNS names, and test/demo password literals — even fixture-style values.
-Fixture passwords belong only in the git-ignored local `test-user` mapping file.
+IPs, Tailnet DNS names, hardcoded user/checkout paths, and test/demo password literals —
+even fixture-style values. Always resolve repository paths relative to the checkout
+directory and user-home paths dynamically (never hardcode `/home/<user>/...` or fixed
+install paths). Fixture passwords belong only in the git-ignored local `test-user`
+mapping file.
 
 ## Features
 
@@ -977,7 +980,7 @@ automatically with the current checkout path; run manually if setting up llama.c
 ```bash
 mkdir -p ~/.config/systemd/user ~/.config/llamacpp
 cp deploy/systemd/llamacpp.service ~/.config/systemd/user/
-sed "s|%h/ai-webui|$(pwd)|g" deploy/systemd/llamacpp-shim.service > ~/.config/systemd/user/llamacpp-shim.service
+sed "s|HEARTH_PROJECT_DIR|$(pwd)|g" deploy/systemd/llamacpp-shim.service > ~/.config/systemd/user/llamacpp-shim.service
 systemctl --user daemon-reload
 systemctl --user enable --now llamacpp-shim.service
 ```
@@ -1044,15 +1047,13 @@ cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cpp -j"$(nproc)"
 ```
 
-Customize `YOUR_USER` and `/path/to/hearth-npu` in `hearth-npu/deploy/hearth-npu.service`,
-install it as a system unit (required for `LimitMEMLOCK=infinity`, because `amdxdna`
-allocates a 64 MiB `MAP_LOCKED` buffer when opening `/dev/accel/accel0`), and verify:
+Install and enable `/etc/systemd/system/hearth-npu.service` using the bundled helper
+script (which resolves `HEARTH_NPU_DIR`, `HEARTH_HOME`, and `HEARTH_USER` relative to
+your checkout automatically and sets `LimitMEMLOCK=infinity`, required because `amdxdna`
+allocates a 64 MiB `MAP_LOCKED` buffer when opening `/dev/accel/accel0`), then verify:
 
 ```bash
-sed -e "s|YOUR_USER|$(id -un)|g" -e "s|/path/to/hearth-npu|$(pwd)|g" \
-  deploy/hearth-npu.service | sudo tee /etc/systemd/system/hearth-npu.service >/dev/null
-sudo systemctl daemon-reload
-sudo systemctl enable --now hearth-npu.service
+sudo bash deploy/install-service.sh
 curl -s http://127.0.0.1:52630/v1/npu/status
 curl -s http://127.0.0.1:52630/v1/models
 ```
@@ -1060,11 +1061,12 @@ curl -s http://127.0.0.1:52630/v1/models
 #### 3. Metrics/live-logs shim and Caddy gateway (`:13310` and `:8450`)
 
 `deploy/install-first-time.sh` installs and enables `hearth-npu-shim.service` and creates
-`~/.local/share/hearth-npu/models` automatically. To install or refresh the shim manually:
+`~/.local/share/hearth-npu/models` automatically. To install or refresh the shim manually
+from the Hearth repository root:
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.local/share/hearth-npu/models
-sed "s|%h/ai-webui|$(pwd)|g" deploy/systemd/hearth-npu-shim.service > ~/.config/systemd/user/hearth-npu-shim.service
+sed "s|HEARTH_PROJECT_DIR|$(pwd)|g" deploy/systemd/hearth-npu-shim.service > ~/.config/systemd/user/hearth-npu-shim.service
 systemctl --user daemon-reload
 systemctl --user enable --now hearth-npu-shim.service
 ```

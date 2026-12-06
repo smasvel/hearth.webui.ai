@@ -25,7 +25,13 @@ PATTERNS = {
     'tailnet-name': re.compile(rb'(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net\b'),
     'private-hostname': re.compile(rb'(?i)https?://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|lan|internal)\b'),
     'private-ip': re.compile(rb'\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.(?:\d{1,3}\.)\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.(?:\d{1,3}\.)\d{1,3})\b'),
+    'hardcoded-user-path': re.compile(rb'(?:/home/[A-Za-z0-9._-]+/|/Users/[A-Za-z0-9._-]+/|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+\\+)'),
 }
+# Non-personal container/fixture/placeholder accounts allowed in hardcoded-user-path checks.
+ALLOWED_USER_PATH = re.compile(
+    rb'(?i)(?:/home/(?:node|tester|pi|user|ubuntu|hearth|your_[a-z_]+)/|'
+    rb'/Users/(?:user|your_[a-z_]+)/|[A-Za-z]:\\+Users\\+(?:user|your_[a-z_]+)\\+)'
+)
 # Only structural placeholders are allowed. Words like "test", "fake", or
 # "example" must NOT turn a real-looking credential literal into a permitted push.
 PLACEHOLDER = re.compile(rb'(?i)(?:%s|machine\.example\.ts\.net|hostname\.ts\.net|example\.local|\.invalid|homeassistant\.local|localhost|127\.0\.0\.1|0\.0\.0\.0|\$\{|\{[a-z_]+\}|<[^>]+>)')
@@ -84,10 +90,12 @@ def scan_content(data: bytes, path: str) -> list[str]:
                     digest = hashlib.sha256(match.group(0)).hexdigest()
                     if digest in FIXTURE_IP_HASHES[path]:
                         continue
+                if label == 'hardcoded-user-path' and ALLOWED_USER_PATH.search(match.group(0)):
+                    continue
                 # For assignments, inspect only the captured value. A variable
                 # named example_api_key must not exempt a real credential.
                 candidate = match.group(1) if label in {'credential-assignment', 'credential-env'} else match.group(0)
-                if label in {'provider-token', 'private-key', 'bearer-token', 'private-ip'} or not PLACEHOLDER.search(candidate):
+                if label in {'provider-token', 'private-key', 'bearer-token', 'private-ip', 'hardcoded-user-path'} or not PLACEHOLDER.search(candidate):
                     findings.append(f'{path}:{number}: {label}')
     return findings
 

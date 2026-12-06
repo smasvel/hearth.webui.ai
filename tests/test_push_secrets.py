@@ -35,6 +35,24 @@ class PushSecretCheckTests(unittest.TestCase):
     def test_sensitive_filename_in_tests_is_not_exempt(self):
         self.assertTrue(scanner.SENSITIVE_NAME.search('tests/production-credentials'))
 
+    def test_hardcoded_user_paths_are_rejected_while_container_and_placeholder_paths_pass(self):
+        self.assertEqual(
+            scanner.scan_content(b'WORKDIR = "/home/' + b'alice/project"\n', 'app.py'),
+            ['app.py:1: hardcoded-user-path'],
+        )
+        self.assertEqual(
+            scanner.scan_content(b'MODEL = "/Users/' + b'alice/models"\n', 'app.py'),
+            ['app.py:1: hardcoded-user-path'],
+        )
+        self.assertEqual(
+            scanner.scan_content(b'WIN = "C:\\\\Users\\\\' + b'alice\\\\hearth"\n', 'app.py'),
+            ['app.py:1: hardcoded-user-path'],
+        )
+        self.assertEqual(
+            scanner.scan_content(b'CONTAINER = "/home/node/agents/project"\nDOC = "/home/YOUR_USERNAME/ca.crt"\n', 'app.py'),
+            [],
+        )
+
     def test_refs_from_push_reads_local_remote_sha_pairs_and_ignores_deletions(self):
         stdin = StringIO(
             f'origin {"a" * 40} refs/heads/topic {"b" * 40}\n'

@@ -57,11 +57,9 @@ The Linux `amdxdna` driver allocates a 64 MiB `MAP_LOCKED` buffer when opening `
    # Open a new login shell, then run:
    ./build/cpp/hearth_npu_bench build/kernels/aie.xclbin build/kernels/insts_main_sequence.bin 16 5
    ```
-2. **Or run via systemd (with `LimitMEMLOCK=infinity`):**
+2. **Or run via systemd (with `LimitMEMLOCK=infinity`, resolving paths relative to this checkout):**
    ```bash
-   sudo cp deploy/hearth-npu.service /etc/systemd/system/hearth-npu.service
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now hearth-npu.service
+   sudo bash deploy/install-service.sh
    curl -s http://127.0.0.1:52630/v1/npu/status
    curl -sS -N -X POST http://127.0.0.1:52630/v1/chat/completions \
      -H "Content-Type: application/json" \

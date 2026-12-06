@@ -1,18 +1,19 @@
+# Template: install with `sudo bash deploy/install-service.sh` to resolve paths relative to this checkout.
 [Unit]
 Description=Hearth-NPU custom AMD XDNA2 (AIE2P) inference backend
 After=network.target
 
 [Service]
 Type=simple
-User=YOUR_USER
+User=HEARTH_USER
 SupplementaryGroups=render
-WorkingDirectory=/path/to/hearth-npu
-Environment=HOME=/home/YOUR_USER
+WorkingDirectory=HEARTH_NPU_DIR
+Environment=HOME=HEARTH_HOME
 Environment=HEARTH_NPU_HOST=127.0.0.1
 Environment=HEARTH_NPU_PORT=52630
 # Required by the Linux amdxdna driver (allocates a 64 MiB MAP_LOCKED device buffer on open)
 LimitMEMLOCK=infinity
-ExecStart=/path/to/hearth-npu/.venv/bin/python -m hearth_npu.server
+ExecStart=HEARTH_NPU_DIR/.venv/bin/python -m hearth_npu.server
 Restart=on-failure
 RestartSec=5
 
