@@ -85,6 +85,7 @@ successful local measurements.
 | llama.cpp | `Qwen4-35B-A3B-Q4_K_M` | 7.87 | 20 |
 | LM Studio | `mimo-v2.6-distill-qwen-9b` | 7.11 | 200 |
 | LM Studio | `qwen3.8-2b-distill` | 29.70 | 479 |
+| LM Studio | `qwen4-35b-a3b` | 8.50 | 1,011 |
 | q38rocm | `Qwen3.8-27B-Q3_K_M` | 2.80 | 538 |
 
 #### Qwen4-35B-A3B-Q4_K_M token metrics (`llama.cpp`)
@@ -96,6 +97,16 @@ Recorded on **December 5, 2026** through `llama-server` (`--parallel 1`, 65,536-
 | Hearth Chat | 3 | 7.70 | 7.00 | 7.20 | 2,316 / 1,326 | 1,005 / 576 |
 | OpenCode | 17 | 7.87 | 7.33 | 5.99 | 797,115 / 59,675 | 18,870 / 3,489 |
 | **Combined** | **20** | **7.87** | **7.30** | **6.17** | **799,431 / 59,675** | **19,875 / 3,489** |
+
+#### qwen4-35b-a3b token metrics (`LM Studio`)
+
+Recorded on **December 5, 2026** through LM Studio (65,536-token context window) across 1,011 deduplicated successful metered requests (`1,010,677` total tokens processed; max single turn `26,076` tokens):
+
+| Source | Samples | Peak (tokens/s) | Median (tokens/s) | Average (tokens/s) | Prompt tokens (total / max) | Completion tokens (total / max) |
+|---|---:|---:|---:|---:|---:|---:|
+| Hearth Chat | 3 | 4.70 | 3.60 | 3.37 | 9,827 / 6,181 | 573 / 420 |
+| Model tests | 1,008 | 8.50 | 7.30 | 6.70 | 848,489 / 25,995 | 151,788 / 1,024 |
+| **Combined** | **1,011** | **8.50** | **7.30** | **6.69** | **858,316 / 25,995** | **152,361 / 1,024** |
 
 ## Screenshots
 
