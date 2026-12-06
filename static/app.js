@@ -1,5 +1,5 @@
 (() => {
-  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Lemonade", llamacpp: "llama.cpp", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", fastflowlm: "FastFlowLM", q38rocm: "q38rocm", wan22: "Wan 2.2" };
+  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Lemonade", llamacpp: "llama.cpp", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", fastflowlm: "FastFlowLM", hearth_npu: "Hearth-NPU", q38rocm: "q38rocm", wan22: "Wan 2.2" };
   const modelListEl = document.getElementById("model-list");
   const modelSelectEl = document.getElementById("model-select");
   let preferredChatModel = modelSelectEl.dataset.preferredModel || "";
@@ -527,6 +527,7 @@
       { key: "vllm", label: "vLLM" },
       { key: "kobold", label: "KoboldCPP" },
       { key: "fastflowlm", label: "FastFlowLM (NPU)" },
+      { key: "hearth_npu", label: "Hearth-NPU (XDNA2)" },
     ];
     for (const group of groups) {
       const groupModels = models.filter((m) => m.backend === group.key);
@@ -557,7 +558,7 @@
     const previous = preferredChatModel || modelSelectEl.value;
     modelSelectEl.innerHTML = "";
     if (preferredChatModel && !loaded.some((m) => m.id === preferredChatModel)) {
-      const shortPreferred = String(preferredChatModel).replace(/^(?:llamacpp|koboldcpp|flm|opencode)\//i, "").split("/").pop();
+      const shortPreferred = String(preferredChatModel).replace(/^(?:llamacpp|koboldcpp|flm|hearth-npu|opencode)\//i, "").split("/").pop();
       const unavailable = new Option(`${shortPreferred || preferredChatModel} · unavailable`, "", true, true);
       unavailable.disabled = true;
       unavailable.title = preferredChatModel;

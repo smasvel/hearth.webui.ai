@@ -31,6 +31,7 @@ from hearth.backends import lemonade_client as lemonade
 from hearth.backends import vllm_client as vllm
 from hearth.backends import kobold_client as kobold
 from hearth.backends import fastflowlm_client as fastflowlm
+from hearth.backends import hearth_npu_client as hearth_npu
 from hearth.backends import llamacpp_client as llamacpp
 from hearth.backends import opencode_client as zen
 from hearth.storage import settings_store
@@ -44,7 +45,7 @@ CADDY_ADMIN = "http://localhost:2019"
 CERT_FILENAME = "hearth-ca.crt"
 
 # Sensible fallbacks if a source is briefly unreachable, so the help still renders.
-_DEFAULT_PORTS = {"lmstudio": 8443, "lemonade": 8444, "vllm": 8445, "kobold": 8446, "fastflowlm": 8447, "llamacpp": 8448}
+_DEFAULT_PORTS = {"lmstudio": 8443, "lemonade": 8444, "vllm": 8445, "kobold": 8446, "fastflowlm": 8447, "llamacpp": 8448, "hearth_npu": 8450}
 _UPSTREAM_BACKEND = {
     "1234": "lmstudio",
     "13307": "lmstudio",
@@ -58,18 +59,19 @@ _UPSTREAM_BACKEND = {
     # now proxies to instead so LAN clients get real tool_calls (see that module's docstring) —
     # either upstream port means "this Caddy block is the fastflowlm one."
     "52625": "fastflowlm", "52626": "fastflowlm",
+    "52630": "hearth_npu", "13310": "hearth_npu",
 }
-_LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", "kobold": "KoboldCPP", "fastflowlm": "FastFlowLM", "llamacpp": "llama.cpp"}
+_LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", "kobold": "KoboldCPP", "fastflowlm": "FastFlowLM", "llamacpp": "llama.cpp", "hearth_npu": "Hearth-NPU"}
 # FastFlowLM matches flm.service and stays below the NPU kernel limit, including
 # runtime padding. Lemonade uses its own context configuration.
-_CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192, "llamacpp": 16384}
-_OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096, "llamacpp": 4096}
+_CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192, "llamacpp": 16384, "hearth_npu": 32768}
+_OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096, "llamacpp": 4096, "hearth_npu": 4096}
 # OpenCode waits 5 minutes for response headers by default. A cold local load (evict +
 # load of a large model) can outlast that, surfacing as "Timed out waiting for response
 # headers" while the backend is still working. Match the shim's own 900s upstream budget
 # so a slow-but-progressing load is not cut off. Remote Console traffic keeps the default.
 _LOCAL_HEADER_TIMEOUT_MS = 900000
-_BACKENDS = ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp")
+_BACKENDS = ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu")
 _NON_CHAT = ("embedding", "embeddings", "transcription", "tts", "image", "video")
 
 def compaction_for_window(window: int) -> dict:
@@ -404,7 +406,7 @@ def _all_models() -> list[dict]:
     # Broad excepts on purpose: this feeds a page render, so a backend being down (or a
     # client raising something unexpected) must degrade to "that backend's models are
     # absent", never a 500 on the whole page.
-    for client, name in ((lms, "lmstudio"), (lemonade, "lemonade"), (vllm, "vllm"), (kobold, "kobold"), (fastflowlm, "fastflowlm"), (llamacpp, "llamacpp"), (zen, "opencode")):
+    for client, name in ((lms, "lmstudio"), (lemonade, "lemonade"), (vllm, "vllm"), (kobold, "kobold"), (fastflowlm, "fastflowlm"), (hearth_npu, "hearth_npu"), (llamacpp, "llamacpp"), (zen, "opencode")):
         try:
             for m in client.list_models():
 
@@ -446,12 +448,12 @@ def _pick_default(chat_by_be: dict, loaded_by_be: dict, override: str | None = N
         candidates = [_single_model_id(m) for m in chat_by_be.get(be, [])]
         if clean_override in candidates:
             return f"{be}/{clean_override}"
-    for be in ("lemonade", "vllm", "kobold", "fastflowlm", "lmstudio", "llamacpp"):
+    for be in ("hearth_npu", "lemonade", "vllm", "kobold", "fastflowlm", "lmstudio", "llamacpp"):
         if loaded_by_be.get(be):
             return f"{be}/{_single_model_id(loaded_by_be[be][0])}"
     if "qwen3.6-moe-35b-a3b" in chat_by_be.get("lemonade", []):
         return "lemonade/qwen3.6-moe-35b-a3b"
-    for be in ("lemonade", "vllm", "kobold", "fastflowlm", "lmstudio", "llamacpp"):
+    for be in ("hearth_npu", "lemonade", "vllm", "kobold", "fastflowlm", "lmstudio", "llamacpp"):
         if chat_by_be.get(be):
             return f"{be}/{_single_model_id(chat_by_be[be][0])}"
     return None
@@ -490,7 +492,7 @@ def build_continue_yaml(ip, token, ports, chat_by_be, embed_models, network_labe
 
     any_chat = False
     ctx_by_model = dict(ctx_by_model or {})
-    for be in ("lemonade", "vllm", "kobold", "fastflowlm", "lmstudio"):
+    for be in ("hearth_npu", "lemonade", "vllm", "kobold", "fastflowlm", "lmstudio"):
         if be not in ports:
             continue
         for mid in chat_by_be.get(be, []):
@@ -521,7 +523,7 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
     if not context_settings["advertise_loaded"]:
         ctx_by_model = {}
     provider = {}
-    for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp"):
+    for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu"):
         models = {}
         seen_ids: set[str] = set()
         for raw_mid in chat_by_be.get(be, []):
@@ -728,7 +730,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
         be: [m["id"] for m in models
              if m.get("backend") == be and m.get("type") not in _NON_CHAT
              and m.get("loadable") is not False]
-        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp")
+        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu")
     }
     # Which chat models are already loaded, per backend — used to default a LAN tool to a
     # warm model so its first request doesn't pay the cold-load (evict+load) cost.
@@ -736,7 +738,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
         be: [m["id"] for m in models
              if m.get("backend") == be and m.get("type") not in _NON_CHAT
              and m.get("loadable") is not False and m.get("state") == "loaded"]
-        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp")
+        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu")
     }
     ctx_by_model = {}
     for m in models:

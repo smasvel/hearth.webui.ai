@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 BACKENDS = {
     "lmstudio": ("LM Studio", "http://localhost:1234", {"Windows", "Darwin", "Linux"}),
+    "llamacpp": ("llama.cpp (llama-server)", "http://127.0.0.1:5016", {"Windows", "Darwin", "Linux"}),
     "kobold": ("KoboldCPP", "http://127.0.0.1:5001", {"Windows", "Darwin", "Linux"}),
     "vllm": ("vLLM API server", "http://localhost:8000", {"Windows", "Darwin", "Linux"}),
     "lemonade": ("Lemonade Server", "http://localhost:13305", {"Linux"}),
@@ -67,9 +68,17 @@ def install(args=None):
     if sys.version_info < (3, 12):
         raise SystemExit("Hearth needs Python 3.12 or newer. Install Python, then run this installer again.")
     if not shutil.which("docker"):
-        raise SystemExit("Docker is required. Install Docker Desktop or Docker Engine, start it, and retry.")
-    _run(["docker", "info"], cwd=ROOT)
-    _run(["docker", "compose", "version"], cwd=ROOT)
+        raise SystemExit("Docker is required. Install Docker Desktop (macOS/Windows) or Docker Engine (Linux), start it, and retry.")
+    try:
+        _run(["docker", "info"], cwd=ROOT)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(
+            "Docker is installed but not running. Start Docker Desktop (macOS/Windows) or the Docker daemon (Linux), then retry."
+        ) from exc
+    try:
+        _run(["docker", "compose", "version"], cwd=ROOT)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit("Docker Compose v2 (`docker compose`) is required. Update Docker Desktop or install the Compose plugin, then retry.") from exc
 
     backend = options.backend
     backend_url = options.backend_url
@@ -141,7 +150,8 @@ def install(args=None):
             settings_store.set(f"{backend}_api_key", secret)
     print(f"\nHearth is installed and configured for {BACKENDS[backend][0]} at {backend_url}.")
     print("Download a model in Hearth before chatting. Runtimes not selected for installation must be installed separately.")
-    print("Start Hearth with deploy/start-hearth.ps1 on Windows, or bash deploy/start-hearth.sh on macOS/Linux.")
+    start_cmd = r".\deploy\start-hearth.ps1" if system == "Windows" else "bash deploy/start-hearth.sh"
+    print(f"Start Hearth with: {start_cmd}")
     print("Then open https://localhost:5443 and create the administrator account on first use.")
 
 

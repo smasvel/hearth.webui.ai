@@ -106,6 +106,7 @@
     { key: "kobold", label: "KoboldCPP" },
     { key: "q38rocm", label: "q38rocm (Qwen 3.8 27B)" },
     { key: "fastflowlm", label: "FastFlowLM (NPU)" },
+    { key: "hearth_npu", label: "Hearth-NPU (XDNA2)" },
     { key: "wan22", label: "Video generation" },
   ];
   const LABEL = Object.fromEntries(GROUPS.map((g) => [g.key, g.label]));

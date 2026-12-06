@@ -33,6 +33,7 @@ prints a warning when an unexpected listener is present.
 | 8446 | Caddy KoboldCPP gateway |
 | 8447 | Caddy FastFlowLM gateway |
 | 8448 | Caddy llama.cpp gateway |
+| 8450 | Caddy Hearth-NPU gateway |
 | 1234 | LM Studio OpenAI-compatible API |
 | 13305 | Lemonade API |
 | 13306 | Lemonade guard shim (Caddy upstream) |
@@ -44,6 +45,8 @@ prints a warning when an unexpected listener is present.
 | 13309 | llama.cpp live-logs and metrics shim (Caddy upstream) |
 | 52625 | FastFlowLM API |
 | 52626 | FastFlowLM tool shim (Caddy upstream) |
+| 52630 | Hearth-NPU AMD XDNA2 (AIE2P) OpenAI API |
+| 13310 | Hearth-NPU live-logs and metrics shim (Caddy upstream) |
 | 8008 | q38rocm llama-server |
 | 8765 | Hearth backend control broker |
 | 55432 | Hearth PostgreSQL host port |
@@ -90,16 +93,18 @@ on them aborts the engine with `SIGABRT` on shared-memory GPUs.
 
 ## Windows, macOS, and Linux release bundles
 
-Published GitHub releases include platform-labelled bundles for Windows, macOS,
-and Linux. These bundles install Hearth from source and ask which supported model
-backend endpoint to configure. Install Python 3.12+ and Docker Desktop/Engine
-before running the bundle's installer. On Windows run
-`deploy/install-release.ps1`; on macOS and Linux run
-`bash deploy/install-release.sh`. The installer prepares Hearth's Python
-environment and PostgreSQL database, then stores the selected endpoint and
-optional API key in Settings. Linux setup also builds the isolated coding-agent
-image; agent execution is Linux-only. Release bundles offer optional runtime
-installation and separate model downloads. Use `--install-backends lmstudio lemonade`
+Published GitHub releases include platform-labelled bundles for Windows (`.zip`), macOS (`.tar.gz`),
+and Linux (`.tar.gz`), and the same cross-platform installers work directly from a git checkout.
+Install Python 3.12+ and Docker Desktop/Engine before running the installer. On Windows PowerShell
+run `.\deploy\install-release.ps1` (auto-detects `py -3`, `python`, or `python3` while skipping
+Microsoft Store stubs); on macOS and Linux run `bash deploy/install-release.sh` (auto-detects
+Python 3.12+ including Homebrew `/opt/homebrew/bin/python3` and versioned `python3.12+` binaries).
+The installer prepares Hearth's Python virtual environment, starts PostgreSQL via Docker Compose,
+loads the schema and all 4,623 built-in model evaluation scenarios from SQL, generates local TLS
+certificates, and stores the selected backend endpoint (`LM Studio`, `llama.cpp`, `KoboldCPP`,
+`vLLM`, or Linux `Lemonade`/`FastFlowLM`) and optional API key in Settings. Linux setup also builds
+the isolated coding-agent image; agent execution is Linux-only. Release bundles offer optional
+runtime installation and separate model downloads. Use `--install-backends lmstudio lemonade`
 for unattended release-bundle setup or `--skip-backend-install` to preserve an existing
 or remote runtime. The Ubuntu first-time installer separately requires Lemonade and
 downloads the supported media models.
@@ -271,8 +276,9 @@ the setting is saved in Lemonade's config volume and takes effect immediately.
 Hearth retries a failed compaction in one fresh session per assignment. If compaction fails
 again, the assignment stops for review; load a larger supported context or model before continuing.
 
-After setup, start the app with `deploy/start-hearth.ps1` on Windows or
-`bash deploy/start-hearth.sh` on macOS/Linux. Open `https://localhost:5443` on the
+After setup, start the app with `.\deploy\start-hearth.ps1` on Windows or
+`bash deploy/start-hearth.sh` on macOS/Linux (both automatically start the PostgreSQL
+Compose container if stopped before launching Hearth). Open `https://localhost:5443` on the
 Hearth computer and create the administrator account on first visit. For a Mac laptop
 outside the host's Wi-Fi, connect both devices to your tailnet and open **Help → Connect
 over Tailscale → Chat**. This trusted HTTPS link appears after Tailscale Serve is configured
@@ -976,6 +982,29 @@ automatically. Older LM Studio runtimes lack this support. Optional settings: `l
 (separated by the OS path separator), and `llamacpp_base_url`. Load and unload models
 from Models; Hearth rewrites `~/.config/llamacpp/service.env` and restarts
 `llamacpp.service` on each load.
+
+### Optional Hearth-NPU backend (AMD XDNA2 / AIE2P)
+
+Hearth can serve Q4NX models (such as `Qwen4-35B-A3B-NPU2`) directly on AMD Ryzen AI XDNA2
+NPUs (`/dev/accel/accel0`) through the standalone `hearth-npu` backend on port `52630`
+(`hearth-npu.service`, running with `LimitMEMLOCK=infinity`).
+
+Install and enable the user metrics/live-logs proxy shim once:
+
+```bash
+mkdir -p ~/.config/systemd/user
+sed "s|%h/ai-webui|$(pwd)|g" deploy/systemd/hearth-npu-shim.service > ~/.config/systemd/user/hearth-npu-shim.service
+systemctl --user daemon-reload
+systemctl --user enable --now hearth-npu-shim.service
+```
+
+Add an authenticated Caddy proxy block on port `8450` (see `deploy/caddy/hearth-npu-caddy-block.txt`,
+or run `sudo bash deploy/wire-hearth-npu-caddy.sh` to add the block, validate, reload Caddy,
+and restart `hearth-npu.service`).
+`hearth-npu-shim.service` listens on `127.0.0.1:13310`, patches Caddy's live `:8450` upstream
+through the shim via Caddy's `:2019` admin API, and reports streaming token counts and timings
+into Hearth's **Live logs** and **Metrics** pages. Configure optional overrides (`hearth_npu_base_url`,
+`hearth_npu_api_key`) in **Settings → Backends → Hearth-NPU**.
 
 You can also search any public Hugging Face model from **Downloads → Search Hugging Face
 (any model)** by keyword, author, exact `owner/repo`, or Hugging Face URL, with format

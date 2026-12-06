@@ -33,8 +33,8 @@ from hearth.agents.agent_opencode import AGENT, OpenCode, SYSTEM
 from hearth.agents import agent_store
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-IMAGE_VERSION = (PROJECT_ROOT/'agent_container'/'IMAGE_VERSION').read_text().strip()
-OPENCODE_VERSION = (PROJECT_ROOT/'agent_container'/'OPENCODE_VERSION').read_text().strip()
+IMAGE_VERSION = (PROJECT_ROOT/'agent_container'/'IMAGE_VERSION').read_text(encoding='utf-8').strip()
+OPENCODE_VERSION = (PROJECT_ROOT/'agent_container'/'OPENCODE_VERSION').read_text(encoding='utf-8').strip()
 IMAGE = 'hearth-agent-opencode:'+IMAGE_VERSION
 SESSION_SEPARATOR = '::'
 SKIP_PARTS = {'.git', 'node_modules', '.venv', 'venv', '__pycache__'}

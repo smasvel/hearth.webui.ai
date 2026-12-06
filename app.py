@@ -69,6 +69,7 @@ from hearth.backends import kobold_client as kobold
 from hearth.backends import q38rocm_client as q38rocm
 from hearth.backends import llamacpp_client as llamacpp
 from hearth.backends import fastflowlm_client as fastflowlm
+from hearth.backends import hearth_npu_client as hearth_npu
 from hearth.integrations import mcp_tools_client
 from hearth.storage import memory_store
 from hearth.core import npu_request_lock
@@ -117,6 +118,7 @@ try:
         "q38rocm": lambda: q38rocm._systemctl("is-active").strip() == "active" if hasattr(q38rocm, "_systemctl") else False,
         "llama.cpp": lambda: llamacpp._systemctl("is-active").strip() == "active",
         "FastFlowLM": lambda: fastflowlm._systemctl("is-active").strip() == "active" if hasattr(fastflowlm, "_systemctl") else False,
+        "Hearth-NPU": lambda: hearth_npu._systemctl("is-active").strip() == "active",
     }
     for svc, check in _backend_checks.items():
         try:
@@ -1186,6 +1188,9 @@ def _backend_thinking_kwargs(backend, model: str) -> dict:
         thinking = _llamacpp_model_thinking_overrides().get(model, True)
         kwargs["enable_thinking"] = thinking
         kwargs["chat_template_kwargs"] = {"enable_thinking": thinking}
+    elif backend is hearth_npu:
+        thinking = _hearth_npu_model_thinking_overrides().get(model, False)
+        kwargs["enable_thinking"] = thinking
     return kwargs
 
 
@@ -2046,7 +2051,7 @@ def _restart_lemonade_backend():
 def api_restart_backends():
     import uuid
     body = request.get_json(force=True, silent=True) or {}
-    selected = body.get("backends") or list({"LM Studio", "Lemonade", "vLLM", "KoboldCPP", "q38rocm", "FastFlowLM"})
+    selected = body.get("backends") or list({"LM Studio", "Lemonade", "vLLM", "KoboldCPP", "q38rocm", "FastFlowLM", "Hearth-NPU"})
     preserve_mandatory = body.get("preserve_mandatory", True)
 
     def restart_q38_if_running():
@@ -2061,6 +2066,7 @@ def api_restart_backends():
         "KoboldCPP": lambda: kobold._systemctl("restart", timeout=120),
         "q38rocm": restart_q38_if_running,
         "FastFlowLM": lambda: fastflowlm._systemctl("restart", timeout=120),
+        "Hearth-NPU": lambda: hearth_npu._systemctl("restart", timeout=120),
     }
     services = {k: v for k, v in all_services.items() if k in selected}
 
@@ -2128,6 +2134,7 @@ def api_start_backend():
         "q38rocm": lambda: q38rocm._systemctl("start", timeout=120),
         "llama.cpp": lambda: llamacpp._systemctl("start", timeout=120),
         "FastFlowLM": lambda: fastflowlm._systemctl("start", timeout=120),
+        "Hearth-NPU": lambda: hearth_npu._systemctl("start", timeout=120),
     }
     if name not in _BACKEND_START:
         return jsonify({"error": f"Unknown or unsupported backend: {name}"}), 400
@@ -2152,6 +2159,7 @@ def api_stop_backend():
         "q38rocm": lambda: q38rocm._systemctl("stop", timeout=120),
         "llama.cpp": lambda: llamacpp._systemctl("stop", timeout=120),
         "FastFlowLM": lambda: fastflowlm._systemctl("stop", timeout=120),
+        "Hearth-NPU": lambda: hearth_npu._systemctl("stop", timeout=120),
         "Lemonade": lambda: subprocess.run(["systemctl", "--user", "stop", "lemonade-guard-shim.service"], check=True, capture_output=True, text=True, timeout=120),
     }
     if name not in _BACKEND_STOP:
@@ -2188,6 +2196,16 @@ def api_restart_llamacpp():
         return jsonify({"llamacpp": {"ok": True, "message": "Restart requested."}})
     except llamacpp.LlamaCppError as exc:
         return jsonify({"llamacpp": {"ok": False, "message": str(exc)[:300]}}), 502
+
+
+@app.post("/api/admin/restart-hearth-npu")
+@admin_required
+def api_restart_hearth_npu():
+    try:
+        hearth_npu._systemctl("restart", timeout=120)
+        return jsonify({"hearth_npu": {"ok": True, "message": "Restart requested."}})
+    except hearth_npu.HearthNpuError as exc:
+        return jsonify({"hearth_npu": {"ok": False, "message": str(exc)[:300]}}), 502
 
 
 @app.get("/api/admin/restart-status/<job_id>")
@@ -2748,11 +2766,13 @@ def _collect_completion(messages: list[dict], model: str, temperature: float = 0
         backend = q38rocm
     elif llamacpp.owns_model(model):
         backend = llamacpp
+    elif hearth_npu.owns_model(model):
+        backend = hearth_npu
     elif fastflowlm.owns_model(model):
         backend = fastflowlm
     else:
         backend = lms
-    is_npu = backend is fastflowlm or (backend is lemonade and lemonade.is_npu_model(model))
+    is_npu = backend in (fastflowlm, hearth_npu) or (backend is lemonade and lemonade.is_npu_model(model))
     npu_handle = _claim_selected_npu(backend, model) if is_npu else None
     parts: list[str] = []
     try:
@@ -2936,6 +2956,15 @@ def api_list_models():
         m["backend"] = "llamacpp"
         m["enable_thinking"] = _llamacpp_model_thinking_overrides().get(m.get("id"), True)
     models += llamacpp_models
+    # Hearth-NPU (custom AMD XDNA2 AIE2P backend) — same fail-soft contract.
+    try:
+        hearth_npu_models = hearth_npu.list_models()
+    except Exception:
+        hearth_npu_models = []
+    for m in hearth_npu_models:
+        m["backend"] = "hearth_npu"
+        m["enable_thinking"] = _hearth_npu_model_thinking_overrides().get(m.get("id"), False)
+    models += hearth_npu_models
     # Wan's sd.cpp CLI loads weights per generation rather than remaining resident
     # behind a Lemonade model slot. Expose it in inventory with its cache/readiness
     # status without reporting it as a chat model or falsely claiming it is loaded.
@@ -2995,7 +3024,7 @@ def api_list_models():
             if m.get("type") not in ("embeddings", "transcription", "tts", "image", "video")
         ]
     clients = {'lmstudio': lms, 'lemonade': lemonade, 'fastflowlm': fastflowlm,
-               'q38rocm': q38rocm, 'llamacpp': llamacpp,
+               'hearth_npu': hearth_npu, 'q38rocm': q38rocm, 'llamacpp': llamacpp,
                'vllm': vllm, 'kobold': kobold}
     local_backends = {name for name, client in clients.items()
                       if urlsplit(client.base_url()).hostname in ('localhost', '127.0.0.1', '::1')}
@@ -3102,6 +3131,18 @@ def _llamacpp_model_thinking_overrides() -> dict[str, bool]:
             if isinstance(model_id, str) and isinstance(value, bool)}
 
 
+def _hearth_npu_model_thinking_overrides() -> dict[str, bool]:
+    raw = settings_store.get("hearth_npu_model_thinking_overrides") or "{}"
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(model_id): value for model_id, value in data.items()
+            if isinstance(model_id, str) and isinstance(value, bool)}
+
+
 @app.post("/api/models/thinking")
 @admin_required
 def api_set_model_thinking():
@@ -3112,12 +3153,13 @@ def api_set_model_thinking():
     if not isinstance(body.get("enabled"), bool):
         return jsonify({"error": "enabled must be a boolean"}), 400
     backend = body.get("backend", "lemonade")
-    if backend not in ("lemonade", "lmstudio", "q38rocm", "kobold", "llamacpp"):
+    if backend not in ("lemonade", "lmstudio", "q38rocm", "kobold", "llamacpp", "hearth_npu"):
         return jsonify({"error": "unsupported backend"}), 400
     overrides = (_lmstudio_model_thinking_overrides() if backend == "lmstudio"
                  else _q38rocm_model_thinking_overrides() if backend == "q38rocm"
                  else _kobold_model_thinking_overrides() if backend == "kobold"
                  else _llamacpp_model_thinking_overrides() if backend == "llamacpp"
+                 else _hearth_npu_model_thinking_overrides() if backend == "hearth_npu"
                  else _lemonade_model_thinking_overrides())
     overrides[model_id] = body["enabled"]
     settings_store.set(backend + "_model_thinking_overrides", json.dumps(overrides, separators=(",", ":")))
@@ -3346,17 +3388,19 @@ def _normalize_question_tool_calls(tool_calls, offered_tools, messages):
 
 def _test_connection(target):
     backend = target['backend']
-    client = {'fastflowlm': fastflowlm, 'lmstudio': lms, 'lemonade': lemonade,
+    client = {'fastflowlm': fastflowlm, 'hearth_npu': hearth_npu, 'lmstudio': lms, 'lemonade': lemonade,
               'vllm': vllm, 'kobold': kobold, 'opencode': zen,
-              'q38rocm': q38rocm}[backend]
+              'q38rocm': q38rocm, 'llamacpp': llamacpp}[backend]
     base = client.base_url().rstrip('/')
     local = urlsplit(base)
-    proxy_ports = {'fastflowlm': (52625, 52626), 'lmstudio': (1234, 13307), 'lemonade': (13305, 13306)}
+    proxy_ports = {'fastflowlm': (52625, 52626), 'hearth_npu': (52630, 13310), 'lmstudio': (1234, 13307), 'lemonade': (13305, 13306)}
     if backend in proxy_ports and local.hostname in ('127.0.0.1', 'localhost', '::1') and local.port == proxy_ports[backend][0]:
         base = 'http://127.0.0.1:' + str(proxy_ports[backend][1])
     model = target['id']
     if backend == 'fastflowlm':
         model = fastflowlm.resolve_model(model)
+    elif backend == 'hearth_npu':
+        model = hearth_npu.resolve_model(model)
     elif backend == 'q38rocm':
         model = q38rocm.request_model_id()
     elif backend == 'llamacpp':
@@ -3388,7 +3432,7 @@ def _test_context(target):
         return flm_context.context_limit(target['id'])
     client = {'lmstudio': lms, 'lemonade': lemonade, 'vllm': vllm,
               'kobold': kobold, 'opencode': zen, 'q38rocm': q38rocm,
-              'llamacpp': llamacpp}[target['backend']]
+              'llamacpp': llamacpp, 'hearth_npu': hearth_npu}[target['backend']]
     for model in client.list_models():
         if model.get('id') == target['id']:
             window = model.get('loaded_context_length')
@@ -3419,7 +3463,8 @@ def _prepare_agent_model(job):
         # target. For an agent continuing with a healthy model, that eviction is
         # unnecessary and can strand the task if a backend's unload call stalls.
         client = {'lemonade': lemonade, 'lmstudio': lms, 'vllm': vllm,
-                  'kobold': kobold, 'q38rocm': q38rocm, 'llamacpp': llamacpp}.get(model['providerID'])
+                  'kobold': kobold, 'q38rocm': q38rocm, 'llamacpp': llamacpp,
+                  'hearth_npu': hearth_npu}.get(model['providerID'])
         if client:
             try:
                 loaded = next((entry for entry in client.list_models()
@@ -4611,7 +4656,7 @@ def api_model_test_scenario_assistant():
         return jsonify({'error': 'Wait for model tests and assigned agents to finish before chatting with the scenario assistant.'}), 409
     body = request.get_json(silent=True) or {}
     backend, model_id = body.get('backend'), body.get('model')
-    if backend not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp', 'opencode') or not isinstance(model_id, str):
+    if backend not in ('fastflowlm', 'hearth_npu', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp', 'opencode') or not isinstance(model_id, str):
         return jsonify({'error': 'Choose a supported installed chat model for the scenario assistant.'}), 400
     messages = body.get('messages')
     if not isinstance(messages, list) or not 1 <= len(messages) <= 16:
@@ -4718,7 +4763,7 @@ def api_model_tests_start():
         model = inventory.get(pair)
         if (not model or pair in seen or model.get('type') in _SUPPORT_MODEL_TYPES
                 or model.get('loadable') is False
-                or pair[0] not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp')):
+                or pair[0] not in ('fastflowlm', 'hearth_npu', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp')):
             return jsonify({'error': 'Choose unique, installed, loadable chat models.'}), 400
         seen.add(pair)
         targets.append({'backend': pair[0], 'id': pair[1]})
@@ -4778,7 +4823,7 @@ def api_model_tests_resume(job_id):
         model = inventory.get(pair)
         if (not model or model.get('type') in _SUPPORT_MODEL_TYPES
                 or model.get('loadable') is False
-                or pair[0] not in ('fastflowlm', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp')):
+                or pair[0] not in ('fastflowlm', 'hearth_npu', 'lmstudio', 'lemonade', 'vllm', 'kobold', 'q38rocm', 'llamacpp')):
             return jsonify({'error': f"Model '{pair[1]}' ({pair[0]}) is no longer installed or loadable."}), 400
     fallback_scenarios = None
     if existing.get('suite') == 'custom' and not existing.get('scenarios'):
@@ -4849,6 +4894,11 @@ def _free_npu_except(keep: str, *, npu_lock_held: bool = False) -> None:
             for m in lemonade.list_models():
                 if m.get("state") == "loaded" and lemonade.is_npu_model(m.get("id") or ""):
                     lemonade.unload_model(m["id"])
+        except Exception:
+            pass
+    if keep != "hearth_npu":
+        try:
+            hearth_npu.unload_model(npu_lock_held=npu_lock_held)
         except Exception:
             pass
 
@@ -4988,6 +5038,9 @@ def _claim_selected_npu(backend, model: str):
                 # rule as an explicit Models-page load.
                 fastflowlm.unload_model(npu_lock_held=True)
             fastflowlm.load_model(model)
+        elif backend is hearth_npu:
+            _free_npu_except("hearth_npu", npu_lock_held=True)
+            hearth_npu.load_model(model)
         elif backend is lemonade:
             _free_npu_except("lemonade", npu_lock_held=True)
             loaded_entry = next((m for m in lemonade.list_models()
@@ -5127,6 +5180,19 @@ def api_load_model():
         except (q38rocm.Q38RocmError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
         return jsonify({"ok": True, "unloaded": unloaded})
+    if hearth_npu.owns_model(model_key):
+        try:
+            npu_handle = npu_request_lock.acquire(timeout=15)
+        except TimeoutError as exc:
+            return jsonify({"error": str(exc)}), 409
+        try:
+            _free_npu_except("hearth_npu", npu_lock_held=True)
+            hearth_npu.load_model(model_key)
+        except (hearth_npu.HearthNpuError, RuntimeError) as exc:
+            return jsonify({"error": str(exc)}), 502
+        finally:
+            npu_request_lock.release(npu_handle)
+        return jsonify({"ok": True, "unloaded": []})
     if fastflowlm.owns_model(model_key):
         # Reject incomplete engine-development profiles before unloading the working
         # reasoning model. Once kernels/catalog registration exist, the ordinary
@@ -5368,6 +5434,12 @@ def api_unload_model():
         try:
             kobold.unload_model(identifier)
         except kobold.KoboldError as exc:
+            return jsonify({"error": str(exc)}), 502
+        return jsonify({"ok": True})
+    if hearth_npu.owns_model(identifier):
+        try:
+            hearth_npu.unload_model(identifier)
+        except hearth_npu.HearthNpuError as exc:
             return jsonify({"error": str(exc)}), 502
         return jsonify({"ok": True})
     if fastflowlm.owns_model(identifier):
@@ -6047,6 +6119,8 @@ def _read_caddy_info() -> dict | None:
             ports["kobold"] = caddy_port
         elif target_port == "5016":
             ports["llamacpp"] = caddy_port
+        elif target_port in ("52630", "13310"):
+            ports["hearth_npu"] = caddy_port
         elif target_port in ("52625", "52626"):
             # 52625 = FastFlowLM's own server directly; 52626 = flm_tool_shim.py, which Caddy's
             # :8447 block now proxies to instead (see its module docstring) so LAN clients like
@@ -6067,7 +6141,7 @@ def _read_caddy_info() -> dict | None:
 # module docstring.
 _CADDY_UPSTREAM = {
     "lmstudio": 1234, "lemonade": 13306, "vllm": 8000, "kobold": 5001, "fastflowlm": 52626,
-    "llamacpp": 5016,
+    "llamacpp": 5016, "hearth_npu": 52630,
 }
 
 
@@ -6214,6 +6288,24 @@ def _test_fastflowlm(base_url: str, api_key: str | None) -> tuple[bool, str]:
     )
 
 
+def _test_hearth_npu(base_url: str, api_key: str | None) -> tuple[bool, str]:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        resp = requests.get(f"{base_url.rstrip('/')}/v1/npu/status", headers=headers, timeout=8)
+        resp.raise_for_status()
+        data = resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        return False, f"Could not reach Hearth-NPU at {base_url}: {exc}"
+    models = data.get("models") or []
+    ids = [str(m.get("id")) for m in models if isinstance(m, dict) and m.get("id")]
+    npu_info = data.get("npu") if isinstance(data.get("npu"), dict) else {}
+    ready = "M7 kernels ready" if npu_info.get("m7_kernels_ready") else "kernels ready"
+    return True, (
+        f"Connected ({ready}) — serving: {', '.join(ids)}."
+        if ids else f"Connected ({ready}) — no Q4NX models discovered."
+    )
+
+
 def _test_caddy(port: int, token: str, path: str, host: str = "localhost") -> tuple[bool, str]:
     # verify=False: same self-signed Caddy cert every curl -k test this session already
     # trusted manually — this app has no separate copy of the CA to verify against.
@@ -6324,7 +6416,12 @@ def api_test_settings():
             (body.get("base_url") or "").strip() or fastflowlm.base_url(),
             body.get("api_key") or fastflowlm.api_key(),
         )
-    elif target in ("caddy_lmstudio", "caddy_lemonade", "caddy_vllm", "caddy_kobold", "caddy_fastflowlm"):
+    elif target == "hearth_npu":
+        ok, message = _test_hearth_npu(
+            (body.get("base_url") or "").strip() or hearth_npu.base_url(),
+            body.get("api_key") or hearth_npu.api_key(),
+        )
+    elif target in ("caddy_lmstudio", "caddy_lemonade", "caddy_vllm", "caddy_kobold", "caddy_fastflowlm", "caddy_llamacpp", "caddy_hearth_npu"):
         caddy = _read_caddy_info()
         if not caddy or not caddy.get("bearer_token"):
             return jsonify({"ok": False, "message": "Caddyfile not found/readable, or no bearer token in it."})
@@ -6335,7 +6432,8 @@ def api_test_settings():
         path = "/v1/health" if port_key == "lemonade" else "/v1/models"
         ok, message = _test_caddy(port, caddy["bearer_token"], path)
     elif target in (
-        "tailscale_lmstudio", "tailscale_lemonade", "tailscale_vllm", "tailscale_kobold", "tailscale_fastflowlm",
+        "tailscale_lmstudio", "tailscale_lemonade", "tailscale_vllm", "tailscale_kobold",
+        "tailscale_fastflowlm", "tailscale_llamacpp", "tailscale_hearth_npu",
     ):
         ts_ip = _effective_tailscale_ip()
         if not ts_ip:
@@ -6407,6 +6505,8 @@ def _settings_snapshot() -> dict:
         "kobold_draft_amount": settings_store.get("kobold_draft_amount") or "",
         "fastflowlm_base_url": fastflowlm.base_url(),
         "fastflowlm_api_key": fastflowlm.api_key() or "",
+        "hearth_npu_base_url": hearth_npu.base_url(),
+        "hearth_npu_api_key": hearth_npu.api_key() or "",
         "lan_default_model": settings_store.get("lan_default_model") or "",
         # Admin-editable chat request limits (Settings panel) - see _chat_limits() for the
         # live-override/default behavior and _CHAT_LIMIT_BOUNDS for the accepted ranges.
@@ -6468,6 +6568,7 @@ def api_update_settings():
         "q38rocm_base_url", "q38rocm_api_key",
         "llamacpp_base_url", "llamacpp_binary", "llamacpp_context", "llamacpp_model_dirs",
         "fastflowlm_base_url", "fastflowlm_api_key",
+        "hearth_npu_base_url", "hearth_npu_api_key",
         "lan_default_model", "tailscale_ip_override",
         "kobold_gpu_layers", "kobold_draft_model", "kobold_draft_amount",
     ):
@@ -7108,6 +7209,8 @@ def api_voice_ask():
         backend = q38rocm
     elif llamacpp.owns_model(model):
         backend = llamacpp
+    elif hearth_npu.owns_model(model):
+        backend = hearth_npu
     elif fastflowlm.owns_model(model):
         backend = fastflowlm
     else:
@@ -7726,6 +7829,8 @@ def api_chat():
         backend, backend_error, backend_name = kobold, kobold.KoboldError, "kobold"
     elif fastflowlm.owns_model(model):
         backend, backend_error, backend_name = fastflowlm, fastflowlm.FastFlowLMError, "fastflowlm"
+    elif hearth_npu.owns_model(model):
+        backend, backend_error, backend_name = hearth_npu, hearth_npu.HearthNpuError, "hearth_npu"
     else:
         backend, backend_error, backend_name = lms, lms.LMStudioError, "lmstudio"
 
@@ -7774,7 +7879,7 @@ def api_chat():
             # see lemonade_client.is_npu_model()'s docstring for why this can't be guessed
             # from the model id (e.g. "...-Coder-NPU" in a name has turned out to still be a
             # plain llamacpp/GGUF model, not an NPU one, confirmed live 2026-07-26).
-            is_npu = backend is fastflowlm or (backend is lemonade and lemonade.is_npu_model(model))
+            is_npu = backend in (fastflowlm, hearth_npu) or (backend is lemonade and lemonade.is_npu_model(model))
             live_id = live_requests.start(
                 source="webui-chat", backend=backend_name, model=model,
                 max_tokens=max_tokens, is_npu=is_npu, owner_id=user_id,
@@ -8289,6 +8394,7 @@ def _restore_default_model() -> None:
         "kobold": kobold,
         "q38rocm": q38rocm,
         "fastflowlm": fastflowlm,
+        "hearth_npu": hearth_npu,
     }
     backend = clients.get(backend_name)
     if backend is fastflowlm and fastflowlm.requests_paused():
@@ -8323,7 +8429,7 @@ def _restore_default_model() -> None:
             # Kobold service surviving from the previous session loaded alongside the
             # restored default, despite the one-reasoning-model rule.
             _unload_reasoning_models_before_load(model)
-            is_npu = backend is fastflowlm or (
+            is_npu = backend in (fastflowlm, hearth_npu) or (
                 backend is lemonade and lemonade.is_npu_model(model)
             )
             if is_npu:

@@ -79,6 +79,12 @@
                     <span class="settings-backend-pill-meta">Ryzen AI NPU &middot; :52625</span>
                   </button>
                   <button type="button" class="settings-backend-pill" role="tab"
+                          aria-selected="false" aria-controls="settings-backend-hearth-npu"
+                          data-backend-tab="hearth_npu">
+                    <span class="settings-backend-pill-name">Hearth-NPU</span>
+                    <span class="settings-backend-pill-meta">XDNA2 AIE2P &middot; :52630</span>
+                  </button>
+                  <button type="button" class="settings-backend-pill" role="tab"
                           aria-selected="false" aria-controls="settings-backend-q38rocm"
                           data-backend-tab="q38rocm">
                     <span class="settings-backend-pill-name">q38rocm</span>
@@ -244,6 +250,37 @@
                     <button id="settings-test-fastflowlm" class="panel-btn" type="button">Test connection</button>
                   </div>
                   <p id="settings-test-fastflowlm-result" class="hint settings-test-result"></p>
+                </div>
+
+                <!-- Hearth-NPU -->
+                <div id="settings-backend-hearth-npu" class="console-card settings-backend-panel"
+                     role="tabpanel" data-backend-panel="hearth_npu" hidden>
+                  <div class="settings-card-head">
+                    <h2>Hearth-NPU (AMD XDNA2 AIE2P)</h2>
+                    <span class="settings-kind-badge">Local backend</span>
+                  </div>
+                  <p class="hint settings-card-intro">
+                    Custom AMD XDNA2 (AIE2P) 32-core NPU + Zen 5 AVX-512 heterogeneous inference server
+                    (<code class="inline-code">hearth-npu.service</code> on port 52630, proxied via
+                    <code class="inline-code">hearth-npu-shim.service</code> on port 13310).
+                  </p>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input id="settings-hearth-npu-url" class="panel-input" type="text"
+                             placeholder="http://127.0.0.1:52630" autocomplete="off" />
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">API key</span>
+                      <input id="settings-hearth-npu-key" class="panel-input" type="text"
+                             placeholder="No API key set" autocomplete="off" spellcheck="false" />
+                    </label>
+                  </div>
+                  <div class="settings-card-actions">
+                    <button id="settings-test-hearth-npu" class="panel-btn" type="button">Test connection</button>
+                    <button id="restart-hearth-npu" class="panel-btn settings-btn-secondary" type="button">Restart Hearth-NPU</button>
+                  </div>
+                  <p id="settings-test-hearth-npu-result" class="hint settings-test-result"></p>
                 </div>
 
                 <!-- q38rocm -->
@@ -820,6 +857,7 @@
                   <button id="settings-test-caddy-vllm" class="panel-btn settings-btn-secondary" type="button">Test vLLM</button>
                   <button id="settings-test-caddy-kobold" class="panel-btn settings-btn-secondary" type="button">Test KoboldCPP</button>
                   <button id="settings-test-caddy-fastflowlm" class="panel-btn settings-btn-secondary" type="button">Test FastFlowLM</button>
+                  <button id="settings-test-caddy-hearth-npu" class="panel-btn settings-btn-secondary" type="button">Test Hearth-NPU</button>
                 </div>
                 <p id="settings-test-caddy-result" class="hint settings-test-result"></p>
               </div>
@@ -840,6 +878,7 @@
                   <button id="settings-test-tailscale-vllm" class="panel-btn settings-btn-secondary" type="button">Test vLLM</button>
                   <button id="settings-test-tailscale-kobold" class="panel-btn settings-btn-secondary" type="button">Test KoboldCPP</button>
                   <button id="settings-test-tailscale-fastflowlm" class="panel-btn settings-btn-secondary" type="button">Test FastFlowLM</button>
+                  <button id="settings-test-tailscale-hearth-npu" class="panel-btn settings-btn-secondary" type="button">Test Hearth-NPU</button>
                 </div>
                 <p id="settings-test-tailscale-result" class="hint settings-test-result"></p>
               </div>
@@ -866,6 +905,7 @@
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="KoboldCPP" checked /><span>KoboldCPP</span></label>
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="q38rocm" checked /><span>q38rocm</span></label>
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="FastFlowLM" checked /><span>FastFlowLM</span></label>
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="Hearth-NPU" checked /><span>Hearth-NPU</span></label>
                 </div>
                 <label class="settings-checkbox" style="margin-top: 12px;">
                   <input id="restart-preserve-mandatory" type="checkbox" checked />

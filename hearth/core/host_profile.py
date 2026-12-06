@@ -228,6 +228,16 @@ class HostProfile:
                 "fastflowlm", "FastFlowLM (NPU)", npu_ok, npu_mode, npu_reason,
                 "Linux · Windows (AMD NPU)", "section-fastflowlm",
             ),
+            "hearth_npu": _entry(
+                "hearth_npu", "Hearth-NPU (XDNA2)", npu_ok and self.os_family == "linux",
+                "AMD XDNA2 NPU + AVX-512" if (npu_ok and self.os_family == "linux") else "Unavailable",
+                (
+                    "Supported on Linux with AMD XDNA2 NPU (/dev/accel/accel0) for Q4NX models."
+                    if (npu_ok and self.os_family == "linux")
+                    else "Requires Linux with an AMD XDNA2 NPU (/dev/accel/accel0)."
+                ),
+                "Linux (AMD XDNA2 NPU)", "section-fastflowlm",
+            ),
             "q38rocm": _entry(
                 "q38rocm", "q38rocm", q38_ok, q38_mode, q38_reason,
                 "Linux (AMD Radeon)", "section-q38rocm",

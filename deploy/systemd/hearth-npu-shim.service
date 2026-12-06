@@ -1,0 +1,15 @@
+[Unit]
+Description=Hearth-NPU live-logs and metrics reverse proxy shim
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ai-webui
+Environment=PYTHONPATH=%h/ai-webui
+ExecStart=%h/ai-webui/.venv/bin/python -m hearth.backends.hearth_npu_shim
+ExecStartPost=%h/ai-webui/.venv/bin/python -m hearth.backends.wire_lmstudio_proxy hearth_npu
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

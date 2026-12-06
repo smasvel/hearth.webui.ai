@@ -39,6 +39,8 @@ if __name__ == '__main__':
         try:
             if sys.argv[1:] == ["llamacpp"]:
                 wire(5016, 13309)
+            elif sys.argv[1:] in (["hearth_npu"], ["hearth-npu"]):
+                wire(52630, 13310)
             else:
                 wire()
             break

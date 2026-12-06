@@ -21,11 +21,11 @@ def install_agent_runtime(rebuild=False):
     version_path = ROOT / 'agent_container' / 'IMAGE_VERSION'
     if not version_path.is_file():
         raise RuntimeError('Agent runtime image version is missing.')
-    version = version_path.read_text().strip()
+    version = version_path.read_text(encoding='utf-8').strip()
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
         raise RuntimeError('Agent runtime image version is invalid.')
     image = 'hearth-agent-opencode:' + version
-    opencode_version = (ROOT / 'agent_container' / 'OPENCODE_VERSION').read_text().strip()
+    opencode_version = (ROOT / 'agent_container' / 'OPENCODE_VERSION').read_text(encoding='utf-8').strip()
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', opencode_version):
         raise RuntimeError('OpenCode runtime version is invalid.')
     inspect = subprocess.run(['docker', 'image', 'inspect', image],
@@ -43,7 +43,7 @@ sys.path.insert(0, str(ROOT))
 
 def write_private(path, content):
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, 'w') as handle:
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
         handle.write(content)
 
 
@@ -65,7 +65,7 @@ def prepare_environment(port):
     if values.get('DATABASE_URL') and values['DATABASE_URL'] != postgres['DATABASE_URL']:
         raise RuntimeError('.env and .env.postgres select different databases. Setup will not switch an existing installation.')
     if not env_path.exists():
-        write_private(env_path, (ROOT / '.env.example').read_text())
+        write_private(env_path, (ROOT / '.env.example').read_text(encoding='utf-8'))
     if not values.get('DATABASE_URL'):
         set_key(str(env_path), 'DATABASE_URL', postgres['DATABASE_URL'])
     # Older installers placed account names/password hashes in .env. Remove those

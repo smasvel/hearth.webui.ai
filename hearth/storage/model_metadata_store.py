@@ -206,7 +206,7 @@ def migrate_registry_file(backend, path):
     legacy = {}
     if path.exists():
         try:
-            value = json.loads(path.read_text())
+            value = json.loads(path.read_text(encoding='utf-8'))
             if isinstance(value, dict):
                 legacy = value
         except (OSError, ValueError):
@@ -272,7 +272,7 @@ def import_test_runs(path):
     if path.is_dir():
         for report in sorted(path.glob('*.json'), key=lambda item: item.stat().st_mtime, reverse=True):
             try:
-                job = json.loads(report.read_text())
+                job = json.loads(report.read_text(encoding='utf-8'))
                 if isinstance(job, dict) and job.get('id') and isinstance(job.get('started_at'), (int, float)):
                     save_test_run(job)
             except (OSError, ValueError, TypeError):

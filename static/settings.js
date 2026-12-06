@@ -1,6 +1,6 @@
 (() => {
-  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Lemonade", llamacpp: "llama.cpp", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", q38rocm: "q38rocm", fastflowlm: "FastFlowLM" };
-  const BACKEND_ORDER = ["fastflowlm", "q38rocm", "llamacpp", "lemonade", "lmstudio", "kobold", "vllm", "opencode"];
+  const BACKEND_LABELS = { lmstudio: "LM Studio", lemonade: "Lemonade", llamacpp: "llama.cpp", vllm: "vLLM", opencode: "opencode.ai", kobold: "KoboldCPP", q38rocm: "q38rocm", fastflowlm: "FastFlowLM", hearth_npu: "Hearth-NPU" };
+  const BACKEND_ORDER = ["hearth_npu", "fastflowlm", "q38rocm", "llamacpp", "lemonade", "lmstudio", "kobold", "vllm", "opencode"];
 
   const settingsForm = document.getElementById("settings-form");
   const settingsSaveBar = document.querySelector(".settings-save-bar");
@@ -141,6 +141,7 @@
   const restartBackendsBtn = document.getElementById("restart-backends");
   const restartQ38rocmBtn = document.getElementById("restart-q38rocm");
   const restartLlamacppBtn = document.getElementById("restart-llamacpp");
+  const restartHearthNpuBtn = document.getElementById("restart-hearth-npu");
   const restartHearthBtn = document.getElementById("restart-hearth");
   const restartResults = document.getElementById("restart-results");
   const restartStatusEl = document.getElementById("restart-status");
@@ -287,6 +288,7 @@
   restartBackendsBtn?.addEventListener("click", () => adminAction("/api/admin/restart-backends", "Restart selected backends"));
   restartQ38rocmBtn?.addEventListener("click", () => adminAction("/api/admin/restart-q38rocm", "Restart q38rocm"));
   restartLlamacppBtn?.addEventListener("click", () => adminAction("/api/admin/restart-llamacpp", "Restart llama.cpp"));
+  restartHearthNpuBtn?.addEventListener("click", () => adminAction("/api/admin/restart-hearth-npu", "Restart Hearth-NPU"));
   restartHearthBtn?.addEventListener("click", () => adminAction("/api/admin/restart-hearth", "Restart Hearth"));
   const settingsLmstudioUrlEl = document.getElementById("settings-lmstudio-url");
   const settingsLmstudioKeyEl = document.getElementById("settings-lmstudio-key");
@@ -327,6 +329,8 @@
   const settingsTestLlamacppResultEl = document.getElementById("settings-test-llamacpp-result");
   const settingsFastflowlmUrlEl = document.getElementById("settings-fastflowlm-url");
   const settingsFastflowlmKeyEl = document.getElementById("settings-fastflowlm-key");
+  const settingsHearthNpuUrlEl = document.getElementById("settings-hearth-npu-url");
+  const settingsHearthNpuKeyEl = document.getElementById("settings-hearth-npu-key");
   const settingsDefaultModelEl = document.getElementById("settings-default-model");
   const settingsWebSearchEnabledEl = document.getElementById("settings-web-search-enabled");
   const settingsWebSearchModeEl = document.getElementById("settings-web-search-mode");
@@ -364,11 +368,14 @@
   const settingsTestQ38rocmResultEl = document.getElementById("settings-test-q38rocm-result");
   const settingsTestFastflowlmBtn = document.getElementById("settings-test-fastflowlm");
   const settingsTestFastflowlmResultEl = document.getElementById("settings-test-fastflowlm-result");
+  const settingsTestHearthNpuBtn = document.getElementById("settings-test-hearth-npu");
+  const settingsTestHearthNpuResultEl = document.getElementById("settings-test-hearth-npu-result");
   const settingsTestCaddyLmstudioBtn = document.getElementById("settings-test-caddy-lmstudio");
   const settingsTestCaddyLemonadeBtn = document.getElementById("settings-test-caddy-lemonade");
   const settingsTestCaddyVllmBtn = document.getElementById("settings-test-caddy-vllm");
   const settingsTestCaddyKoboldBtn = document.getElementById("settings-test-caddy-kobold");
   const settingsTestCaddyFastflowlmBtn = document.getElementById("settings-test-caddy-fastflowlm");
+  const settingsTestCaddyHearthNpuBtn = document.getElementById("settings-test-caddy-hearth-npu");
   const settingsTestCaddyResultEl = document.getElementById("settings-test-caddy-result");
   const settingsLemonadeThinkingEl = document.getElementById("settings-lemonade-thinking");
   const settingsTailscaleDetectedEl = document.getElementById("settings-tailscale-detected");
@@ -379,6 +386,7 @@
   const settingsTestTailscaleVllmBtn = document.getElementById("settings-test-tailscale-vllm");
   const settingsTestTailscaleKoboldBtn = document.getElementById("settings-test-tailscale-kobold");
   const settingsTestTailscaleFastflowlmBtn = document.getElementById("settings-test-tailscale-fastflowlm");
+  const settingsTestTailscaleHearthNpuBtn = document.getElementById("settings-test-tailscale-hearth-npu");
   const settingsTestTailscaleResultEl = document.getElementById("settings-test-tailscale-result");
   const settingsChatDefaultMaxTokensEl = document.getElementById("settings-chat-default-max-tokens");
   const settingsChatMaxMaxTokensEl = document.getElementById("settings-chat-max-max-tokens");
@@ -487,6 +495,8 @@
     settingsLlamacppDirsEl.value = data.llamacpp_model_dirs || "";
     settingsFastflowlmUrlEl.value = data.fastflowlm_base_url || "";
     settingsFastflowlmKeyEl.value = data.fastflowlm_api_key || "";
+    if (settingsHearthNpuUrlEl) settingsHearthNpuUrlEl.value = data.hearth_npu_base_url || "";
+    if (settingsHearthNpuKeyEl) settingsHearthNpuKeyEl.value = data.hearth_npu_api_key || "";
     savedDefaultModel = data.lan_default_model || "";
     renderDefaultModelSelect();
     settingsWebSearchEnabledEl.checked = data.web_search_enabled !== false;
@@ -526,6 +536,8 @@
       if (data.caddy.ports?.vllm) lines.push(`vLLM LAN port: ${data.caddy.ports.vllm}`);
       if (data.caddy.ports?.kobold) lines.push(`KoboldCPP LAN port: ${data.caddy.ports.kobold}`);
       if (data.caddy.ports?.fastflowlm) lines.push(`FastFlowLM LAN port: ${data.caddy.ports.fastflowlm}`);
+      if (data.caddy.ports?.llamacpp) lines.push(`llama.cpp LAN port: ${data.caddy.ports.llamacpp}`);
+      if (data.caddy.ports?.hearth_npu) lines.push(`Hearth-NPU LAN port: ${data.caddy.ports.hearth_npu}`);
       settingsCaddyInfoEl.innerHTML = lines.length
         ? lines.map((l) => escapeHtml(l)).join("<br>")
         : "Caddyfile found, but no recognized LM Studio/Lemonade proxy blocks in it.";
@@ -601,6 +613,8 @@
           llamacpp_model_dirs: settingsLlamacppDirsEl.value.trim(),
           fastflowlm_base_url: settingsFastflowlmUrlEl.value.trim(),
           fastflowlm_api_key: settingsFastflowlmKeyEl.value.trim(),
+          hearth_npu_base_url: settingsHearthNpuUrlEl ? settingsHearthNpuUrlEl.value.trim() : "",
+          hearth_npu_api_key: settingsHearthNpuKeyEl ? settingsHearthNpuKeyEl.value.trim() : "",
           lan_default_model: settingsDefaultModelEl.value,
           chat_default_max_tokens: numOrNull(settingsChatDefaultMaxTokensEl),
           chat_max_max_tokens: numOrNull(settingsChatMaxMaxTokensEl),
@@ -885,6 +899,18 @@
       base_url: settingsFastflowlmUrlEl.value.trim(),
       api_key: settingsFastflowlmKeyEl.value.trim(),
     })
+  );
+  settingsTestHearthNpuBtn?.addEventListener("click", () =>
+    runTest(settingsTestHearthNpuBtn, settingsTestHearthNpuResultEl, "hearth_npu", {
+      base_url: settingsHearthNpuUrlEl ? settingsHearthNpuUrlEl.value.trim() : "",
+      api_key: settingsHearthNpuKeyEl ? settingsHearthNpuKeyEl.value.trim() : "",
+    })
+  );
+  settingsTestCaddyHearthNpuBtn?.addEventListener("click", () =>
+    runTest(settingsTestCaddyHearthNpuBtn, settingsTestCaddyResultEl, "caddy_hearth_npu", {})
+  );
+  settingsTestTailscaleHearthNpuBtn?.addEventListener("click", () =>
+    runTest(settingsTestTailscaleHearthNpuBtn, settingsTestTailscaleResultEl, "tailscale_hearth_npu", {})
   );
   settingsTestCaddyVllmBtn.addEventListener("click", () =>
     runTest(settingsTestCaddyVllmBtn, settingsTestCaddyResultEl, "caddy_vllm", {})

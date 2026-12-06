@@ -44,9 +44,9 @@ def connect(*, autocommit=False):
 
 def init_schema():
     with connect() as conn:
-        conn.execute(SCHEMA_PATH.read_text())
+        conn.execute(SCHEMA_PATH.read_text(encoding='utf-8'))
         if MODEL_TEST_CATALOG_SEED_PATH.is_file():
-            conn.execute(MODEL_TEST_CATALOG_SEED_PATH.read_text())
+            conn.execute(MODEL_TEST_CATALOG_SEED_PATH.read_text(encoding='utf-8'))
 
 
 @contextmanager

@@ -18,6 +18,7 @@ BACKEND_LABELS: dict[str, str] = {
     "vllm": "vLLM",
     "kobold": "KoboldCPP",
     "fastflowlm": "FastFlowLM",
+    "hearth_npu": "Hearth-NPU",
     "q38rocm": "q38rocm",
     "opencode": "opencode.ai",
     "wan22": "Wan 2.2",
@@ -27,6 +28,7 @@ _BACKEND_PREFIXES = (
     "llamacpp/",
     "koboldcpp/",
     "flm/",
+    "hearth-npu/",
     "opencode/",
     "user.",
 )
@@ -34,12 +36,12 @@ _BACKEND_PREFIXES = (
 # Trailing parenthetical suffixes added by OpenCode / provider display strings, e.g.
 # "DeepSeek V4 Pro (opencode.ai)" or "Qwen4-35B-A3B (llama.cpp, LAN)".
 _TRAILING_PAREN_RE = re.compile(
-    r"\s*\((?:opencode\.ai|llama\.cpp|lm studio|ryzen ai(?:\s+npu)?|lemonade|vllm|koboldcpp|fastflowlm|q38rocm|local[^)]*|[^)]*,\s*(?:lan|tailscale|local))\)\s*$",
+    r"\s*\((?:opencode\.ai|llama\.cpp|lm studio|ryzen ai(?:\s+npu)?|lemonade|vllm|koboldcpp|fastflowlm|hearth-npu|q38rocm|local[^)]*|[^)]*,\s*(?:lan|tailscale|local))\)\s*$",
     re.I,
 )
 
 _TRAILING_BACKEND_RE = re.compile(
-    r"\s+-\s+(?:opencode\.ai|llama\.cpp|lm studio|ryzen ai(?:\s+npu)?|lemonade|vllm|koboldcpp|fastflowlm|q38rocm|wan 2\.2)\s*$",
+    r"\s+-\s+(?:opencode\.ai|llama\.cpp|lm studio|ryzen ai(?:\s+npu)?|lemonade|vllm|koboldcpp|fastflowlm|hearth-npu|q38rocm|wan 2\.2)\s*$",
     re.I,
 )
 

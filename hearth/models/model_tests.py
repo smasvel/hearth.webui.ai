@@ -142,7 +142,7 @@ class Registry:
             old.unlink(missing_ok=True)
         for path in paths[:30]:
             try:
-                job = json.loads(path.read_text())
+                job = json.loads(path.read_text(encoding='utf-8'))
                 repairs_changed = self._refresh_repair_counts(job)
                 interrupted = False
                 if job['status'] in ACTIVE:
@@ -230,7 +230,7 @@ class Registry:
         present = set()
         for path in paths:
             try:
-                job = json.loads(path.read_text())
+                job = json.loads(path.read_text(encoding='utf-8'))
                 job_id = job['id']
                 present.add(job_id)
                 if job.get('status') in ACTIVE:

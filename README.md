@@ -46,6 +46,7 @@ runtime or optional hosted provider.
 | [vLLM](https://github.com/vllm-project/vllm) | Local model serving | Connect Hearth to a configured vLLM OpenAI-compatible endpoint |
 | [KoboldCPP](https://github.com/LostRuins/koboldcpp) | Local GGUF chat models | CPU or GPU execution supported by the installed build |
 | [FastFlowLM](https://github.com/ROCm/FastFlowLM) | Ryzen AI NPU chat models | Runs as a separate host service |
+| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models | Runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) |
 | q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend; see the setup guide |
 | [opencode.ai](https://opencode.ai) | Optional hosted chat and coding models | Account and plan access are managed by the provider |
 
@@ -126,17 +127,20 @@ Recorded on **December 5, 2026** through LM Studio (65,536-token context window)
 
 ## Installation
 
-- **Ubuntu:** From the project checkout, run `bash deploy/install-first-time.sh`. This
-  installs and configures the app, PostgreSQL, and required host components.
-- **Windows, macOS, or Linux release bundle:** Download a matching bundle from GitHub
-  Releases and follow its included setup instructions.
-- **Linux Docker deployment:** Run `bash deploy/install-docker.sh` for the containerized
-  app deployment.
+Prerequisites for macOS, Windows, and non-Ubuntu Linux: **Python 3.12+** and **Docker Desktop / Docker Engine**.
 
-The first visit prompts you to create the administrator account. Configure at least
-one model backend in **Settings**, then download and load a model from **Downloads** or
-**Models**. See [deploy/FIRST_TIME_INSTALL.md](deploy/FIRST_TIME_INSTALL.md) for the
-complete installation, backend, networking, and maintenance instructions.
+- **Ubuntu Linux (full automated setup with systemd & media models):**
+  `bash deploy/install-first-time.sh`
+- **macOS and other Linux distributions (checkout or release bundle):**
+  `bash deploy/install-release.sh` (then start with `bash deploy/start-hearth.sh`)
+- **Windows (PowerShell, checkout or release bundle):**
+  `.\deploy\install-release.ps1` (then start with `.\deploy\start-hearth.ps1`)
+- **Linux Docker deployment:**
+  `bash deploy/install-docker.sh`
+
+Prepackaged bundles for Linux (`.tar.gz`), macOS (`.tar.gz`), and Windows (`.zip`) are also attached to GitHub Releases. The cross-platform installer configures PostgreSQL (including all 4,623 built-in model evaluation scenarios via SQL), generates local TLS certificates, and connects to your chosen backend (`LM Studio`, `llama.cpp`, `KoboldCPP`, `vLLM`, or Linux `Lemonade`/`FastFlowLM`).
+
+The first visit (`https://localhost:5443`) prompts you to create the administrator account. Configure at least one model backend in **Settings**, then download and load a model from **Downloads** or **Models**. See [deploy/FIRST_TIME_INSTALL.md](deploy/FIRST_TIME_INSTALL.md) for the complete installation, backend, networking, and maintenance instructions.
 
 ## Local model evaluation
 

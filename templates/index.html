@@ -75,7 +75,8 @@
             <code class="inline-code">/etc/caddy/Caddyfile</code> enforces a bearer token:
             <strong>port {{ help.ports.lmstudio }}</strong> for LM Studio, <strong>port {{ help.ports.lemonade }}</strong> for Lemonade, <strong>port {{ help.ports.vllm }}</strong> for vLLM,
             <strong>port {{ help.ports.kobold }}</strong> for KoboldCPP, <strong>port {{ help.ports.fastflowlm }}</strong> for FastFlowLM (the Ryzen AI NPU
-            runtime run standalone), and <strong>port {{ help.ports.llamacpp }}</strong> for llama.cpp.
+            runtime run standalone), <strong>port {{ help.ports.llamacpp }}</strong> for llama.cpp, and
+            <strong>port {{ help.ports.hearth_npu }}</strong> for Hearth-NPU (custom AMD XDNA2 AIE2P runtime).
             They all share the same CA cert below (Step 1), and OpenCode gets its own dedicated
             bearer token — baked into the auto-generated <code class="inline-code">opencode.jsonc</code>
             below (Step 2) — so OpenCode traffic is identified by its credential rather than a
@@ -178,6 +179,14 @@
             stays intact) behind <code class="inline-code">llamacpp-shim.service</code>
             (<code class="inline-code">127.0.0.1:13309</code>), so OpenCode and LAN/Tailscale
             requests appear in Live Logs and Metrics in real time.
+          </p>
+          <p class="hint">
+            <strong>Hearth-NPU (<code class="inline-code">port {{ help.ports.hearth_npu }}</code>):</strong>
+            runs custom 32-core AMD XDNA2 (AIE2P) + Zen 5 AVX-512 heterogeneous inference via
+            <code class="inline-code">hearth-npu.service</code> (<code class="inline-code">127.0.0.1:52630</code>)
+            behind <code class="inline-code">hearth-npu-shim.service</code>
+            (<code class="inline-code">127.0.0.1:13310</code>), reporting live tokens and timings into
+            Live Logs and Metrics.
           </p>
           <p class="hint">
             <strong>vLLM (<code class="inline-code">port {{ help.ports.vllm }}</code>):</strong>
