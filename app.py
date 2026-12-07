@@ -7270,9 +7270,17 @@ def api_conversation_chart(conversation_id, index):
 def api_stop_chat_generation(conversation_id):
     if chat_store.get_conversation(conversation_id, session["user_id"]) is None:
         return jsonify({"error": "not found"}), 404
-    job = chat_jobs.registry.get(session["user_id"], conversation_id)
+    user_id = session["user_id"]
+    job = chat_jobs.registry.get(user_id, conversation_id)
     if job and job.status == "running":
-        job.cancel.set()
+        job.request_stop()
+    else:
+        # Also cancel any active webui-chat live request owned by this user (e.g. if the
+        # request was still waiting before ChatJob registered or started via /api/chat).
+        for row in live_requests.snapshot(limit=50, viewer_id=user_id):
+            if row.get("status") == "streaming" and row.get("can_cancel"):
+                if live_requests.cancel(row["id"], owner_id=user_id):
+                    _abort_backend_request(row.get("backend"), row.get("model"))
     return jsonify({"ok": True})
 
 
@@ -8231,7 +8239,26 @@ def api_chat():
                 max_tokens=max_tokens, is_npu=is_npu, owner_id=user_id,
             )
             cancel_event = live_requests.cancel_event(live_id)
+            stream_cancel_hooks: list = []
+
+            def _register_stream_hook(fn):
+                if callable(fn):
+                    stream_cancel_hooks.append(fn)
+                    if job is not None:
+                        job.add_cancel_hook(fn)
+
+            def _abort_chat_upstream():
+                _abort_backend_request(backend_name, model)
+                for fn in list(stream_cancel_hooks):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+
+            live_requests.set_cancel_callback(live_id, _abort_chat_upstream)
             if job is not None:
+                job.add_cancel_hook(lambda: live_requests.cancel(live_id, owner_id=user_id, allow_admin=True))
+                job.add_cancel_hook(_abort_chat_upstream)
                 # The conversation Stop button sets job.cancel, but the metrics page's
                 # live-request stop sets the registry event above; stopping must work
                 # from either side. Without combining both, the live-request lookout
@@ -8285,7 +8312,12 @@ def api_chat():
                         max_tokens=max_tokens,
                         **extra_kwargs,
                     )
-                    backend_lines = chat_jobs.cancelable_lines(backend_lines, cancel_event)
+                    backend_lines = chat_jobs.cancelable_lines(
+                        backend_lines,
+                        cancel_event,
+                        on_cancel=_abort_chat_upstream,
+                        register_hook=_register_stream_hook,
+                    )
                     # Small quantized LM Studio and Lemonade/llama.cpp models can collapse
                     # into a run of one punctuation token (confirmed live with endless '/'
                     # from nullsumlabs-qwen3.8-9b-coder). Buffer those backends' rounds so
@@ -8304,6 +8336,16 @@ def api_chat():
                                 pass
                         result_queue.put(f"{line}\n\n")
                         if obj:
+                            pp = obj.get("prompt_progress")
+                            if (
+                                isinstance(pp, dict)
+                                and all(type(pp.get(k)) is int and pp[k] >= 0 for k in ("processed", "cache", "total"))
+                            ):
+                                live_requests.update(
+                                    live_id,
+                                    delta_chars=0,
+                                    prompt_progress={"processed": pp["processed"], "cache": pp["cache"], "total": pp["total"]},
+                                )
                             try:
                                 choice = obj["choices"][0]
                                 delta_obj = choice["delta"]

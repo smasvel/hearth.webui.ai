@@ -309,6 +309,60 @@ class HearthNpuTests(unittest.TestCase):
             self.assertIn("<tool_call>", rendered)
             self.assertIn("<|im_start|>tool\n# Hearth", rendered)
 
+    def test_prefix_disk_cache_lookup_supersede_and_lru_eviction(self):
+        import tempfile
+        from hearth_npu.qwen4_engine import _PrefixDiskCache, _tokens_hash
+
+        # Confirm rebuilt libhearth_npu.so exports the binary prefix file API
+        engine = NpuGemmEngine()
+        self.assertIsNotNone(engine._lib)
+        self.assertTrue(hasattr(engine._lib, "hearth_qwen4_save_prefix_file"))
+        self.assertTrue(hasattr(engine._lib, "hearth_qwen4_load_prefix_file"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "Qwen4-35B-A3B-NPU2"
+            # Small max_bytes so we can deterministically trigger LRU eviction
+            disk = _PrefixDiskCache(cache_dir, max_bytes=25_000, enabled=True)
+
+            sys_tokens = list(range(100, 400))  # 300 tokens (system prefix)
+            sys_key = _tokens_hash(sys_tokens)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            disk.cache_file(sys_key).write_bytes(b"HNPUPFX2" + b"\x00" * 6000)
+            self.assertTrue(disk.record_saved(sys_key, sys_tokens, kind="system"))
+
+            sess_a1 = sys_tokens + list(range(1000, 1200))  # 500 tokens
+            key_a1 = _tokens_hash(sess_a1)
+            disk.cache_file(key_a1).write_bytes(b"HNPUPFX2" + b"\x00" * 6000)
+            self.assertTrue(disk.record_saved(key_a1, sess_a1, kind="session"))
+
+            # Extend session A1 -> A2; should supersede A1 on disk while preserving system entry
+            sess_a2 = sess_a1 + list(range(2000, 2150))  # 650 tokens
+            key_a2 = _tokens_hash(sess_a2)
+            disk.cache_file(key_a2).write_bytes(b"HNPUPFX2" + b"\x00" * 6000)
+            self.assertTrue(disk.record_saved(key_a2, sess_a2, kind="session", supersede_key=key_a1))
+            self.assertFalse(disk.has_key(key_a1))
+            self.assertTrue(disk.has_key(key_a2))
+            self.assertTrue(disk.has_key(sys_key))
+
+            # Reload from disk (simulating service restart) and verify longest exact match
+            disk2 = _PrefixDiskCache(cache_dir, max_bytes=25_000, enabled=True)
+            prompt_resume = sess_a2 + [9999, 9998]
+            matches = disk2.find_candidates(prompt_resume, min_len=0)
+            self.assertEqual(len(matches), 2)
+            self.assertEqual(matches[0][0], key_a2)
+            self.assertEqual(matches[0][1], len(sess_a2))
+            self.assertEqual(matches[1][0], sys_key)
+            self.assertEqual(matches[1][1], len(sys_tokens))
+
+            # Adding another large session triggers LRU eviction of older session, keeping system entry
+            sess_b = sys_tokens + list(range(5000, 5200))
+            key_b = _tokens_hash(sess_b)
+            disk2.cache_file(key_b).write_bytes(b"HNPUPFX2" + b"\x00" * 12_000)
+            self.assertTrue(disk2.record_saved(key_b, sess_b, kind="session"))
+            self.assertTrue(disk2.has_key(sys_key))
+            self.assertTrue(disk2.has_key(key_b))
+            self.assertFalse(disk2.has_key(key_a2))
+
     def test_live_npu_execution_when_memlock_permits(self):
         ml = memlock_status()
         if not ml["ok"]:

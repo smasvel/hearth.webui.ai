@@ -16,6 +16,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -928,6 +929,57 @@ void q4k_moe_down_8exp_cpu(const uint8_t *const *w_ptrs,
 #endif
 }
 
+// Fast AVX-512 dot products and AXPY for Sparse Indexer (128-dim) and Full GQA (256-dim).
+inline float dot128_f32(const float *a, const float *b) {
+#if defined(__AVX512F__)
+    __m512 s0 = _mm512_setzero_ps();
+    __m512 s1 = _mm512_setzero_ps();
+    for (int i = 0; i < 128; i += 32) {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), s1);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+#else
+    float acc = 0.0f;
+    for (int i = 0; i < 128; ++i) acc += a[i] * b[i];
+    return acc;
+#endif
+}
+
+inline float dot256_f32(const float *a, const float *b) {
+#if defined(__AVX512F__)
+    __m512 s0 = _mm512_setzero_ps();
+    __m512 s1 = _mm512_setzero_ps();
+    __m512 s2 = _mm512_setzero_ps();
+    __m512 s3 = _mm512_setzero_ps();
+    for (int i = 0; i < 256; i += 64) {
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), s0);
+        s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), s1);
+        s2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 32), _mm512_loadu_ps(b + i + 32), s2);
+        s3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 48), _mm512_loadu_ps(b + i + 48), s3);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
+#else
+    float acc = 0.0f;
+    for (int i = 0; i < 256; ++i) acc += a[i] * b[i];
+    return acc;
+#endif
+}
+
+inline void axpy256_f32(float alpha, const float *x, float *y) {
+#if defined(__AVX512F__)
+    const __m512 va = _mm512_set1_ps(alpha);
+    for (int i = 0; i < 256; i += 64) {
+        _mm512_storeu_ps(y + i, _mm512_fmadd_ps(va, _mm512_loadu_ps(x + i), _mm512_loadu_ps(y + i)));
+        _mm512_storeu_ps(y + i + 16, _mm512_fmadd_ps(va, _mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(y + i + 16)));
+        _mm512_storeu_ps(y + i + 32, _mm512_fmadd_ps(va, _mm512_loadu_ps(x + i + 32), _mm512_loadu_ps(y + i + 32)));
+        _mm512_storeu_ps(y + i + 48, _mm512_fmadd_ps(va, _mm512_loadu_ps(x + i + 48), _mm512_loadu_ps(y + i + 48)));
+    }
+#else
+    for (int i = 0; i < 256; ++i) y[i] += alpha * x[i];
+#endif
+}
+
 // Fast AVX-512 single-head DeltaNet state update (128x128 S matrix kept hot in L1 registers).
 inline void deltanet_update_head_128(float *S,
                                      const float *qh,
@@ -1644,6 +1696,8 @@ struct PersistentNpuWorker {
 
 }  // namespace
 
+constexpr int kMaxPrefixSlots = 8;
+
 struct PrefixSnapshot {
     bool valid = false;
     std::array<DeltaNetState, kNumLayers> dn_states;
@@ -1671,7 +1725,7 @@ struct hearth_qwen4_ctx {
     std::array<KvCache, kNumLayers> kv_caches;
     std::vector<float> ple_conv_hist;  // 10 x 8192
     std::vector<int32_t> token_history;
-    std::array<PrefixSnapshot, 2> prefix_slots;
+    std::array<PrefixSnapshot, kMaxPrefixSlots> prefix_slots;
     std::atomic<int> cancel_flag{0};
 
     // Reusable NPU output scratch buffers (zero heap allocations in hot loop)
@@ -2673,6 +2727,8 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
 
                 std::array<float, 128> idx_k_arr{};
                 matvec_f32(lw.idx_k_proj.data(), cur, idx_k_arr.data(), 128, kHidden);
+                // Pre-normalize idx_k once at push time so Sparse Indexer never recomputes RMSNorm O(T^2).
+                rms_norm_vec(idx_k_arr.data(), lw.idx_k_norm.data(), idx_k_arr.data(), 128);
 
                 auto &kv = ctx->kv_caches[l];
                 kv.k.push_back(k_arr);
@@ -2688,13 +2744,14 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                     for (int h = 0; h < 4; ++h) rms_norm_vec(idx_q + h * 128, lw.idx_q_norm.data(), idx_q + h * 128, 128);
                     apply_partial_rope_inplace(idx_q, 4, 128, pos);
                     std::vector<std::pair<float, size_t>> scored(T);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
                     for (size_t t = 0; t < T; ++t) {
-                        float kn[128];
-                        rms_norm_vec(kv.idx_k[t].data(), lw.idx_k_norm.data(), kn, 128);
+                        const float *kn = kv.idx_k[t].data();
                         float sc = 0.0f;
                         for (int h = 0; h < 4; ++h) {
-                            float dot = 0.0f;
-                            for (int d = 0; d < 128; ++d) dot += kn[d] * idx_q[h * 128 + d];
+                            const float dot = dot128_f32(kn, idx_q + h * 128);
                             if (dot > 0.0f) sc += dot;
                         }
                         scored[t] = {sc, t};
@@ -2718,9 +2775,7 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                     float max_s = -1e30f;
                     for (size_t i = 0; i < n_act; ++i) {
                         const float *kh = kv.k[active_pos[i]].data() + kv_h * 256;
-                        float dot = 0.0f;
-                        for (int d = 0; d < 256; ++d) dot += qh[d] * kh[d];
-                        float s = dot * kKqScale;
+                        const float s = dot256_f32(qh, kh) * kKqScale;
                         scores[i] = s;
                         if (s > max_s) max_s = s;
                     }
@@ -2730,11 +2785,11 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                         sum_e += scores[i];
                     }
                     const float inv_e = 1.0f / sum_e;
-                    float ctx_h[256] = {0.0f};
+                    alignas(64) float ctx_h[256] = {0.0f};
                     for (size_t i = 0; i < n_act; ++i) {
                         const float p = scores[i] * inv_e;
                         const float *vh = kv.v[active_pos[i]].data() + kv_h * 256;
-                        for (int d = 0; d < 256; ++d) ctx_h[d] += p * vh[d];
+                        axpy256_f32(p, vh, ctx_h);
                     }
                     for (int d = 0; d < 256; ++d) {
                         attn_gated_f32[h * 256 + d] = ctx_h[d] * sigmoid_f(q_gate[h * 256 + d]);
@@ -2826,7 +2881,7 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
 }
 
 int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot) {
-    if (!ctx || slot < 0 || slot >= 2) return -1;
+    if (!ctx || slot < 0 || slot >= kMaxPrefixSlots) return -1;
     auto &snap = ctx->prefix_slots[slot];
     for (int l = 0; l < kNumLayers; ++l) {
         if ((l % 4) == 3) {
@@ -2842,7 +2897,7 @@ int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot) {
 }
 
 int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot) {
-    if (!ctx || slot < 0 || slot >= 2) return -1;
+    if (!ctx || slot < 0 || slot >= kMaxPrefixSlots) return -1;
     const auto &snap = ctx->prefix_slots[slot];
     if (!snap.valid) return -1;
     for (int l = 0; l < kNumLayers; ++l) {
@@ -2855,6 +2910,142 @@ int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot) {
     ctx->ple_conv_hist = snap.ple_conv_hist;
     ctx->token_history = snap.token_history;
     return static_cast<int>(ctx->token_history.size());
+}
+
+int hearth_qwen4_save_prefix_file(hearth_qwen4_ctx *ctx, const char *path) {
+    if (!ctx || !path || !*path) return -1;
+    const std::string tmp_path = std::string(path) + ".tmp";
+    try {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return -1;
+        const char magic[8] = {'H', 'N', 'P', 'U', 'P', 'F', 'X', '2'};
+        const uint32_t num_layers = static_cast<uint32_t>(kNumLayers);
+        const uint32_t tok_count = static_cast<uint32_t>(ctx->token_history.size());
+        const uint32_t ple_floats = static_cast<uint32_t>(ctx->ple_conv_hist.size());
+        out.write(magic, 8);
+        out.write(reinterpret_cast<const char *>(&num_layers), sizeof(num_layers));
+        out.write(reinterpret_cast<const char *>(&tok_count), sizeof(tok_count));
+        out.write(reinterpret_cast<const char *>(&ple_floats), sizeof(ple_floats));
+        if (tok_count > 0) {
+            out.write(reinterpret_cast<const char *>(ctx->token_history.data()),
+                      static_cast<std::streamsize>(tok_count) * sizeof(int32_t));
+        }
+        if (ple_floats > 0) {
+            out.write(reinterpret_cast<const char *>(ctx->ple_conv_hist.data()),
+                      static_cast<std::streamsize>(ple_floats) * sizeof(float));
+        }
+        for (int l = 0; l < kNumLayers; ++l) {
+            if ((l % 4) == 3) {
+                const auto &kv = ctx->kv_caches[l];
+                const uint32_t kv_len = static_cast<uint32_t>(kv.k.size());
+                out.write(reinterpret_cast<const char *>(&kv_len), sizeof(kv_len));
+                if (kv_len > 0) {
+                    out.write(reinterpret_cast<const char *>(kv.k.data()),
+                              static_cast<std::streamsize>(kv_len) * 512 * sizeof(float));
+                    out.write(reinterpret_cast<const char *>(kv.v.data()),
+                              static_cast<std::streamsize>(kv_len) * 512 * sizeof(float));
+                    out.write(reinterpret_cast<const char *>(kv.idx_k.data()),
+                              static_cast<std::streamsize>(kv_len) * 128 * sizeof(float));
+                }
+            } else {
+                const auto &dn = ctx->dn_states[l];
+                const uint32_t conv_n = static_cast<uint32_t>(dn.conv_state.size());
+                const uint32_t ssm_n = static_cast<uint32_t>(dn.ssm_state.size());
+                out.write(reinterpret_cast<const char *>(&conv_n), sizeof(conv_n));
+                out.write(reinterpret_cast<const char *>(&ssm_n), sizeof(ssm_n));
+                if (conv_n > 0) {
+                    out.write(reinterpret_cast<const char *>(dn.conv_state.data()),
+                              static_cast<std::streamsize>(conv_n) * sizeof(float));
+                }
+                if (ssm_n > 0) {
+                    out.write(reinterpret_cast<const char *>(dn.ssm_state.data()),
+                              static_cast<std::streamsize>(ssm_n) * sizeof(float));
+                }
+            }
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::remove(tmp_path.c_str());
+            return -1;
+        }
+        out.close();
+        if (std::rename(tmp_path.c_str(), path) != 0) {
+            std::remove(tmp_path.c_str());
+            return -1;
+        }
+        return static_cast<int>(tok_count);
+    } catch (...) {
+        std::remove(tmp_path.c_str());
+        return -1;
+    }
+}
+
+int hearth_qwen4_load_prefix_file(hearth_qwen4_ctx *ctx, const char *path) {
+    if (!ctx || !path || !*path) return -1;
+    try {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return -1;
+        char magic[8] = {};
+        uint32_t num_layers = 0, tok_count = 0, ple_floats = 0;
+        in.read(magic, 8);
+        in.read(reinterpret_cast<char *>(&num_layers), sizeof(num_layers));
+        in.read(reinterpret_cast<char *>(&tok_count), sizeof(tok_count));
+        in.read(reinterpret_cast<char *>(&ple_floats), sizeof(ple_floats));
+        if (!in.good() || std::memcmp(magic, "HNPUPFX2", 8) != 0 ||
+            num_layers != static_cast<uint32_t>(kNumLayers) || ple_floats != 10u * 8192u) {
+            return -1;
+        }
+        std::vector<int32_t> tok_hist(tok_count);
+        std::vector<float> ple_hist(ple_floats);
+        if (tok_count > 0) {
+            in.read(reinterpret_cast<char *>(tok_hist.data()),
+                    static_cast<std::streamsize>(tok_count) * sizeof(int32_t));
+        }
+        in.read(reinterpret_cast<char *>(ple_hist.data()),
+                static_cast<std::streamsize>(ple_floats) * sizeof(float));
+        std::array<DeltaNetState, kNumLayers> new_dn;
+        std::array<KvCache, kNumLayers> new_kv;
+        for (int l = 0; l < kNumLayers; ++l) {
+            if ((l % 4) == 3) {
+                uint32_t kv_len = 0;
+                in.read(reinterpret_cast<char *>(&kv_len), sizeof(kv_len));
+                if (!in.good() || kv_len != tok_count) return -1;
+                new_kv[l].k.resize(kv_len);
+                new_kv[l].v.resize(kv_len);
+                new_kv[l].idx_k.resize(kv_len);
+                if (kv_len > 0) {
+                    in.read(reinterpret_cast<char *>(new_kv[l].k.data()),
+                            static_cast<std::streamsize>(kv_len) * 512 * sizeof(float));
+                    in.read(reinterpret_cast<char *>(new_kv[l].v.data()),
+                            static_cast<std::streamsize>(kv_len) * 512 * sizeof(float));
+                    in.read(reinterpret_cast<char *>(new_kv[l].idx_k.data()),
+                            static_cast<std::streamsize>(kv_len) * 128 * sizeof(float));
+                }
+            } else {
+                uint32_t conv_n = 0, ssm_n = 0;
+                in.read(reinterpret_cast<char *>(&conv_n), sizeof(conv_n));
+                in.read(reinterpret_cast<char *>(&ssm_n), sizeof(ssm_n));
+                if (!in.good() || conv_n != 4u * 8192u || ssm_n != 32u * 128u * 128u) return -1;
+                new_dn[l].conv_state.resize(conv_n);
+                new_dn[l].ssm_state.resize(ssm_n);
+                in.read(reinterpret_cast<char *>(new_dn[l].conv_state.data()),
+                        static_cast<std::streamsize>(conv_n) * sizeof(float));
+                in.read(reinterpret_cast<char *>(new_dn[l].ssm_state.data()),
+                        static_cast<std::streamsize>(ssm_n) * sizeof(float));
+            }
+            if (!in.good()) return -1;
+        }
+        ctx->token_history = std::move(tok_hist);
+        ctx->ple_conv_hist = std::move(ple_hist);
+        for (int l = 0; l < kNumLayers; ++l) {
+            if ((l % 4) == 3) ctx->kv_caches[l] = std::move(new_kv[l]);
+            else ctx->dn_states[l] = std::move(new_dn[l]);
+        }
+        return static_cast<int>(ctx->token_history.size());
+    } catch (...) {
+        return -1;
+    }
 }
 
 void hearth_qwen4_set_cancel(hearth_qwen4_ctx *ctx, int cancelled) {
@@ -3064,6 +3255,8 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                         std::memcpy(k_arr.data(), k_batch[m], 512 * sizeof(float));
                         std::memcpy(v_arr.data(), v_batch[m], 512 * sizeof(float));
                         std::memcpy(idx_k_arr.data(), idx_k_batch[m], 128 * sizeof(float));
+                        // Pre-normalize idx_k once at push time so Sparse Indexer avoids O(T^2) RMSNorms.
+                        rms_norm_vec(idx_k_arr.data(), lw.idx_k_norm.data(), idx_k_arr.data(), 128);
 
                         float *q_f = q_all.data() + static_cast<size_t>(m) * 8192;
                         const float *q_gate = q_f + 4096;
@@ -3085,13 +3278,14 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                             for (int h = 0; h < 4; ++h) rms_norm_vec(idx_q + h * 128, lw.idx_q_norm.data(), idx_q + h * 128, 128);
                             apply_partial_rope_inplace(idx_q, 4, 128, pos_m);
                             std::vector<std::pair<float, size_t>> scored(T);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
                             for (size_t t = 0; t < T; ++t) {
-                                float kn[128];
-                                rms_norm_vec(kv.idx_k[t].data(), lw.idx_k_norm.data(), kn, 128);
+                                const float *kn = kv.idx_k[t].data();
                                 float sc = 0.0f;
                                 for (int h = 0; h < 4; ++h) {
-                                    float dot = 0.0f;
-                                    for (int d = 0; d < 128; ++d) dot += kn[d] * idx_q[h * 128 + d];
+                                    const float dot = dot128_f32(kn, idx_q + h * 128);
                                     if (dot > 0.0f) sc += dot;
                                 }
                                 scored[t] = {sc, t};
@@ -3114,20 +3308,18 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                             float max_s = -1e30f;
                             for (size_t i = 0; i < n_act; ++i) {
                                 const float *kh = kv.k[active_pos[i]].data() + kv_h * 256;
-                                float dot = 0.0f;
-                                for (int d = 0; d < 256; ++d) dot += qh[d] * kh[d];
-                                float s = dot * kKqScale;
+                                const float s = dot256_f32(qh, kh) * kKqScale;
                                 scores[i] = s;
                                 if (s > max_s) max_s = s;
                             }
                             float sum_e = 0.0f;
                             for (size_t i = 0; i < n_act; ++i) { scores[i] = std::exp(scores[i] - max_s); sum_e += scores[i]; }
                             const float inv_e = 1.0f / sum_e;
-                            float ctx_h[256] = {0.0f};
+                            alignas(64) float ctx_h[256] = {0.0f};
                             for (size_t i = 0; i < n_act; ++i) {
                                 const float p = scores[i] * inv_e;
                                 const float *vh = kv.v[active_pos[i]].data() + kv_h * 256;
-                                for (int d = 0; d < 256; ++d) ctx_h[d] += p * vh[d];
+                                axpy256_f32(p, vh, ctx_h);
                             }
                             for (int d = 0; d < 256; ++d) ag[h * 256 + d] = ctx_h[d] * sigmoid_f(q_gate[h * 256 + d]);
                         }

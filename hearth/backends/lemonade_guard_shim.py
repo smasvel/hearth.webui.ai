@@ -676,7 +676,7 @@ def _unload_before_implicit_load(model_id: str) -> None:
         raise RuntimeError(f"Could not unload the active Lemonade model before loading '{model_id}': {exc}") from exc
 
 
-_UPSTREAM_IDLE_KEEPALIVE_SECONDS = 10.0
+_UPSTREAM_IDLE_KEEPALIVE_SECONDS = 3.0
 _STREAM_END = object()
 
 
@@ -852,7 +852,7 @@ def chat_completions():
             try:
                 for raw_line in _flm_stream_lines(reader, model) if is_npu and upstream.ok else reader:
                     if raw_line is None:
-                        if live_report.is_cancelled(live_id):
+                        if live_report.is_cancelled(live_id) is True:
                             cancelled = True
                             failure_status = 499
                             break
@@ -986,7 +986,7 @@ def chat_completions():
                         if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        ):
+                        ) is True:
                             pending_chars = 0
                             pending_content = []
                             cancelled = True

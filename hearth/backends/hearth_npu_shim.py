@@ -33,7 +33,7 @@ _HOP_BY_HOP = {
     "content-encoding", "content-length", "host",
 }
 
-_KEEPALIVE_INTERVAL_SECONDS = 15.0
+_KEEPALIVE_INTERVAL_SECONDS = 2.0
 
 
 class _KeepaliveLineReader:
@@ -180,6 +180,16 @@ def _apply_model_defaults(body: dict) -> str:
         elif resolved in overrides:
             body["enable_thinking"] = overrides[resolved]
     return prefixed if resolved else (raw_model or "hearth-npu")
+
+
+def _extract_prompt_progress(obj: dict) -> dict | None:
+    raw = obj.get("prompt_progress")
+    if not isinstance(raw, dict):
+        return None
+    fields = ("processed", "cache", "total")
+    if all(type(raw.get(k)) is int and raw[k] >= 0 for k in fields):
+        return {k: raw[k] for k in fields}
+    return None
 
 
 def _extract_usage(obj: dict) -> tuple[int | None, int | None]:
@@ -514,7 +524,7 @@ def _proxy_chat(path: str):
                     try:
                         for line in reader:
                             if line is None:
-                                if req_id and live_report.is_cancelled(req_id):
+                                if req_id and live_report.is_cancelled(req_id) is True:
                                     status = "cancelled"
                                     http_status = 499
                                     hearth_npu.cancel_active(model_label)
@@ -523,11 +533,24 @@ def _proxy_chat(path: str):
                                 yield b": keepalive\n\n"
                                 continue
                             text_line = line.decode("utf-8", errors="replace")
+                            suppress_line = False
                             if text_line.startswith("data:"):
                                 payload_str = text_line[5:].strip()
                                 if payload_str and payload_str != "[DONE]":
                                     try:
                                         chunk = json.loads(payload_str)
+                                        progress = _extract_prompt_progress(chunk) if isinstance(chunk, dict) else None
+                                        if progress is not None:
+                                            if req_id and live_report.update(
+                                                req_id, delta_chars=0, prompt_progress=progress
+                                            ) is True:
+                                                status = "cancelled"
+                                                http_status = 499
+                                                hearth_npu.cancel_active(model_label)
+                                                reader.close()
+                                                return
+                                            if not chunk.get("choices") and not chunk.get("usage") and not chunk.get("error"):
+                                                suppress_line = True
                                         pt, ct = _extract_usage(chunk)
                                         if pt is not None:
                                             prompt_tokens = pt
@@ -567,7 +590,7 @@ def _proxy_chat(path: str):
                                                 parts.append(s_piece)
                                                 output_tokens = max(output_tokens, len(parts))
                                                 if req_id:
-                                                    if live_report.update(req_id, delta_chars=len(s_piece), delta_content=s_piece):
+                                                    if live_report.update(req_id, delta_chars=len(s_piece), delta_content=s_piece) is True:
                                                         status = "cancelled"
                                                         http_status = 499
                                                         hearth_npu.cancel_active(model_label)
@@ -575,6 +598,9 @@ def _proxy_chat(path: str):
                                                         return
                                     except ValueError:
                                         pass
+                            if suppress_line:
+                                yield b": keepalive\n\n"
+                                continue
                             yield line + b"\n"
                     finally:
                         reader.close()

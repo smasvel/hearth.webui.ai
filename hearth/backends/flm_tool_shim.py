@@ -1465,7 +1465,7 @@ def chat_completions():
                         if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        ):
+                        ) is True:
                             pending_chars = 0
                             pending_content = []
                             cancelled = True

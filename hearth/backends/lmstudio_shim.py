@@ -57,7 +57,7 @@ _load_lock = threading.Lock()
 
 # Tool-call streams are buffered until repair finishes, so clients would otherwise see
 # no bytes for the whole generation. An SSE comment keeps their idle timer from firing.
-SSE_KEEPALIVE_SECONDS = 15
+SSE_KEEPALIVE_SECONDS = 3
 _KEEPALIVE = b": keepalive\n\n"
 _UPSTREAM_DONE = object()
 
@@ -415,7 +415,7 @@ def chat_completions():
                          else upstream.iter_lines(chunk_size=1))
                 for raw_line in lines:
                     if raw_line is None:
-                        if live_report.is_cancelled(live_id):
+                        if live_report.is_cancelled(live_id) is True:
                             cancelled = True
                             break
                         yield _KEEPALIVE
@@ -445,7 +445,7 @@ def chat_completions():
                         reasoning_text = delta.get('reasoning_content') or delta.get('reasoning')
                         if isinstance(reasoning_text, str):
                             if live_report.update(live_id, delta_chars=len(reasoning_text),
-                                                  delta_content=reasoning_text):
+                                                  delta_content=reasoning_text) is True:
                                 cancelled = True
                                 break
                         yield wire_line + b'\n'
@@ -492,7 +492,7 @@ def chat_completions():
                         if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        ):
+                        ) is True:
                             pending_chars = 0
                             pending_content = []
                             cancelled = True

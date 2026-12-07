@@ -364,6 +364,8 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
             stream=True,
             timeout=(10, 900),
         ) as response:
+            from hearth.core import chat_jobs
+            chat_jobs.register_active_response(response)
             if response.status_code >= 400:
                 detail = (response.text or "").strip()
                 raise HearthNpuError(f"Hearth-NPU returned HTTP {response.status_code}: {detail[:500]}")

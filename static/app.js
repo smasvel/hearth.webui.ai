@@ -778,9 +778,21 @@
     chatInput.focus();
   }
 
+  let stoppingGeneration = false;
+  let lastEscAt = 0;
+  let escResetTimer = null;
+  let startTurnController = null;
+
   function setChatBusy(value, stopping = false) {
     busy = value;
+    stoppingGeneration = Boolean(value && stopping);
+    if (!value || stopping) {
+      lastEscAt = 0;
+      clearTimeout(escResetTimer);
+      escResetTimer = null;
+    }
     sendBtn.textContent = value ? (stopping ? "Stopping…" : "Stop") : "Send";
+    sendBtn.title = value ? "Stop response (or press Esc twice)" : "";
     sendBtn.classList.toggle("stop-btn", value);
     sendBtn.disabled = stopping;
   }
@@ -1851,6 +1863,14 @@
   async function stopGeneration() {
     const id = currentConversationId;
     if (!id) return;
+    lastEscAt = 0;
+    clearTimeout(escResetTimer);
+    escResetTimer = null;
+    if (startTurnController) {
+      try { startTurnController.abort(); } catch (_) {}
+      startTurnController = null;
+    }
+    cancelChatSpeech();
     setChatBusy(true, true);
     try {
       const res = await fetch(`/api/conversations/${id}/generation/stop`, { method: "POST" });
@@ -1863,6 +1883,38 @@
       }
     }
   }
+
+  // Pressing Esc twice within 900ms cancels any active streaming or waiting chat request
+  // across all backends (including Hearth-NPU, LM Studio, Lemonade, FastFlowLM, llama.cpp,
+  // KoboldCPP, vLLM, Q38-ROCm, and opencode.ai).
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.repeat || e.defaultPrevented) return;
+    const overlayOpen = (
+      (codeModalOverlay && !codeModalOverlay.classList.contains("hidden"))
+      || Boolean(document.querySelector(".modal-overlay:not(.hidden), .help-drawer.open, .model-search-dropdown:not([hidden])"))
+      || Boolean(document.activeElement && document.activeElement.closest(".msg-edit-box"))
+    );
+    if (overlayOpen || !busy || stoppingGeneration) {
+      lastEscAt = 0;
+      clearTimeout(escResetTimer);
+      escResetTimer = null;
+      return;
+    }
+    const now = Date.now();
+    if (lastEscAt && (now - lastEscAt) <= 900) {
+      e.preventDefault();
+      stopGeneration();
+      return;
+    }
+    lastEscAt = now;
+    sendBtn.textContent = "Press Esc again";
+    clearTimeout(escResetTimer);
+    escResetTimer = setTimeout(() => {
+      lastEscAt = 0;
+      escResetTimer = null;
+      if (busy && !stoppingGeneration) sendBtn.textContent = "Stop";
+    }, 900);
+  });
 
   chatForm.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1957,13 +2009,19 @@
         requestBody.append("payload", JSON.stringify(payload));
         documents.forEach(file => requestBody.append("documents", file, file.name));
       }
+      if (startTurnController) {
+        try { startTurnController.abort(); } catch (_) {}
+      }
+      startTurnController = new AbortController();
       const res = await fetch("/api/chat/start", {
         method: "POST",
         // max_tokens is intentionally omitted so the server applies the admin-configured
         // default (Settings -> Chat request limits); sending a hardcoded value here would
         // silently ignore that setting.
         body: requestBody,
+        signal: startTurnController.signal,
       });
+      startTurnController = null;
       const data = await res.json();
       if (currentConversationId !== id || conversationViewVersion !== version) return;
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -1972,7 +2030,13 @@
       await loadConversation(id, { refresh: true });
       await fetchConversations();
     } catch (err) {
+      startTurnController = null;
       if (currentConversationId !== id || conversationViewVersion !== version) return;
+      if (err && err.name === "AbortError") {
+        setChatBusy(false);
+        await loadConversation(id, { refresh: true });
+        return;
+      }
       if (regenerationFallback) {
         history = regenerationFallback.originalHistory;
         msgWraps = regenerationFallback.originalWraps;

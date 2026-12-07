@@ -249,6 +249,11 @@ class NpuGemmEngine:
                 lib.hearth_qwen4_save_prefix.restype = ctypes.c_int
                 lib.hearth_qwen4_restore_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int]
                 lib.hearth_qwen4_restore_prefix.restype = ctypes.c_int
+            if hasattr(lib, "hearth_qwen4_save_prefix_file"):
+                lib.hearth_qwen4_save_prefix_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                lib.hearth_qwen4_save_prefix_file.restype = ctypes.c_int
+                lib.hearth_qwen4_load_prefix_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                lib.hearth_qwen4_load_prefix_file.restype = ctypes.c_int
             if hasattr(lib, "hearth_qwen4_set_cancel"):
                 lib.hearth_qwen4_set_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
                 lib.hearth_qwen4_set_cancel.restype = None

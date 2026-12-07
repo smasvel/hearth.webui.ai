@@ -47,7 +47,7 @@ runtime or optional hosted provider.
 | [vLLM](https://github.com/vllm-project/vllm) | Local model serving | Connect Hearth to a configured vLLM OpenAI-compatible endpoint |
 | [KoboldCPP](https://github.com/LostRuins/koboldcpp) | Local GGUF chat models | CPU or GPU execution supported by the installed build |
 | [FastFlowLM](https://github.com/ROCm/FastFlowLM) | Ryzen AI NPU chat models | Runs as a separate host service |
-| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models (`qwen4exp`, `qwen35`, `dense_transformer`) | Source in `hearth-npu/`; discovers `~/.local/share/hearth-npu/models` and `~/.config/flm/models`; includes **Tools → Hearth-NPU Converter** for local GGUFs, native OpenAI tool calling (OpenCode Build agent), 2-slot KV+DeltaNet prefix caching, and cooperative `/v1/cancel`; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
+| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models (`qwen4exp`, `qwen35`, `dense_transformer`) | Source in `hearth-npu/`; discovers `~/.local/share/hearth-npu/models` and `~/.config/flm/models`; includes **Tools → Hearth-NPU Converter** for local GGUFs, native OpenAI tool calling (OpenCode Build agent), 8-slot LRU RAM + persistent disk KV+DeltaNet+PLE prefix caching, live `prompt_progress`, and cooperative `/v1/cancel`; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
 | q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend served on `:8008` and Tailscale/LAN Caddy (`:8451`); see the setup guide |
 | [opencode.ai](https://opencode.ai) | Optional hosted chat and coding models | Account and plan access are managed by the provider |
 
@@ -65,7 +65,7 @@ Hearth ships with **Hearth-NPU** (`hearth-npu/`), a custom open-source inference
 - **C++20 heterogeneous XRT host engine & 40-layer Qwen4 runner** (`hearth-npu/src/npu_engine.cpp`, `hearth-npu/src/qwen4_runner.cpp`):
   - Persistent XRT pool with max-performance QoS (`gops=50000`, `dma_bandwidth=100`, `latency=1`), zero-copy pre-staged weight BOs, and double-queued 2-in-flight `xrt::run` hardware pipelining (`0` NPU evicts)
   - Lock-free work-stealing across all 32 AIE2P NPU cores and Zen 5 CPU cores with hand-written `AVX512_VNNI` (`vpdpwssd`) `Q8NX`/`Q4_K` kernels, `AVX512_BF16` (`_mm512_dpbf16_ps`) batched Hyper-Connections, and AVX-512 Gated DeltaNet state updates
-  - 2-slot KV + DeltaNet + PLE prefix caching (Slot 0 for static system + tool schemas, Slot 1 for rolling multi-turn context), cooperative mid-prefill/decode cancellation (`/v1/cancel`), and native OpenAI tool calling for OpenCode Build workflows (`read`, `edit`, `glob`, `grep`, `shell`)
+  - 8-slot LRU RAM + persistent binary disk KV + DeltaNet + PLE prefix caching (`~/.cache/hearth-npu/prefix_cache/` with incremental 4K checkpoints), live `prompt_progress` reporting, cooperative mid-prefill/decode cancellation (`/v1/cancel`), and native OpenAI tool calling for OpenCode Build workflows (`read`, `edit`, `glob`, `grep`, `shell`)
   - Measured on AMD Ryzen AI 9 HX 470 (`RyzenAI-npu4`, `Qwen4-35B-A3B-NPU2`): up to **`9.13 tok/s`** peak decode (**`8.43 tok/s`** sustained coding at `42.8%` / `21.4 TOPS` NPU) and **`40.18 tok/s`** prefill
 
 Build the AIE2P kernels and C++20 host library (`libhearth_npu.so`) from source:

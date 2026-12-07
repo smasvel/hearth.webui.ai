@@ -389,6 +389,8 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
             f"{base_url()}/v1/chat/completions", json=payload,
             headers=_headers(), stream=True, timeout=(10, 900),
         ) as response:
+            from hearth.core import chat_jobs
+            chat_jobs.register_active_response(response)
             if response.status_code >= 400:
                 detail = (response.text or "").strip()
                 raise Q38RocmError(

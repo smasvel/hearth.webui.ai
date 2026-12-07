@@ -1987,6 +1987,8 @@ def chat_stream(
             stream=True,
             timeout=(10, 600),
         ) as resp:
+            from hearth.core import chat_jobs
+            chat_jobs.register_active_response(resp)
             resp.raise_for_status()
             # Requests' 512-byte default buffers small token events during thinking.
             for line in resp.iter_lines(chunk_size=1):

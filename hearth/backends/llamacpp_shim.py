@@ -317,7 +317,7 @@ def chat_completions():
                         usage = obj["usage"]
                     progress = _extract_prompt_progress(obj)
                     if progress is not None:
-                        if live_report.update(live_id, delta_chars=0, prompt_progress=progress):
+                        if live_report.update(live_id, delta_chars=0, prompt_progress=progress) is True:
                             cancelled = True
                             break
                     choices = obj.get("choices") or []
@@ -346,7 +346,7 @@ def chat_completions():
                         if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        ):
+                        ) is True:
                             pending_chars = 0
                             pending_content = []
                             cancelled = True

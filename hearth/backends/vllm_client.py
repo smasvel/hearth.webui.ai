@@ -823,6 +823,8 @@ def chat_stream(
             # several minutes just to prefill before the first token streams.
             timeout=(10, 900),
         ) as resp:
+            from hearth.core import chat_jobs
+            chat_jobs.register_active_response(resp)
             if resp.status_code >= 400:
                 # raise_for_status()'s message is just "400 Client Error: Bad Request
                 # for url: ..." — the actually-useful reason is in the JSON body, which

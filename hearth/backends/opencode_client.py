@@ -227,6 +227,8 @@ def chat_stream(
             # from a distant provider must survive long enough to stream at all.
             timeout=(15, 1800),
         ) as response:
+            from hearth.core import chat_jobs
+            chat_jobs.register_active_response(response)
             if response.status_code >= 400:
                 raise OpenCodeError(_http_error(response))
             for line in response.iter_lines(chunk_size=1):

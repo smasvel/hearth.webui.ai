@@ -210,9 +210,11 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
 
 void hearth_qwen4_reset(hearth_qwen4_ctx *ctx);
 
-// Multi-turn KV + DeltaNet + PLE prefix cache (2 slots: 0=system+tools, 1=conversation).
+// Multi-turn KV + DeltaNet + PLE prefix cache (8 RAM slots + persistent binary disk checkpoints).
 int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot);
 int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot);
+int hearth_qwen4_save_prefix_file(hearth_qwen4_ctx *ctx, const char *path);
+int hearth_qwen4_load_prefix_file(hearth_qwen4_ctx *ctx, const char *path);
 void hearth_qwen4_set_cancel(hearth_qwen4_ctx *ctx, int cancelled);
 
 int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,

@@ -561,6 +561,8 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
     try:
         with requests.post(url, json=model_test_profiles.apply(payload, "fastflowlm"),
                            headers=headers, stream=True, timeout=(10, 900)) as resp:
+            from hearth.core import chat_jobs
+            chat_jobs.register_active_response(resp)
             if resp.status_code >= 400:
                 detail = ""
                 try:

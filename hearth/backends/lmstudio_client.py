@@ -485,6 +485,8 @@ def chat_stream(
             stream=True,
             timeout=(10, 600),
         ) as resp:
+            from hearth.core import chat_jobs
+            chat_jobs.register_active_response(resp)
             resp.raise_for_status()
             # Requests defaults to 512-byte chunks. Tiny SSE token events then sit
             # buffered until enough bytes accumulate, making Hearth look frozen.

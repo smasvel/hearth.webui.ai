@@ -257,16 +257,26 @@ Hearth chat, OpenCode, LAN shims, model tests, and agent relays) to cancel gener
 immediately and close the upstream stream, or click **Free model** on any completed,
 cancelled, or failed row for any local backend (LM Studio, Lemonade, Hearth-NPU, FastFlowLM,
 llama.cpp, KoboldCPP, vLLM, and Q38-ROCm) to unload that model from RAM, VRAM, or NPU.
+In Hearth **Chat** (and OpenCode Desktop), pressing `Esc` twice while a request is either
+waiting for its first token (prefill/loading) or actively streaming cancels the request
+immediately across all backends — closing the upstream HTTP socket and invoking native abort
+endpoints such as Hearth-NPU `POST /v1/cancel` and KoboldCPP `/api/extra/abort`.
 Hearth-NPU exposes `POST /v1/cancel` (and automatically cancels active generation on
 `POST /v1/unload`) so unloading a busy NPU model releases `/dev/accel/accel0` cleanly.
 Hearth-NPU also supports native OpenAI tool calling (`tools`, `tool_choice`, `role="tool"`
 results, and streaming/non-streaming `tool_calls` with Qwen4 XML & JSON `<tool_call>`
 parsing) and advertises `capabilities.tools = true` in generated OpenCode configs so
 OpenCode Desktop can run `read`, `edit`, `glob`, `grep`, and `bash` tools against
-Hearth-NPU models. The C++ Qwen4 runner maintains a 2-slot KV + DeltaNet prefix cache
-(Slot 0 for the static system+tools preamble, Slot 1 for the rolling conversation prefix)
-and `hearth-npu-shim` emits 15-second SSE keepalives during long initial prefills so
-multi-turn OpenCode Build sessions reuse the cached ~7K prefix across turns in seconds.
+Hearth-NPU models. The C++ Qwen4 runner maintains an 8-slot LRU RAM KV + DeltaNet + PLE
+prefix cache paired with a persistent binary disk prefix cache in
+`~/.cache/hearth-npu/prefix_cache/` (6 GiB default LRU cap, overrideable with
+`HEARTH_NPU_CACHE_DIR` and `HEARTH_NPU_PREFIX_CACHE_MAX_GB`). It saves both the static
+system+tools preamble and rolling per-session checkpoints (including incremental 4,096-token
+checkpoints during long cold prefills) so multi-turn and resumed OpenCode Build sessions
+restore in under a second even after switching projects, cancelling mid-prefill, or restarting
+`hearth-npu.service`. During prefill, Hearth-NPU streams live `prompt_progress` updates every
+256 tokens into **Live logs** while `hearth-npu-shim` keeps SSE connections warm with
+2-second keepalives.
 Administrators start model downloads individually. Hearth rejects batch download
 requests and new downloads while another model download is active. Chat and
 agent prompts can suggest models for an administrator to download.

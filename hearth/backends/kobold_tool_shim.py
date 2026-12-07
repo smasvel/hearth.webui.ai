@@ -275,7 +275,7 @@ def chat_completions():
                         now = time.monotonic()
                         if live_id and (now - last_check) >= 0.75:
                             last_check = now
-                            if live_report.is_cancelled(live_id):
+                            if live_report.is_cancelled(live_id) is True:
                                 cancelled = True
                                 break
                         if isinstance(line, str):

@@ -386,6 +386,58 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         self.assertIn("restart hearth-npu.service", models[1]["load_error"])
         self.assertEqual(models[1]["max_context_length"], 131072)
 
+    def test_shim_forwards_prompt_progress_and_emits_keepalive(self):
+        sse_lines = [
+            b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"Qwen4-35B-A3B-NPU2","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}',
+            b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"Qwen4-35B-A3B-NPU2","choices":[],"prompt_progress":{"processed":512,"cache":256,"total":2048}}',
+            b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"Qwen4-35B-A3B-NPU2","choices":[{"index":0,"delta":{"content":"Ready"},"finish_reason":null}]}',
+            b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"Qwen4-35B-A3B-NPU2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2048,"completion_tokens":1,"total_tokens":2049}}',
+            b"data: [DONE]",
+        ]
+
+        class _FakeResp:
+            status_code = 200
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_lines(self, chunk_size=1):
+                for ln in sse_lines:
+                    yield ln
+
+            def close(self):
+                pass
+
+        client = hearth_npu_shim.app.test_client()
+        with (
+            mock.patch.object(hearth_npu_shim, "_ensure_model_loaded"),
+            mock.patch.object(hearth_npu_shim.requests, "post", return_value=_FakeResp()),
+            mock.patch.object(hearth_npu_shim.live_report, "start", return_value=77),
+            mock.patch.object(hearth_npu_shim.live_report, "update", return_value=False) as mock_update,
+            mock.patch.object(hearth_npu_shim.live_report, "finish"),
+            mock.patch.object(hearth_npu_shim.live_report, "record_metric"),
+            mock.patch.object(hearth_npu_shim.npu_request_lock, "acquire", return_value=None),
+            mock.patch.object(hearth_npu_shim.npu_request_lock, "release"),
+        ):
+            resp = client.post(
+                "/v1/chat/completions",
+                json={"model": "Qwen4-35B-A3B-NPU2", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            )
+            body = resp.get_data(as_text=True)
+
+        self.assertEqual(resp.status_code, 200)
+        # Progress-only chunk is reported to Live Logs and converted into SSE keepalive for downstream SDKs
+        mock_update.assert_any_call(
+            77, delta_chars=0, prompt_progress={"processed": 512, "cache": 256, "total": 2048}
+        )
+        self.assertIn(": keepalive", body)
+        self.assertNotIn('"prompt_progress"', body)
+        self.assertIn('"content":"Ready"', body)
+
     def test_tools_page_template_renders_hearth_npu_converter(self):
         import app as hearth_app
         from flask import session

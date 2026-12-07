@@ -229,6 +229,63 @@ class LiveLogsKillAndFreeTests(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 409)
 
+    def test_cancelable_lines_unblocks_waiting_backend_and_closes_active_response(self):
+        import threading
+        from unittest.mock import Mock
+        from hearth.core import chat_jobs
+
+        cancel = threading.Event()
+        fake_resp = Mock()
+        fake_resp.raw = None
+        entered = threading.Event()
+        release = threading.Event()
+        on_cancel_called = threading.Event()
+
+        def slow_waiting_backend():
+            chat_jobs.register_active_response(fake_resp)
+            entered.set()
+            # Simulate a backend blocked indefinitely in prompt prefill before token 1.
+            release.wait(timeout=10.0)
+            yield "data: should-never-arrive"
+
+        def trigger_cancel():
+            entered.wait(timeout=2.0)
+            cancel.set()
+
+        t = threading.Thread(target=trigger_cancel, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        collected = list(chat_jobs.cancelable_lines(
+            slow_waiting_backend(),
+            cancel,
+            on_cancel=on_cancel_called.set,
+        ))
+        elapsed = time.monotonic() - t0
+        release.set()
+        t.join(timeout=2.0)
+
+        self.assertEqual(collected, [])
+        self.assertLess(elapsed, 1.5)
+        self.assertTrue(on_cancel_called.is_set())
+        fake_resp.close.assert_called()
+
+    def test_conversation_stop_triggers_chat_job_cancel_hooks_for_hearth_npu(self):
+        from unittest.mock import Mock
+        from hearth.core import chat_jobs
+
+        job = chat_jobs.ChatJob("admin-1", "conv-stop-1", "hearth-npu/Qwen4-35B-A3B-NPU2", "hi", 0)
+        abort_hook = Mock()
+        job.add_cancel_hook(abort_hook)
+        with patch.object(self.app_mod.chat_store, "get_conversation", return_value={"id": "conv-stop-1"}), \
+             patch.object(chat_jobs.registry, "get", return_value=job):
+            resp = self.client.post(
+                "/api/conversations/conv-stop-1/generation/stop",
+                headers=self.csrf_headers,
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(job.cancel.is_set())
+        abort_hook.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

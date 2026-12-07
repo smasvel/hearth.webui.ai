@@ -399,7 +399,21 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                         tools=active_tools,
                         tool_choice=tool_choice,
                     ):
-                        if ev["type"] == "token":
+                        if ev["type"] == "progress":
+                            prog_chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "prompt_progress": {
+                                    "processed": int(ev["processed"]),
+                                    "cache": int(ev["cache"]),
+                                    "total": int(ev["total"]),
+                                },
+                            }
+                            yield f"data: {json.dumps(prog_chunk, ensure_ascii=False)}\n\n"
+                        elif ev["type"] == "token":
                             yield from _emit_parsed_events(parser.feed(ev["text"]))
                         elif ev["type"] == "done":
                             yield from _emit_parsed_events(parser.finalize())
