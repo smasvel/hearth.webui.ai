@@ -3820,11 +3820,18 @@ def _test_loaded_reasoning_models():
     Model handoff certification must use live backend inventories so stale UI
     metadata cannot fail an otherwise successful handoff.
     """
-    clients = (("lmstudio", lms), ("lemonade", lemonade), ("vllm", vllm),
-               ("kobold", kobold), ("q38rocm", q38rocm), ("fastflowlm", fastflowlm))
+    clients = (
+        ("lmstudio", lms), ("lemonade", lemonade), ("vllm", vllm),
+        ("kobold", kobold), ("q38rocm", q38rocm), ("llamacpp", llamacpp),
+        ("fastflowlm", fastflowlm), ("hearth_npu", hearth_npu),
+    )
     loaded = []
     for backend, client in clients:
-        for model in client.list_models():
+        try:
+            models = client.list_models()
+        except Exception:
+            continue
+        for model in models:
             if model.get("state") == "loaded" and model.get("type") not in _SUPPORT_MODEL_TYPES:
                 loaded.append({**model, "backend": backend})
     return loaded

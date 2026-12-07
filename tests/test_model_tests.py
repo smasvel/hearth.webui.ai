@@ -858,6 +858,23 @@ class ModelHandoffVerificationTests(unittest.TestCase):
             loaded = app._test_loaded_reasoning_models()
         self.assertEqual([(m['backend'], m['id']) for m in loaded], [('lmstudio', 'target')])
 
+    def test_handoff_verification_includes_hearth_npu_and_llamacpp_even_if_lms_offline(self):
+        npu_live = {'id': 'hearth-npu/Qwen4-35B-A3B-NPU2', 'state': 'loaded', 'type': 'llm'}
+        llama_live = {'id': 'llamacpp/demo.gguf', 'state': 'loaded', 'type': 'llm'}
+        with patch.object(app.lms, 'list_models', side_effect=app.lms.LMStudioError('offline')), \
+             patch.object(app.lemonade, 'list_models', return_value=[]), \
+             patch.object(app.vllm, 'list_models', return_value=[]), \
+             patch.object(app.kobold, 'list_models', return_value=[]), \
+             patch.object(app.q38rocm, 'list_models', return_value=[]), \
+             patch.object(app.llamacpp, 'list_models', return_value=[llama_live]), \
+             patch.object(app.fastflowlm, 'list_models', return_value=[]), \
+             patch.object(app.hearth_npu, 'list_models', return_value=[npu_live]):
+            loaded = app._test_loaded_reasoning_models()
+        self.assertEqual(
+            [(m['backend'], m['id']) for m in loaded],
+            [('llamacpp', 'llamacpp/demo.gguf'), ('hearth_npu', 'hearth-npu/Qwen4-35B-A3B-NPU2')],
+        )
+
     def test_chat_question_calls_preserve_explicit_multi_select(self):
         schema = {'type': 'object', 'properties': {'questions': {'type': 'array', 'items': {
             'type': 'object', 'properties': {'question': {'type': 'string'},
