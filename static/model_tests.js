@@ -425,14 +425,118 @@
       if (result.rolled_back) statusCell.appendChild(document.createTextNode(" (rolled back)"));
       cell(row, "Seconds", typeof result.seconds === "number" ? result.seconds.toFixed(2) : "—", "test-number test-seconds");
       const detailsCell = cell(row, "Details", "", "test-details");
+      const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
       const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
-      if (detailText) {
+      if (fd || detailText) {
         const details = document.createElement("details");
         details.dataset.resultKey = `${job.id}:${index}`;
         details.open = expanded.has(details.dataset.resultKey);
-        const summary = document.createElement("summary"); summary.textContent = result.error ? "View details" : "Diagnostic details";
-        const message = document.createElement("div"); message.textContent = detailText;
-        details.append(summary, message); detailsCell.appendChild(details);
+        const summary = document.createElement("summary");
+        if (fd) {
+          const summaryBits = [];
+          if (fd.http_status) summaryBits.push(`HTTP ${fd.http_status}`);
+          if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
+            summaryBits.push(`finish=${fd.finish_reasons.join(",")}`);
+          }
+          const toks = fd.tokens || {};
+          if (typeof toks.completion_tokens === "number") {
+            summaryBits.push(
+              typeof toks.max_tokens === "number"
+                ? `${toks.completion_tokens}/${toks.max_tokens} tok`
+                : `${toks.completion_tokens} tok`
+            );
+          }
+          const titleSpan = document.createElement("span");
+          titleSpan.className = "test-details-summary-label";
+          titleSpan.textContent = summaryBits.length ? `View details (${summaryBits.join(" · ")})` : "View details";
+          summary.appendChild(titleSpan);
+          const previewText = String(fd.reason || result.error || "").replace(/\s+/g, " ").trim();
+          if (previewText) {
+            const preview = document.createElement("span");
+            preview.className = "test-details-preview";
+            preview.textContent = previewText.length > 110 ? previewText.slice(0, 107) + "…" : previewText;
+            summary.appendChild(preview);
+          }
+        } else {
+          summary.textContent = result.error ? "View details" : "Diagnostic details";
+        }
+
+        const bodyBox = document.createElement("div");
+        if (fd) {
+          bodyBox.className = "test-failure-card";
+          const addSection = (label, value, extraClass = "") => {
+            if (value === undefined || value === null || value === "") return;
+            const sec = document.createElement("div");
+            sec.className = `test-failure-section${extraClass ? " " + extraClass : ""}`;
+            const lbl = document.createElement("div");
+            lbl.className = "test-failure-label";
+            lbl.textContent = label;
+            const pre = document.createElement("pre");
+            pre.className = "test-failure-value";
+            pre.textContent = value;
+            sec.append(lbl, pre);
+            bodyBox.appendChild(sec);
+          };
+
+          addSection("Failure reason", fd.reason || result.error || "Check failed.", "is-reason");
+
+          const metaPills = [];
+          if (fd.http_status) metaPills.push(`HTTP ${fd.http_status}`);
+          if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
+            metaPills.push(`finish_reason: ${fd.finish_reasons.join(", ")}`);
+          }
+          const toks = fd.tokens || {};
+          if (typeof toks.prompt_tokens === "number") metaPills.push(`prompt: ${toks.prompt_tokens} tok`);
+          if (typeof toks.cached_tokens === "number" && toks.cached_tokens > 0) metaPills.push(`cached: ${toks.cached_tokens} tok`);
+          if (typeof toks.completion_tokens === "number") {
+            metaPills.push(
+              typeof toks.max_tokens === "number"
+                ? `completion: ${toks.completion_tokens} / ${toks.max_tokens} tok`
+                : `completion: ${toks.completion_tokens} tok`
+            );
+          } else if (typeof toks.max_tokens === "number") {
+            metaPills.push(`max_tokens: ${toks.max_tokens}`);
+          }
+          if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) {
+            metaPills.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
+          }
+          if (typeof toks.npu_percent === "number") {
+            metaPills.push(`NPU: ${toks.npu_percent.toFixed(1)}%`);
+          }
+          if (metaPills.length) {
+            const strip = document.createElement("div");
+            strip.className = "test-failure-meta";
+            for (const text of metaPills) {
+              const pill = document.createElement("span");
+              pill.className = "test-failure-pill";
+              pill.textContent = text;
+              strip.appendChild(pill);
+            }
+            bodyBox.appendChild(strip);
+          }
+
+          addSection("Expected", fd.expected);
+          if (Array.isArray(fd.tool_calls)) {
+            addSection(
+              "Tool calls received",
+              fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"
+            );
+          }
+          if (fd.http_body) {
+            addSection("HTTP error response", fd.http_body);
+          }
+          if (!fd.http_status || fd.actual_output) {
+            addSection("Actual model output", fd.actual_output || "(empty)");
+          }
+          if (fd.reasoning) {
+            addSection("Reasoning trace", fd.reasoning);
+          }
+          addSection("Prompt", fd.prompt);
+        } else {
+          bodyBox.textContent = detailText;
+        }
+        details.append(summary, bodyBox);
+        detailsCell.appendChild(details);
       } else {
         detailsCell.textContent = "—";
         detailsCell.classList.add("test-details-empty");

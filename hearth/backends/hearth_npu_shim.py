@@ -23,7 +23,22 @@ import requests
 from flask import Flask, Response, request
 
 from hearth.backends import hearth_npu_client as hearth_npu
-from hearth.core import live_report, npu_request_lock
+from hearth.backends.flm_tool_shim import (
+    _live_content_event,
+    _remove_streamed_content_prefix,
+    _repair_streamed_textual_tool_calls,
+    _repair_textual_tool_calls,
+    _streamable_text_prefix,
+)
+from hearth.compat import (
+    exact_file_content,
+    exact_tool_contract,
+    question_tool_compat,
+    tool_argument_json,
+    tool_name_contract,
+)
+from hearth.core import advice_disclaimer, live_report, npu_request_lock
+from hearth.models import model_test_profiles
 from hearth.storage import settings_store
 
 LISTEN_PORT = 13310
@@ -172,9 +187,9 @@ def _apply_model_defaults(body: dict) -> str:
     resolved = hearth_npu.resolve_model(raw_model)
     if resolved and resolved != raw_model:
         body["model"] = resolved
+    prefixed = f"hearth-npu/{resolved}" if resolved else ""
     if "enable_thinking" not in body:
         overrides = _thinking_overrides()
-        prefixed = f"hearth-npu/{resolved}" if resolved else ""
         if prefixed in overrides:
             body["enable_thinking"] = overrides[prefixed]
         elif resolved in overrides:
@@ -396,7 +411,10 @@ def _proxy_chat(path: str):
     if not isinstance(body, dict):
         return _proxy_passthrough(path)
 
+    body = advice_disclaimer.apply_body(body)
     model_label = _apply_model_defaults(body)
+    client_body = body
+    body = model_test_profiles.apply(body, "hearth_npu")
     if _is_opencode_title_request(body, request.headers):
         return _opencode_title_response(body, model_label)
 
@@ -461,15 +479,37 @@ def _proxy_chat(path: str):
             pt, ct = None, None
             reply_text = ""
             decode_tps = npu_pct = tops_used = None
+            repaired_completion = False
+            upstream_json = None
             try:
-                data = resp.json()
-                pt, ct = _extract_usage(data)
-                decode_tps, npu_pct, tops_used = _extract_npu_stats(data.get("usage"), data.get("hearth_npu_timings"))
-                choices = data.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    msg = choices[0].get("message") or {}
-                    reply_text = str(msg.get("content") or "")
-            except ValueError:
+                upstream_json = resp.json()
+                if resp.status_code < 400 and isinstance(upstream_json, dict) and body.get("tools") and body.get("tool_choice") != "none":
+                    for choice in upstream_json.get("choices") or []:
+                        message = choice.get("message") or {}
+                        if not message.get("tool_calls"):
+                            clean, calls = _repair_textual_tool_calls(message.get("content") or "", body)
+                            if calls:
+                                message.update(content=clean or None, tool_calls=calls)
+                                choice["finish_reason"] = "tool_calls"
+                                repaired_completion = True
+                    repaired_completion = tool_name_contract.repair_completion(upstream_json, body) or repaired_completion
+                    repaired_completion = tool_argument_json.repair_completion(upstream_json) or repaired_completion
+                    repaired_completion = exact_tool_contract.repair_completion(upstream_json, body) or repaired_completion
+                    repaired_completion = exact_tool_contract.enforce_named_choice_completion(
+                        upstream_json, client_body, relaxed=True
+                    ) or repaired_completion
+                    repaired_completion = question_tool_compat.repair_completion(upstream_json, body) or repaired_completion
+                    repaired_completion = exact_file_content.repair_completion(upstream_json, body) or repaired_completion
+                if isinstance(upstream_json, dict):
+                    pt, ct = _extract_usage(upstream_json)
+                    decode_tps, npu_pct, tops_used = _extract_npu_stats(
+                        upstream_json.get("usage"), upstream_json.get("hearth_npu_timings")
+                    )
+                    choices = upstream_json.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        msg = choices[0].get("message") or {}
+                        reply_text = str(msg.get("content") or "")
+            except (ValueError, AttributeError):
                 pass
             elapsed = max(1e-6, time.monotonic() - start_ts)
             total_toks = (pt or 0) + (ct or 0) if (pt is not None or ct is not None) else None
@@ -500,7 +540,12 @@ def _proxy_chat(path: str):
                     client_ip=ip,
                     is_npu=True,
                 )
-            out = Response(resp.content, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
+            resp_bytes = (
+                json.dumps(upstream_json).encode("utf-8")
+                if repaired_completion and isinstance(upstream_json, dict)
+                else resp.content
+            )
+            out = Response(resp_bytes, status=resp.status_code, content_type=resp.headers.get("Content-Type", "application/json"))
             out.headers["X-Hearth-Metrics-Recorded"] = "1"
             return out
 
@@ -512,6 +557,10 @@ def _proxy_chat(path: str):
             status = "done"
             http_status = 200
             err_msg = None
+            buffer_tools = bool(body.get("tools") and body.get("tool_choice") != "none")
+            pending_tools: list[bytes] | None = [] if buffer_tools else None
+            held_text = ""
+            live_text = ""
             try:
                 with requests.post(url, headers=headers, json=body, stream=True, timeout=(10, 900)) as resp:
                     http_status = resp.status_code
@@ -534,11 +583,13 @@ def _proxy_chat(path: str):
                                 continue
                             text_line = line.decode("utf-8", errors="replace")
                             suppress_line = False
+                            parsed_chunk = None
                             if text_line.startswith("data:"):
                                 payload_str = text_line[5:].strip()
                                 if payload_str and payload_str != "[DONE]":
                                     try:
                                         chunk = json.loads(payload_str)
+                                        parsed_chunk = chunk if isinstance(chunk, dict) else None
                                         progress = _extract_prompt_progress(chunk) if isinstance(chunk, dict) else None
                                         if progress is not None:
                                             if req_id and live_report.update(
@@ -601,7 +652,43 @@ def _proxy_chat(path: str):
                             if suppress_line:
                                 yield b": keepalive\n\n"
                                 continue
-                            yield line + b"\n"
+                            wire_line = line + b"\n"
+                            if pending_tools is None:
+                                yield wire_line
+                            else:
+                                reasoning_only = False
+                                if parsed_chunk is not None:
+                                    c0 = (parsed_chunk.get("choices") or [{}])[0]
+                                    if isinstance(c0, dict):
+                                        d0 = c0.get("delta") or {}
+                                        reasoning_only = bool(d0.get("reasoning_content") or d0.get("reasoning")) and not any(
+                                            d0.get(k) for k in ("content", "tool_calls")
+                                        ) and not c0.get("finish_reason")
+                                if reasoning_only:
+                                    yield wire_line + b"\n"
+                                    continue
+                                pending_tools.append(wire_line)
+                                if parsed_chunk is not None:
+                                    c0 = (parsed_chunk.get("choices") or [{}])[0]
+                                    content_piece = ((c0.get("delta") or {}).get("content") or "") if isinstance(c0, dict) else ""
+                                    if isinstance(content_piece, str) and content_piece:
+                                        visible, held_text = _streamable_text_prefix(held_text + content_piece)
+                                        if visible:
+                                            yield _live_content_event(parsed_chunk, visible)
+                                            live_text += visible
+                        if pending_tools is not None:
+                            textual = _repair_streamed_textual_tool_calls(pending_tools, body)
+                            repaired = textual.splitlines(keepends=True) if textual else pending_tools
+                            repaired = tool_name_contract.repair_sse(repaired, body)
+                            repaired = tool_argument_json.repair_sse(repaired)
+                            repaired = exact_tool_contract.repair_sse(repaired, body)
+                            repaired = question_tool_compat.repair_sse(repaired, body)
+                            repaired = exact_file_content.repair_sse(repaired, body)
+                            repaired = exact_tool_contract.enforce_named_choice_sse(repaired, client_body, relaxed=True)
+                            repaired = exact_file_content.repair_sse(repaired, body)
+                            if live_text:
+                                repaired = _remove_streamed_content_prefix(repaired, live_text)
+                            yield from repaired
                     finally:
                         reader.close()
             except GeneratorExit:

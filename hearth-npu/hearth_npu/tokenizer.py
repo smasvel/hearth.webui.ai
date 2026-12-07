@@ -248,6 +248,67 @@ class Qwen4Tokenizer:
                 ids.extend(self.encode("</tool_call>", allow_special=False))
         return ids
 
+    def _encode_tools_block(self, tools: list[dict[str, Any]], tool_choice: Any = None) -> list[int]:
+        """Encode the `# Tools` system block using native `<tool_call>`/`</tool_call>` control tokens."""
+        prefix_lines = [
+            "# Tools",
+            "",
+            "You may call one or more functions to assist with the user query.",
+            "",
+            "You are provided with function signatures within <tools></tools> XML tags:",
+            "<tools>",
+        ]
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            if tool.get("type") == "function" and "function" in tool:
+                spec = tool
+            elif "function" in tool:
+                spec = {"type": "function", "function": tool["function"]}
+            else:
+                spec = {"type": "function", "function": tool}
+            prefix_lines.append(json.dumps(spec, ensure_ascii=False))
+        prefix_lines.extend([
+            "</tools>",
+            "",
+            "If you choose to call a function, use exactly this format:",
+            "",
+        ])
+        ids = self.encode("\n".join(prefix_lines), allow_special=False)
+        tc_open = self.encoder.get("<tool_call>")
+        tc_close = self.encoder.get("</tool_call>")
+        if tc_open is not None:
+            ids.append(tc_open)
+        else:
+            ids.extend(self.encode("<tool_call>", allow_special=False))
+        ids.extend(
+            self.encode(
+                "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+                allow_special=False,
+            )
+        )
+        if tc_close is not None:
+            ids.append(tc_close)
+        else:
+            ids.extend(self.encode("</tool_call>", allow_special=False))
+        if tool_choice == "required":
+            ids.extend(
+                self.encode(
+                    "\n\nYou MUST call at least one of the provided functions to answer this turn.",
+                    allow_special=False,
+                )
+            )
+        elif isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+            fn_name = (tool_choice.get("function") or {}).get("name")
+            if isinstance(fn_name, str) and fn_name.strip():
+                ids.extend(
+                    self.encode(
+                        f"\n\nYou MUST call the `{fn_name.strip()}` function for this turn.",
+                        allow_special=False,
+                    )
+                )
+        return ids
+
     def format_chat(
         self,
         messages: list[dict[str, Any]],
@@ -277,16 +338,17 @@ class Qwen4Tokenizer:
             if has_qwen4_tool_tokens and has_think_tokens:
                 # Match Qwen4's native `chat_template.jinja` preamble so tool calling works out of the box.
                 effort = "high" if enable_thinking else "off"
-                preamble = f"Reasoning effort is set to {effort}."
-                if tools_block:
-                    preamble += "\n\n" + tools_block
                 ids.append(self.im_start_id)
-                ids.extend(self.encode("system\n" + preamble, allow_special=False))
+                ids.extend(self.encode(f"system\nReasoning effort is set to {effort}.", allow_special=False))
+                if active_tools:
+                    ids.extend(self.encode("\n\n", allow_special=False))
+                    ids.extend(self._encode_tools_block(active_tools, tool_choice=tool_choice))
                 ids.append(self.im_end_id)
                 ids.extend(self.encode("\n", allow_special=False))
-            elif tools_block:
+            elif active_tools:
                 ids.append(self.im_start_id)
-                ids.extend(self.encode("system\n" + tools_block, allow_special=False))
+                ids.extend(self.encode("system\n", allow_special=False))
+                ids.extend(self._encode_tools_block(active_tools, tool_choice=tool_choice))
                 ids.append(self.im_end_id)
                 ids.extend(self.encode("\n", allow_special=False))
 

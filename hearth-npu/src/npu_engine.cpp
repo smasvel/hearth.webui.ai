@@ -10,6 +10,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
@@ -66,6 +69,26 @@ void write_err(char *buf, size_t len, const std::string &msg) {
     if (!buf || len == 0) return;
     std::strncpy(buf, msg.c_str(), len - 1);
     buf[len - 1] = '\0';
+}
+
+inline void flush_cache_range(const void *ptr, size_t bytes) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!ptr || bytes == 0) return;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~static_cast<uintptr_t>(63u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + bytes;
+    _mm_mfence();
+    for (uintptr_t addr = start; addr < end; addr += 64u) {
+#if defined(__CLFLUSHOPT__)
+        _mm_clflushopt(reinterpret_cast<void *>(addr));
+#else
+        _mm_clflush(reinterpret_cast<const void *>(addr));
+#endif
+    }
+    _mm_mfence();
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
 }
 
 }  // namespace
@@ -162,6 +185,9 @@ int hearth_npu_exec_3buf(hearth_npu_ctx *ctx,
         std::memcpy(ctx->bo_in0.map<void *>(), in0, ctx->bytes_in0);
         std::memcpy(ctx->bo_in1.map<void *>(), in1, ctx->bytes_in1);
         std::memset(ctx->bo_out0.map<void *>(), 0, ctx->bytes_out0);
+        flush_cache_range(ctx->bo_in0.map<void *>(), ctx->bytes_in0);
+        flush_cache_range(ctx->bo_in1.map<void *>(), ctx->bytes_in1);
+        flush_cache_range(ctx->bo_out0.map<void *>(), ctx->bytes_out0);
 
         ctx->bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         ctx->bo_in1.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -179,6 +205,7 @@ int hearth_npu_exec_3buf(hearth_npu_ctx *ctx,
         const auto t_k1 = clock::now();
 
         ctx->bo_out0.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+        flush_cache_range(ctx->bo_out0.map<const void *>(), ctx->bytes_out0);
         std::memcpy(out0, ctx->bo_out0.map<const void *>(), ctx->bytes_out0);
         const auto t_total1 = clock::now();
 
@@ -300,6 +327,9 @@ struct pool_slot {
             bo_out0[b] = xrt::bo(dev, bytes_out0, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
             ptr_in1[b] = bo_in1[b].map<void *>();
             ptr_out0[b] = bo_out0[b].map<void *>();
+            std::memset(ptr_out0[b], 0, bytes_out0);
+            flush_cache_range(ptr_out0[b], bytes_out0);
+            bo_out0[b].sync(XCL_BO_SYNC_BO_TO_DEVICE);
         }
         resident = true;
     }
@@ -424,6 +454,7 @@ int hearth_npu_pool_exec_batched_ptrs(hearth_npu_pool *pool,
         const auto t_total0 = clock::now();
 
         std::memcpy(slot.ptr_in0, in0, slot.bytes_in0);
+        flush_cache_range(slot.ptr_in0, slot.bytes_in0);
         slot.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         double kernel_us_sum = 0.0;
@@ -433,6 +464,7 @@ int hearth_npu_pool_exec_batched_ptrs(hearth_npu_pool *pool,
 
         // Stage tile 0 into ping-pong bank 0 before launching (output BO is write-only on NPU).
         std::memcpy(slot.ptr_in1[0], w_ptrs[0], slot.bytes_in1);
+        flush_cache_range(slot.ptr_in1[0], slot.bytes_in1);
         slot.bo_in1[0].sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         auto t_k0 = clock::now();
@@ -451,6 +483,7 @@ int hearth_npu_pool_exec_batched_ptrs(hearth_npu_pool *pool,
             // Overlap CPU memcpy + H2D sync of tile t+1 with NPU execution of tile t!
             if (has_next) {
                 std::memcpy(slot.ptr_in1[nxt], w_ptrs[t + 1u], slot.bytes_in1);
+                flush_cache_range(slot.ptr_in1[nxt], slot.bytes_in1);
                 slot.bo_in1[nxt].sync(XCL_BO_SYNC_BO_TO_DEVICE);
             }
 
@@ -474,6 +507,7 @@ int hearth_npu_pool_exec_batched_ptrs(hearth_npu_pool *pool,
             }
 
             slot.bo_out0[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            flush_cache_range(slot.ptr_out0[cur], slot.bytes_out0);
             std::memcpy(out_ptrs[t], slot.ptr_out0[cur], slot.bytes_out0);
         }
 
@@ -542,6 +576,7 @@ int hearth_npu_pool_exec_grouped_ptrs(hearth_npu_pool *pool,
         const auto t_total0 = clock::now();
 
         std::memcpy(slot.ptr_in0, in0, slot.bytes_in0);
+        flush_cache_range(slot.ptr_in0, slot.bytes_in0);
         slot.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         auto stage_tile = [&](uint32_t tile_idx, int bank) {
@@ -550,11 +585,13 @@ int hearth_npu_pool_exec_grouped_ptrs(hearth_npu_pool *pool,
             for (uint32_t s = 0; s < subs_per_tile; ++s) {
                 std::memcpy(dst + static_cast<size_t>(s) * sub_w_bytes, w_sub_ptrs[base + s], sub_w_bytes);
             }
+            flush_cache_range(dst, slot.bytes_in1);
             slot.bo_in1[bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
         };
 
         auto drain_tile = [&](uint32_t tile_idx, int bank) {
             slot.bo_out0[bank].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            flush_cache_range(slot.ptr_out0[bank], slot.bytes_out0);
             const auto *src = static_cast<const uint8_t *>(slot.ptr_out0[bank]);
             const uint32_t base = tile_idx * subs_per_tile;
             for (uint32_t s = 0; s < subs_per_tile; ++s) {
@@ -656,6 +693,7 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
 
         pool_slot &slot = pool->ensure_resident(slot_name);
         std::memcpy(slot.ptr_in0, in0, slot.bytes_in0);
+        flush_cache_range(slot.ptr_in0, slot.bytes_in0);
         slot.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         const auto *w_bytes = static_cast<const uint8_t *>(weights_base);
@@ -665,6 +703,7 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
 
         // Stage first claimed tile into ping-pong bank 0 (output BO is write-only on NPU).
         std::memcpy(slot.ptr_in1[0], w_bytes + static_cast<size_t>(cur_tile) * weight_tile_stride_bytes, slot.bytes_in1);
+        flush_cache_range(slot.ptr_in1[0], slot.bytes_in1);
         slot.bo_in1[0].sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         auto t_k0 = clock::now();
@@ -685,6 +724,7 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
                 std::memcpy(slot.ptr_in1[nxt_bank],
                             w_bytes + static_cast<size_t>(nxt_tile) * weight_tile_stride_bytes,
                             slot.bytes_in1);
+                flush_cache_range(slot.ptr_in1[nxt_bank], slot.bytes_in1);
                 slot.bo_in1[nxt_bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
             }
 
@@ -705,6 +745,7 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
             }
 
             slot.bo_out0[cur_bank].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            flush_cache_range(slot.ptr_out0[cur_bank], slot.bytes_out0);
             std::memcpy(y_bytes + static_cast<size_t>(cur_tile) * out_tile_stride_bytes,
                         slot.ptr_out0[cur_bank],
                         slot.bytes_out0);
@@ -783,6 +824,7 @@ int hearth_npu_pool_exec_steal_front_grouped(hearth_npu_pool *pool,
             throw std::invalid_argument("Grouped steal-front buffer sizes do not match slot buffers");
         }
         std::memcpy(slot.ptr_in0, in0, slot.bytes_in0);
+        flush_cache_range(slot.ptr_in0, slot.bytes_in0);
         slot.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         auto stage_tile = [&](uint32_t tile_idx, int bank) {
@@ -791,10 +833,12 @@ int hearth_npu_pool_exec_steal_front_grouped(hearth_npu_pool *pool,
             for (uint32_t s = 0; s < subs_per_tile; ++s) {
                 std::memcpy(dst + static_cast<size_t>(s) * sub_w_bytes, w_sub_ptrs[base + s], sub_w_bytes);
             }
+            flush_cache_range(dst, slot.bytes_in1);
             slot.bo_in1[bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
         };
         auto drain_tile = [&](uint32_t tile_idx, int bank) {
             slot.bo_out0[bank].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            flush_cache_range(slot.ptr_out0[bank], slot.bytes_out0);
             const auto *src = static_cast<const uint8_t *>(slot.ptr_out0[bank]);
             const size_t base = static_cast<size_t>(tile_idx) * subs_per_tile;
             for (uint32_t s = 0; s < subs_per_tile; ++s) {
@@ -891,6 +935,7 @@ hearth_npu_weight_bo *hearth_npu_pool_create_weight_bo(hearth_npu_pool *pool,
             for (uint32_t s = 0; s < subs_per_tile; ++s) {
                 std::memcpy(dst + static_cast<size_t>(s) * sub_w_bytes, w_sub_ptrs[base + s], sub_w_bytes);
             }
+            flush_cache_range(dst, tile_bytes);
             bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
             wbo->tile_bos.push_back(std::move(bo));
         }
@@ -955,6 +1000,7 @@ int hearth_npu_pool_exec_steal_front_wbo(hearth_npu_pool *pool,
 
         pool_slot &slot = pool->ensure_resident(slot_name);
         std::memcpy(slot.ptr_in0, in0, slot.bytes_in0);
+        flush_cache_range(slot.ptr_in0, slot.bytes_in0);
         slot.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         auto *y_bytes = static_cast<uint8_t *>(out_base);
@@ -990,6 +1036,7 @@ int hearth_npu_pool_exec_steal_front_wbo(hearth_npu_pool *pool,
             ++tiles_done;
 
             slot.bo_out0[cur_bank].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            flush_cache_range(slot.ptr_out0[cur_bank], slot.bytes_out0);
             std::memcpy(y_bytes + static_cast<size_t>(cur_tile) * out_tile_stride_bytes,
                         slot.ptr_out0[cur_bank],
                         slot.bytes_out0);
@@ -1087,12 +1134,14 @@ int hearth_npu_pool_exec_steal_front_multi_in0(hearth_npu_pool *pool,
 
         auto stage_in0 = [&](uint32_t s, int bank) {
             std::memcpy(in0_ptrs[bank], in0_bytes + static_cast<size_t>(s) * slot.bytes_in0, slot.bytes_in0);
+            flush_cache_range(in0_ptrs[bank], slot.bytes_in0);
             in0_bos[bank]->sync(XCL_BO_SYNC_BO_TO_DEVICE);
         };
         auto stage_w = [&](uint32_t tile_idx, int w_bank) {
             std::memcpy(slot.ptr_in1[w_bank],
                         w_bytes + static_cast<size_t>(tile_idx) * weight_tile_stride_bytes,
                         slot.bytes_in1);
+            flush_cache_range(slot.ptr_in1[w_bank], slot.bytes_in1);
             slot.bo_in1[w_bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
         };
 
@@ -1143,6 +1192,7 @@ int hearth_npu_pool_exec_steal_front_multi_in0(hearth_npu_pool *pool,
                 }
 
                 slot.bo_out0[cur_b].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+                flush_cache_range(slot.ptr_out0[cur_b], slot.bytes_out0);
                 std::memcpy(y_bytes + static_cast<size_t>(cur_tile) * out_tile_stride_bytes
                                 + static_cast<size_t>(s) * out_sub_stride_bytes,
                             slot.ptr_out0[cur_b],

@@ -2363,7 +2363,7 @@ struct hearth_qwen4_ctx {
 #endif
         {
 #ifdef _OPENMP
-#pragma omp for schedule(static) nowait
+#pragma omp for schedule(static)
 #endif
             for (int r = 0; r < 64; ++r) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
@@ -2542,7 +2542,7 @@ struct hearth_qwen4_ctx {
                 for (int i = 0; i < kMoeInter; ++i) sh_f32[i] = silu_f(sg_f32[i]) * su_f32[i];
             }
 #ifdef _OPENMP
-#pragma omp for schedule(static) nowait
+#pragma omp for schedule(static)
 #endif
             for (int r = 0; r < 64; ++r) {
                 q8nx_rb_eval_cpu(lw.share_down_ptr, r, 2, sh_f32, sd_f32 + r * 32);

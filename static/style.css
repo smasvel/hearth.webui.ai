@@ -3248,7 +3248,16 @@ h6.msg-heading { font-size: 14px; color: var(--text-dim); text-transform: upperc
 .test-result-badge.failed { color: var(--danger); background: rgba(229,100,106,.12); }
 .test-result-badge.blocked { color: var(--warn); background: rgba(224,176,77,.12); }
 .test-details summary { cursor: pointer; color: var(--accent); min-height: 28px; }
+.test-details-summary-label { font-weight: 600; }
+.test-details-preview { display: block; margin-top: 2px; font-size: 11px; color: var(--text-dim); font-weight: 400; overflow-wrap: anywhere; }
 .test-details details > div { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; margin-top: 8px; }
+.test-details details > div.test-failure-card { white-space: normal; max-height: 420px; display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: rgba(0,0,0,.18); }
+.test-failure-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.test-failure-pill { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-variant-numeric: tabular-nums; background: rgba(255,255,255,.07); color: var(--text-dim); border: 1px solid var(--border); }
+.test-failure-section { display: flex; flex-direction: column; gap: 3px; }
+.test-failure-label { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); }
+.test-failure-section.is-reason .test-failure-label { color: var(--danger); }
+.test-failure-value { margin: 0; padding: 6px 8px; border-radius: 6px; background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.06); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto; color: var(--text); }
 .test-details-empty { color: var(--text-dim); }
 .models-page .console-card, .models-page .console-body, .models-page .model-test-controls > *, .models-page .model-card2-main { min-width: 0; }
 .models-page #tests-status, .models-page #tests-repairs, .models-page .model-loaded-pill { overflow-wrap: anywhere; }

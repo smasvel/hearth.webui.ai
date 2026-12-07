@@ -577,6 +577,141 @@ class HearthNpuIntegrationTests(unittest.TestCase):
                 self.assertIn("llama.cpp", by_name)
                 self.assertTrue(any(j["id"] == job_id for j in svc_data["restart_jobs"]))
 
+    def test_shim_apply_model_defaults_handles_explicit_enable_thinking(self):
+        body = {
+            "model": "hearth-npu/Qwen4-35B-A3B-NPU2",
+            "enable_thinking": False,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        label = hearth_npu_shim._apply_model_defaults(body)
+        self.assertEqual(label, "hearth-npu/Qwen4-35B-A3B-NPU2")
+        self.assertEqual(body["model"], "Qwen4-35B-A3B-NPU2")
+        self.assertIs(body["enable_thinking"], False)
+
+    def test_shim_applies_advice_disclaimer_and_tool_repair(self):
+        captured = {}
+
+        class _FakeJsonResp:
+            status_code = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self, data):
+                self._data = data
+                self.content = json.dumps(data).encode("utf-8")
+
+            def json(self):
+                return json.loads(json.dumps(self._data))
+
+        def fake_post(_url, *, headers=None, json=None, timeout=None, stream=False):
+            captured["body"] = json
+            return _FakeJsonResp({
+                "id": "c1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "Qwen4-35B-A3B-NPU2",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": '<tool_call>{"name":"get_weather","arguments":{"city":"Boston"}}</tool_call>',
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18},
+            })
+
+        client = hearth_npu_shim.app.test_client()
+        with (
+            mock.patch.object(hearth_npu_shim, "_ensure_model_loaded"),
+            mock.patch.object(hearth_npu_shim.requests, "post", side_effect=fake_post),
+            mock.patch.object(hearth_npu_shim.live_report, "start", return_value=None),
+            mock.patch.object(hearth_npu_shim.live_report, "update", return_value=False),
+            mock.patch.object(hearth_npu_shim.live_report, "finish"),
+            mock.patch.object(hearth_npu_shim.live_report, "record_metric"),
+            mock.patch.object(hearth_npu_shim.npu_request_lock, "acquire", return_value=None),
+            mock.patch.object(hearth_npu_shim.npu_request_lock, "release"),
+        ):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={"X-Hearth-Caller-Logged": "1"},
+                json={
+                    "model": "hearth-npu/Qwen4-35B-A3B-NPU2",
+                    "enable_thinking": False,
+                    "messages": [{"role": "user", "content": "Use get_weather for Boston."}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+                        },
+                    }],
+                    "tool_choice": "auto",
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["choices"][0]["finish_reason"], "tool_calls")
+        tc = data["choices"][0]["message"]["tool_calls"]
+        self.assertEqual(len(tc), 1)
+        self.assertEqual(tc[0]["function"]["name"], "get_weather")
+        # advice_disclaimer.apply_body injects the system disclaimer message
+        self.assertTrue(any(m.get("role") == "system" for m in captured["body"]["messages"]))
+
+    def test_model_test_failure_details_include_actual_output_reasoning_and_tokens(self):
+        from tools import test_flm_model
+
+        class _FakeResp:
+            status_code = 200
+            text = ""
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Wrong answer: 42",
+                            "reasoning_content": "Let me think step by step...",
+                        },
+                        "finish_reason": "length",
+                    }],
+                    "usage": {
+                        "prompt_tokens": 30,
+                        "completion_tokens": 512,
+                        "total_tokens": 542,
+                        "decoding_speed_tps": 8.4,
+                    },
+                }
+
+        with (
+            mock.patch.object(test_flm_model.requests, "post", return_value=_FakeResp()),
+            mock.patch.object(test_flm_model, "_quiet", return_value=None),
+        ):
+            results = test_flm_model.run_suite(
+                "hearth-npu/Qwen4-35B-A3B-NPU2",
+                "http://127.0.0.1:13310/v1/chat/completions",
+                suite="iq",
+                only={("arithmetic", False)},
+                backend="hearth_npu",
+            )
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertFalse(res["passed"])
+        fd = res.get("failure_details")
+        self.assertIsInstance(fd, dict)
+        self.assertIn("100", fd["expected"])
+        self.assertIn("Wrong answer: 42", fd["actual_output"])
+        self.assertIn("Let me think step by step", fd["reasoning"])
+        self.assertEqual(fd["finish_reasons"], ["length"])
+        self.assertEqual(fd["tokens"]["completion_tokens"], 512)
+        self.assertEqual(fd["tokens"]["max_tokens"], 512)
+        self.assertIn("max_tokens", fd["reason"])
+        self.assertIn("Actual output:", res["detail"])
+        self.assertIn("Reasoning:", res["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
