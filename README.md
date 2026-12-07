@@ -1,9 +1,10 @@
 # Hearth
 
-**A self-hosted workspace for local AI chat, model evaluation, and coding agents.**
+**A self-hosted workspace for local AI chat, model evaluation, and coding agents — including [Hearth-NPU](#hearth-npu-custom-c-kernels), a built-from-scratch C++20 and MLIR-AIE kernel runtime for AMD Ryzen AI XDNA2 NPUs.**
 
 [Install Hearth](#installation) · [Features](#features) ·
 [Supported backends](#supported-model-backends) ·
+[Hearth-NPU kernels](#hearth-npu-custom-c-kernels) ·
 [Development](#development)
 
 ## Features
@@ -52,6 +53,39 @@ runtime or optional hosted provider.
 
 Check each model's license and hardware requirements before downloading. See the
 [installation guide](deploy/FIRST_TIME_INSTALL.md) for backend configuration.
+
+## Hearth-NPU: custom C++ kernels
+
+Hearth ships with **Hearth-NPU** (`hearth-npu/`), a custom open-source inference backend and kernel suite written from scratch in **C++20** and **MLIR-AIE (IRON)** to run quantized Q4NX models (`qwen4exp`, `qwen35`, and `dense_transformer`) directly on AMD Ryzen AI XDNA2 (AIE2P) `/dev/accel/accel0` hardware via **Peano (`llvm-aie`)** and **XRT**.
+
+- **AIE2P device kernels built from scratch in C++20** (`hearth-npu/kernels/*.cc`):
+  - 1-column and 8-column 512-bit `aie::mac` BF16 tiled GEMM (`bf16_gemm_tile.cc`, `bf16_gemm_vec_tile.cc`)
+  - 16-core and 32-core SIMD `Q4_K` nibble-unpack + GEMV (`q4k_gemv_tile.cc`) and `Q8NX` dequant + GEMV (`q8nx_gemv_tile.cc`)
+  - 32-core (`8×4` array) 1-BD host-pre-quantized `int16 × int8` GEMV (`q8nx_m7_tile.cc`) and native `aie::mmul<8,8,8,int8,int8,acc32>` (`512` MACs/cycle/core, `115 GFLOP/s`) batched `M=16` prefill GEMM (`q8nx_gemm_m16_m7_tile.cc`)
+- **C++20 heterogeneous XRT host engine & 40-layer Qwen4 runner** (`hearth-npu/src/npu_engine.cpp`, `hearth-npu/src/qwen4_runner.cpp`):
+  - Persistent XRT pool with max-performance QoS (`gops=50000`, `dma_bandwidth=100`, `latency=1`), zero-copy pre-staged weight BOs, and double-queued 2-in-flight `xrt::run` hardware pipelining (`0` NPU evicts)
+  - Lock-free work-stealing across all 32 AIE2P NPU cores and Zen 5 CPU cores with hand-written `AVX512_VNNI` (`vpdpwssd`) `Q8NX`/`Q4_K` kernels, `AVX512_BF16` (`_mm512_dpbf16_ps`) batched Hyper-Connections, and AVX-512 Gated DeltaNet state updates
+  - 2-slot KV + DeltaNet + PLE prefix caching (Slot 0 for static system + tool schemas, Slot 1 for rolling multi-turn context), cooperative mid-prefill/decode cancellation (`/v1/cancel`), and native OpenAI tool calling for OpenCode Build workflows (`read`, `edit`, `glob`, `grep`, `shell`)
+  - Measured on AMD Ryzen AI 9 HX 470 (`RyzenAI-npu4`, `Qwen4-35B-A3B-NPU2`): up to **`9.13 tok/s`** peak decode (**`8.43 tok/s`** sustained coding at `42.8%` / `21.4 TOPS` NPU) and **`40.18 tok/s`** prefill
+
+Build the AIE2P kernels and C++20 host library (`libhearth_npu.so`) from source:
+
+```bash
+cd hearth-npu
+
+# Compile custom AIE2P .xclbin kernels & instruction sequences
+.venv/bin/python kernels/build_aie2p_gemm.py
+.venv/bin/python kernels/build_aie2p_gemm_8col.py
+.venv/bin/python kernels/build_aie2p_multicore.py
+.venv/bin/python kernels/build_aie2p_m6_fast.py
+.venv/bin/python kernels/build_aie2p_m7.py
+
+# Build the C++20 OpenMP / AVX-512 / XRT engine
+cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cpp -j"$(nproc)"
+```
+
+See [hearth-npu/README.md](hearth-npu/README.md) for the complete kernel architecture, hardware benchmarks, and systemd installation (`sudo bash deploy/install-service.sh`).
 
 ### Observed local model speeds
 
