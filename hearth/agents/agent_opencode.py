@@ -93,7 +93,7 @@ class OpenCode:
         return response.json() if response.content else {}
 
     def models(self):
-        local = {'fastflowlm', 'lemonade', 'lmstudio', 'vllm', 'kobold', 'q38rocm', 'llamacpp', 'opencode'}
+        local = {'fastflowlm', 'lemonade', 'lmstudio', 'vllm', 'kobold', 'q38rocm', 'llamacpp', 'hearth_npu', 'opencode'}
         models = []
         for x in self.call('GET', '/api/model')['data']:
             if x.get('providerID') not in local:

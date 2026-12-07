@@ -220,7 +220,7 @@ def list_models() -> list[dict]:
             "compatibility_type": "q4nx",
             "architecture": meta.get("architecture") or "qwen4exp",
             "npu_target": meta.get("npu_target") or "aie2p",
-            "supports_tool_calling": False,
+            "supports_tool_calling": True,
             "deletable": False,
             "lan_compatible": True,
         })
@@ -247,7 +247,7 @@ def list_models() -> list[dict]:
             "compatibility_type": "q4nx",
             "architecture": local["architecture"],
             "npu_target": local["npu_target"],
-            "supports_tool_calling": False,
+            "supports_tool_calling": True,
             "deletable": False,
             "lan_compatible": True,
             "loadable": False,
@@ -303,8 +303,24 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
         raise HearthNpuError(f"Hearth-NPU failed to load '{target}' (HTTP {resp.status_code}): {detail[:400]}")
 
 
+def cancel_active(model_id: str | None = None, *, timeout: float = 4.0) -> bool:
+    """Signal Hearth-NPU to cooperatively abort any active generation (fail-soft)."""
+    payload = {"model": resolve_model(model_id)} if model_id else {}
+    try:
+        resp = requests.post(
+            f"{base_url()}/v1/cancel",
+            headers=_auth_headers(),
+            json=payload,
+            timeout=timeout,
+        )
+        return 200 <= resp.status_code < 300
+    except requests.RequestException:
+        return False
+
+
 def unload_model(model_id: str | None = None, *, npu_lock_held: bool = False) -> None:
     """Release the loaded model and XDNA2 `/dev/accel/accel0` pool via HTTP `/v1/unload`."""
+    cancel_active(model_id)
     payload = {"model": resolve_model(model_id)} if model_id else {}
     try:
         resp = requests.post(
@@ -335,7 +351,9 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
     }
     if max_tokens:
         payload["max_tokens"] = int(max_tokens)
-    for key in ("enable_thinking", "top_p", "top_k", "seed"):
+    if tools:
+        payload["tools"] = tools
+    for key in ("enable_thinking", "top_p", "top_k", "seed", "tool_choice"):
         if options.get(key) is not None:
             payload[key] = options[key]
     try:

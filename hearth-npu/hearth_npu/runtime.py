@@ -244,6 +244,14 @@ class NpuGemmEngine:
             lib.hearth_qwen4_open.restype = ctypes.c_void_p
             lib.hearth_qwen4_reset.argtypes = [ctypes.c_void_p]
             lib.hearth_qwen4_reset.restype = None
+            if hasattr(lib, "hearth_qwen4_save_prefix"):
+                lib.hearth_qwen4_save_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                lib.hearth_qwen4_save_prefix.restype = ctypes.c_int
+                lib.hearth_qwen4_restore_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                lib.hearth_qwen4_restore_prefix.restype = ctypes.c_int
+            if hasattr(lib, "hearth_qwen4_set_cancel"):
+                lib.hearth_qwen4_set_cancel.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                lib.hearth_qwen4_set_cancel.restype = None
             lib.hearth_qwen4_forward_token.argtypes = [
                 ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int,
                 ctypes.c_void_p, ctypes.POINTER(_Qwen4StepStats), ctypes.c_char_p, ctypes.c_size_t,

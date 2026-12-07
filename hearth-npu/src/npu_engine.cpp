@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -16,6 +17,33 @@
 #include "xrt/xrt_kernel.h"
 
 namespace {
+
+// Request maximum-performance XDNA2 NPU clocks/priority via XRT QoS, falling back
+// cleanly to default hw_context creation if the local amdxdna driver rejects QoS keys.
+xrt::hw_context create_max_perf_hw_context(xrt::device &dev, const xrt::uuid &uuid) {
+    const char *env_perf = std::getenv("HEARTH_NPU_MAX_PERF_QOS");
+    const bool want_max_qos = (!env_perf || env_perf[0] != '0');
+    if (want_max_qos) {
+        try {
+            xrt::hw_context::cfg_param_type qos{
+                {"gops", 50000u},
+                {"dma_bandwidth", 100u},
+                {"latency", 1u},
+                {"priority", 1u},
+            };
+            return xrt::hw_context(dev, uuid, qos);
+        } catch (...) {
+            // Driver/firmware rejected one or more QoS keys; try minimal gops hint.
+        }
+        try {
+            xrt::hw_context::cfg_param_type qos{{"gops", 50000u}};
+            return xrt::hw_context(dev, uuid, qos);
+        } catch (...) {
+            // Fall through to standard context creation.
+        }
+    }
+    return xrt::hw_context(dev, uuid);
+}
 
 std::vector<uint32_t> load_insts_bin(const char *path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -95,7 +123,7 @@ hearth_npu_ctx *hearth_npu_open_3buf(const char *xclbin_path,
         ctx->kernel_name = kernels.front().get_name();
 
         ctx->device.register_xclbin(ctx->xclbin);
-        ctx->hw_ctx = xrt::hw_context(ctx->device, ctx->xclbin.get_uuid());
+        ctx->hw_ctx = create_max_perf_hw_context(ctx->device, ctx->xclbin.get_uuid());
         ctx->kernel = xrt::kernel(ctx->hw_ctx, ctx->kernel_name);
 
         const auto instr = load_insts_bin(insts_path);
@@ -251,7 +279,7 @@ struct pool_slot {
     void materialize(xrt::device &dev) {
         if (resident) return;
         dev.register_xclbin(xclbin);
-        hw_ctx = xrt::hw_context(dev, xclbin.get_uuid());
+        hw_ctx = create_max_perf_hw_context(dev, xclbin.get_uuid());
         kernel = xrt::kernel(hw_ctx, kernel_name);
 
         const size_t instr_bytes = instr_host.size() * sizeof(uint32_t);
@@ -397,10 +425,9 @@ int hearth_npu_pool_exec_batched_ptrs(hearth_npu_pool *pool,
         const uint32_t opcode = 3;
         const auto instr_words = static_cast<uint32_t>(slot.instr_host.size());
 
-        // Stage tile 0 into ping-pong bank 0 before launching.
+        // Stage tile 0 into ping-pong bank 0 before launching (output BO is write-only on NPU).
         std::memcpy(slot.ptr_in1[0], w_ptrs[0], slot.bytes_in1);
         slot.bo_in1[0].sync(XCL_BO_SYNC_BO_TO_DEVICE);
-        slot.bo_out0[0].sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         auto t_k0 = clock::now();
         xrt::run run_curr = slot.kernel(opcode,
@@ -419,7 +446,6 @@ int hearth_npu_pool_exec_batched_ptrs(hearth_npu_pool *pool,
             if (has_next) {
                 std::memcpy(slot.ptr_in1[nxt], w_ptrs[t + 1u], slot.bytes_in1);
                 slot.bo_in1[nxt].sync(XCL_BO_SYNC_BO_TO_DEVICE);
-                slot.bo_out0[nxt].sync(XCL_BO_SYNC_BO_TO_DEVICE);
             }
 
             last_state = run_curr.wait();
@@ -519,7 +545,6 @@ int hearth_npu_pool_exec_grouped_ptrs(hearth_npu_pool *pool,
                 std::memcpy(dst + static_cast<size_t>(s) * sub_w_bytes, w_sub_ptrs[base + s], sub_w_bytes);
             }
             slot.bo_in1[bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
-            slot.bo_out0[bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
         };
 
         auto drain_tile = [&](uint32_t tile_idx, int bank) {
@@ -632,10 +657,9 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
         const uint32_t opcode = 3;
         const auto instr_words = static_cast<uint32_t>(slot.instr_host.size());
 
-        // Stage first claimed tile into ping-pong bank 0
+        // Stage first claimed tile into ping-pong bank 0 (output BO is write-only on NPU).
         std::memcpy(slot.ptr_in1[0], w_bytes + static_cast<size_t>(cur_tile) * weight_tile_stride_bytes, slot.bytes_in1);
         slot.bo_in1[0].sync(XCL_BO_SYNC_BO_TO_DEVICE);
-        slot.bo_out0[0].sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         auto t_k0 = clock::now();
         xrt::run run_curr = slot.kernel(opcode, slot.bo_instr, instr_words, slot.bo_in0, slot.bo_in1[0], slot.bo_out0[0]);
@@ -656,7 +680,6 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
                             w_bytes + static_cast<size_t>(nxt_tile) * weight_tile_stride_bytes,
                             slot.bytes_in1);
                 slot.bo_in1[nxt_bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
-                slot.bo_out0[nxt_bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
             }
 
             last_state = run_curr.wait();
@@ -683,6 +706,302 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
             if (!has_next) break;
             cur_tile = nxt_tile;
             cur_bank = nxt_bank;
+        }
+
+        const auto t_total1 = clock::now();
+        if (out_tiles_claimed) *out_tiles_claimed = tiles_done;
+        if (out_stats) {
+            out_stats->kernel_us = kernel_us_sum;
+            out_stats->total_us = std::chrono::duration<double, std::micro>(t_total1 - t_total0).count();
+            out_stats->tiles = slot.work_units * tiles_done;
+            out_stats->kernel_state = static_cast<uint32_t>(last_state);
+        }
+        return 0;
+    } catch (const std::exception &ex) {
+        write_err(err_buf, err_buf_len, ex.what());
+        return 1;
+    }
+}
+
+int hearth_npu_pool_exec_steal_front_grouped(hearth_npu_pool *pool,
+                                             const char *slot_name,
+                                             const void *in0,
+                                             const void *const *w_sub_ptrs,
+                                             size_t sub_w_bytes,
+                                             uint32_t subs_per_tile,
+                                             void *const *out_sub_ptrs,
+                                             size_t sub_out_bytes,
+                                             uint32_t tile_units,
+                                             uint64_t *packed_range_u64,
+                                             uint32_t *out_tiles_claimed,
+                                             hearth_npu_run_stats *out_stats,
+                                             char *err_buf,
+                                             size_t err_buf_len) {
+    try {
+        if (!pool || !slot_name || !in0 || !w_sub_ptrs || !out_sub_ptrs || !packed_range_u64
+            || subs_per_tile == 0 || tile_units == 0) {
+            throw std::invalid_argument("Invalid arguments to hearth_npu_pool_exec_steal_front_grouped");
+        }
+        auto *range_atom = reinterpret_cast<std::atomic<uint64_t> *>(packed_range_u64);
+        auto claim_front = [&](uint32_t &out_tile_idx) -> bool {
+            uint64_t cur = range_atom->load(std::memory_order_relaxed);
+            while (true) {
+                const uint32_t lo = static_cast<uint32_t>(cur & 0xFFFFFFFFull);
+                const uint32_t hi = static_cast<uint32_t>(cur >> 32);
+                if (hi < lo + tile_units) return false;
+                const uint64_t next = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo + tile_units);
+                if (range_atom->compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    out_tile_idx = lo / tile_units;
+                    return true;
+                }
+            }
+        };
+
+        using clock = std::chrono::steady_clock;
+        const auto t_total0 = clock::now();
+
+        uint32_t cur_tile = 0;
+        if (!claim_front(cur_tile)) {
+            if (out_tiles_claimed) *out_tiles_claimed = 0;
+            if (out_stats) {
+                out_stats->kernel_us = 0.0;
+                out_stats->total_us = 0.0;
+                out_stats->tiles = 0;
+                out_stats->kernel_state = static_cast<uint32_t>(ERT_CMD_STATE_COMPLETED);
+            }
+            return 0;
+        }
+
+        pool_slot &slot = pool->ensure_resident(slot_name);
+        if (sub_w_bytes * subs_per_tile != slot.bytes_in1 || sub_out_bytes * subs_per_tile != slot.bytes_out0) {
+            throw std::invalid_argument("Grouped steal-front buffer sizes do not match slot buffers");
+        }
+        std::memcpy(slot.ptr_in0, in0, slot.bytes_in0);
+        slot.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        auto stage_tile = [&](uint32_t tile_idx, int bank) {
+            auto *dst = static_cast<uint8_t *>(slot.ptr_in1[bank]);
+            const size_t base = static_cast<size_t>(tile_idx) * subs_per_tile;
+            for (uint32_t s = 0; s < subs_per_tile; ++s) {
+                std::memcpy(dst + static_cast<size_t>(s) * sub_w_bytes, w_sub_ptrs[base + s], sub_w_bytes);
+            }
+            slot.bo_in1[bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        };
+        auto drain_tile = [&](uint32_t tile_idx, int bank) {
+            slot.bo_out0[bank].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            const auto *src = static_cast<const uint8_t *>(slot.ptr_out0[bank]);
+            const size_t base = static_cast<size_t>(tile_idx) * subs_per_tile;
+            for (uint32_t s = 0; s < subs_per_tile; ++s) {
+                std::memcpy(out_sub_ptrs[base + s], src + static_cast<size_t>(s) * sub_out_bytes, sub_out_bytes);
+            }
+        };
+
+        const uint32_t opcode = 3;
+        const auto instr_words = static_cast<uint32_t>(slot.instr_host.size());
+
+        stage_tile(cur_tile, 0);
+        auto t_k0 = clock::now();
+        xrt::run run_curr = slot.kernel(opcode, slot.bo_instr, instr_words, slot.bo_in0, slot.bo_in1[0], slot.bo_out0[0]);
+
+        double kernel_us_sum = 0.0;
+        uint32_t tiles_done = 0;
+        int cur_bank = 0;
+        ert_cmd_state last_state = ERT_CMD_STATE_COMPLETED;
+
+        while (true) {
+            const int nxt_bank = cur_bank ^ 1;
+            uint32_t nxt_tile = 0;
+            const bool has_next = claim_front(nxt_tile);
+
+            if (has_next) {
+                stage_tile(nxt_tile, nxt_bank);
+            }
+
+            last_state = run_curr.wait();
+            const auto t_k1 = clock::now();
+            kernel_us_sum += std::chrono::duration<double, std::micro>(t_k1 - t_k0).count();
+            if (last_state != ERT_CMD_STATE_COMPLETED) {
+                write_err(err_buf, err_buf_len, "NPU grouped steal-front kernel did not finish in COMPLETED state");
+                return 2;
+            }
+            ++tiles_done;
+
+            if (has_next) {
+                t_k0 = clock::now();
+                run_curr = slot.kernel(opcode, slot.bo_instr, instr_words,
+                                       slot.bo_in0, slot.bo_in1[nxt_bank], slot.bo_out0[nxt_bank]);
+            }
+
+            drain_tile(cur_tile, cur_bank);
+
+            if (!has_next) break;
+            cur_tile = nxt_tile;
+            cur_bank = nxt_bank;
+        }
+
+        const auto t_total1 = clock::now();
+        if (out_tiles_claimed) *out_tiles_claimed = tiles_done;
+        if (out_stats) {
+            out_stats->kernel_us = kernel_us_sum;
+            out_stats->total_us = std::chrono::duration<double, std::micro>(t_total1 - t_total0).count();
+            out_stats->tiles = slot.work_units * tiles_done;
+            out_stats->kernel_state = static_cast<uint32_t>(last_state);
+        }
+        return 0;
+    } catch (const std::exception &ex) {
+        write_err(err_buf, err_buf_len, ex.what());
+        return 1;
+    }
+}
+
+struct hearth_npu_weight_bo {
+    std::vector<xrt::bo> tile_bos;
+};
+
+hearth_npu_weight_bo *hearth_npu_pool_create_weight_bo(hearth_npu_pool *pool,
+                                                       const char *slot_name,
+                                                       const void *const *w_sub_ptrs,
+                                                       size_t sub_w_bytes,
+                                                       uint32_t subs_per_tile,
+                                                       uint32_t num_tiles,
+                                                       char *err_buf,
+                                                       size_t err_buf_len) {
+    try {
+        if (!pool || !slot_name || !w_sub_ptrs || sub_w_bytes == 0 || subs_per_tile == 0 || num_tiles == 0) {
+            throw std::invalid_argument("Invalid arguments to hearth_npu_pool_create_weight_bo");
+        }
+        pool_slot &slot = pool->ensure_resident(slot_name);
+        const size_t tile_bytes = sub_w_bytes * subs_per_tile;
+        if (tile_bytes != slot.bytes_in1) {
+            throw std::invalid_argument("Weight BO tile size does not match slot bytes_in1");
+        }
+        auto wbo = std::make_unique<hearth_npu_weight_bo>();
+        wbo->tile_bos.reserve(num_tiles);
+        const auto grp = slot.kernel.group_id(4);
+        for (uint32_t t = 0; t < num_tiles; ++t) {
+            xrt::bo bo(pool->device, tile_bytes, XRT_BO_FLAGS_HOST_ONLY, grp);
+            auto *dst = static_cast<uint8_t *>(bo.map<void *>());
+            const size_t base = static_cast<size_t>(t) * subs_per_tile;
+            for (uint32_t s = 0; s < subs_per_tile; ++s) {
+                std::memcpy(dst + static_cast<size_t>(s) * sub_w_bytes, w_sub_ptrs[base + s], sub_w_bytes);
+            }
+            bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            wbo->tile_bos.push_back(std::move(bo));
+        }
+        return wbo.release();
+    } catch (const std::exception &ex) {
+        write_err(err_buf, err_buf_len, ex.what());
+        return nullptr;
+    }
+}
+
+void hearth_npu_weight_bo_destroy(hearth_npu_weight_bo *wbo) {
+    delete wbo;
+}
+
+int hearth_npu_pool_exec_steal_front_wbo(hearth_npu_pool *pool,
+                                         const char *slot_name,
+                                         const void *in0,
+                                         const hearth_npu_weight_bo *wbo,
+                                         void *out_base,
+                                         size_t out_tile_stride_bytes,
+                                         uint32_t tile_rb,
+                                         uint64_t *packed_range_u64,
+                                         uint32_t *out_tiles_claimed,
+                                         hearth_npu_run_stats *out_stats,
+                                         char *err_buf,
+                                         size_t err_buf_len) {
+    try {
+        if (!pool || !slot_name || !in0 || !wbo || !out_base || !packed_range_u64 || tile_rb == 0) {
+            throw std::invalid_argument("Invalid arguments to hearth_npu_pool_exec_steal_front_wbo");
+        }
+        const uint32_t max_pre_tiles = static_cast<uint32_t>(wbo->tile_bos.size());
+        auto *range_atom = reinterpret_cast<std::atomic<uint64_t> *>(packed_range_u64);
+        auto claim_front = [&](uint32_t &out_tile_idx) -> bool {
+            uint64_t cur = range_atom->load(std::memory_order_relaxed);
+            while (true) {
+                const uint32_t lo = static_cast<uint32_t>(cur & 0xFFFFFFFFull);
+                const uint32_t hi = static_cast<uint32_t>(cur >> 32);
+                const uint32_t tile_idx = lo / tile_rb;
+                if (tile_idx >= max_pre_tiles || hi < lo + tile_rb) return false;
+                const uint64_t next = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo + tile_rb);
+                if (range_atom->compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    out_tile_idx = tile_idx;
+                    return true;
+                }
+            }
+        };
+
+        using clock = std::chrono::steady_clock;
+        const auto t_total0 = clock::now();
+
+        uint32_t cur_tile = 0;
+        if (!claim_front(cur_tile)) {
+            if (out_tiles_claimed) *out_tiles_claimed = 0;
+            if (out_stats) {
+                out_stats->kernel_us = 0.0;
+                out_stats->total_us = 0.0;
+                out_stats->tiles = 0;
+                out_stats->kernel_state = static_cast<uint32_t>(ERT_CMD_STATE_COMPLETED);
+            }
+            return 0;
+        }
+
+        pool_slot &slot = pool->ensure_resident(slot_name);
+        std::memcpy(slot.ptr_in0, in0, slot.bytes_in0);
+        slot.bo_in0.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        auto *y_bytes = static_cast<uint8_t *>(out_base);
+        const uint32_t opcode = 3;
+        const auto instr_words = static_cast<uint32_t>(slot.instr_host.size());
+
+        // Zero memcpy! Launch cur_tile immediately and double-queue nxt_tile back-to-back in hardware!
+        auto t_k0 = clock::now();
+        xrt::run run_curr = slot.kernel(opcode, slot.bo_instr, instr_words,
+                                        slot.bo_in0, wbo->tile_bos[cur_tile], slot.bo_out0[0]);
+
+        uint32_t nxt_tile = 0;
+        bool has_next = claim_front(nxt_tile);
+        xrt::run run_next;
+        if (has_next) {
+            run_next = slot.kernel(opcode, slot.bo_instr, instr_words,
+                                   slot.bo_in0, wbo->tile_bos[nxt_tile], slot.bo_out0[1]);
+        }
+
+        double kernel_us_sum = 0.0;
+        uint32_t tiles_done = 0;
+        int cur_bank = 0;
+        ert_cmd_state last_state = ERT_CMD_STATE_COMPLETED;
+
+        while (true) {
+            last_state = run_curr.wait();
+            const auto t_k1 = clock::now();
+            kernel_us_sum += std::chrono::duration<double, std::micro>(t_k1 - t_k0).count();
+            if (last_state != ERT_CMD_STATE_COMPLETED) {
+                write_err(err_buf, err_buf_len, "NPU pre-staged WBO kernel did not finish in COMPLETED state");
+                return 2;
+            }
+            ++tiles_done;
+
+            slot.bo_out0[cur_bank].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            std::memcpy(y_bytes + static_cast<size_t>(cur_tile) * out_tile_stride_bytes,
+                        slot.ptr_out0[cur_bank],
+                        slot.bytes_out0);
+
+            if (!has_next) break;
+
+            // `run_next` is ALREADY in flight in hardware! Shift it to `run_curr` and queue one more ahead!
+            t_k0 = t_k1;
+            cur_tile = nxt_tile;
+            cur_bank ^= 1;
+            run_curr = std::move(run_next);
+
+            const int queue_bank = cur_bank ^ 1;
+            has_next = claim_front(nxt_tile);
+            if (has_next) {
+                run_next = slot.kernel(opcode, slot.bo_instr, instr_words,
+                                       slot.bo_in0, wbo->tile_bos[nxt_tile], slot.bo_out0[queue_bank]);
+            }
         }
 
         const auto t_total1 = clock::now();

@@ -15,6 +15,7 @@ entries=(
   "8447:Caddy FastFlowLM gateway"
   "8448:Caddy llama.cpp gateway"
   "8450:Caddy Hearth-NPU gateway"
+  "8451:Caddy q38rocm gateway"
   "1234:LM Studio API"
   "13305:Lemonade API"
   "13306:Lemonade guard shim"

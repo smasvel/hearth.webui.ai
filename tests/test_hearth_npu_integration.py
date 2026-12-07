@@ -58,6 +58,7 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         self.assertEqual(m["configured_context_length"], 65536)
         self.assertTrue(m["context_editable"])
         self.assertEqual(m["compatibility_type"], "q4nx")
+        self.assertTrue(m["supports_tool_calling"])
         self.assertTrue(m["lan_compatible"])
 
     def test_model_names_formats_hearth_npu_labels(self):
@@ -85,6 +86,10 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         self.assertIn("hearth_npu", cfg["provider"])
         self.assertEqual(cfg["provider"]["hearth_npu"]["options"]["baseURL"], "https://192.0.2.10:8450/v1")
         self.assertIn("hearth-npu/Qwen4-35B-A3B-NPU2", cfg["provider"]["hearth_npu"]["models"])
+        self.assertEqual(
+            cfg["provider"]["hearth_npu"]["models"]["hearth-npu/Qwen4-35B-A3B-NPU2"]["capabilities"],
+            {"tools": True},
+        )
 
     def test_shim_strips_prefix_and_records_metrics_for_json_chat(self):
         fake_upstream = mock.Mock()
@@ -107,6 +112,8 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         client = hearth_npu_shim.app.test_client()
         with (
             mock.patch.object(hearth_npu_shim, "_ensure_model_loaded"),
+            mock.patch.object(hearth_npu_shim.npu_request_lock, "acquire", return_value="tok") as lock_acq,
+            mock.patch.object(hearth_npu_shim.npu_request_lock, "release") as lock_rel,
             mock.patch("hearth.backends.hearth_npu_shim.requests.post", return_value=fake_upstream) as post_mock,
             mock.patch("hearth.backends.hearth_npu_shim.live_report.start", return_value=77) as start_mock,
             mock.patch("hearth.backends.hearth_npu_shim.live_report.update") as update_mock,
@@ -138,6 +145,47 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         self.assertTrue(mk["is_npu"])
         self.assertEqual(mk["npu_percent"], 20.0)
         self.assertEqual(mk["tops_used"], 10.0)
+        lock_acq.assert_called_once()
+        lock_rel.assert_called_once_with("tok")
+
+    def test_shim_short_circuits_opencode_title_request_without_spawning_npu_call(self):
+        client = hearth_npu_shim.app.test_client()
+        title_body = {
+            "model": "hearth-npu/Qwen4-35B-A3B-NPU2",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You name conversations so the user can find them later in a list of past sessions. Reply with a title for it and nothing else.",
+                },
+                {
+                    "role": "user",
+                    "content": "Here is the first message of the conversation:\n\n<message>\nenhance the bricks game to have more colorful bricks and add esc key to exit\n</message>\n\nReply with only the title.",
+                },
+            ],
+            "stream": False,
+        }
+        with (
+            mock.patch("hearth.backends.hearth_npu_shim.requests.post") as post_mock,
+            mock.patch("hearth.backends.hearth_npu_shim.live_report.start") as start_mock,
+            mock.patch.object(hearth_npu_shim, "_ensure_model_loaded") as ensure_mock,
+        ):
+            res = client.post("/v1/chat/completions", json=title_body, headers={"X-Hearth-Client": "opencode"})
+            res_stream = client.post(
+                "/v1/chat/completions",
+                json={**title_body, "stream": True},
+                headers={"X-Hearth-Client": "opencode"},
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get("X-Hearth-Response-Source"), "gateway-title")
+        self.assertEqual(res.headers.get("X-Hearth-Metrics-Recorded"), "1")
+        title = res.get_json()["choices"][0]["message"]["content"]
+        self.assertIn("bricks", title.lower())
+        self.assertEqual(res_stream.status_code, 200)
+        self.assertEqual(res_stream.headers.get("X-Hearth-Response-Source"), "gateway-title")
+        self.assertIn(b"data: [DONE]", res_stream.get_data())
+        post_mock.assert_not_called()
+        start_mock.assert_not_called()
+        ensure_mock.assert_not_called()
 
     def test_client_load_and_unload_call_http_endpoints(self):
         fake_resp = mock.Mock()
@@ -149,26 +197,30 @@ class HearthNpuIntegrationTests(unittest.TestCase):
             hearth_npu_client.load_model("hearth-npu/Qwen4-35B-A3B-NPU2")
             hearth_npu_client.load_model("hearth-npu/Qwen4-35B-A3B-NPU2", context_length=65536)
             hearth_npu_client.unload_model("hearth-npu/Qwen4-35B-A3B-NPU2")
-        self.assertEqual(post_mock.call_count, 3)
+        self.assertEqual(post_mock.call_count, 4)
         self.assertTrue(post_mock.call_args_list[0].args[0].endswith("/v1/load"))
         self.assertEqual(post_mock.call_args_list[0].kwargs["json"], {"model": "Qwen4-35B-A3B-NPU2"})
         self.assertEqual(
             post_mock.call_args_list[1].kwargs["json"],
             {"model": "Qwen4-35B-A3B-NPU2", "context_length": 65536},
         )
-        self.assertTrue(post_mock.call_args_list[2].args[0].endswith("/v1/unload"))
+        self.assertTrue(post_mock.call_args_list[2].args[0].endswith("/v1/cancel"))
         self.assertEqual(post_mock.call_args_list[2].kwargs["json"], {"model": "Qwen4-35B-A3B-NPU2"})
+        self.assertTrue(post_mock.call_args_list[3].args[0].endswith("/v1/unload"))
+        self.assertEqual(post_mock.call_args_list[3].kwargs["json"], {"model": "Qwen4-35B-A3B-NPU2"})
 
     def test_wire_proxy_finds_hearth_npu_upstream_52630(self):
         cfg = {
             "srv0": {
                 "routes": [
-                    {"handle": [{"upstreams": [{"dial": "localhost:52630"}]}]}
+                    {"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "localhost:52630"}]}]}
                 ]
             }
         }
         paths = list(wire_lmstudio_proxy.upstream_paths(cfg, port=52630))
         self.assertEqual(paths, ["/srv0/routes/0/handle/0/upstreams/0/dial"])
+        rp_paths = list(wire_lmstudio_proxy.reverse_proxy_paths(cfg))
+        self.assertEqual(rp_paths, ["/srv0/routes/0/handle/0"])
 
     def test_host_profile_includes_hearth_npu_backend_without_error(self):
         from hearth.core import host_profile

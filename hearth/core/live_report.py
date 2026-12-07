@@ -52,18 +52,38 @@ def start(
         return None
 
 
-def update(req_id: int | None, *, delta_chars: int, delta_content: str | None = None, prompt_progress: dict | None = None) -> None:
+def update(req_id: int | None, *, delta_chars: int, delta_content: str | None = None, prompt_progress: dict | None = None) -> bool:
+    """Report streaming progress to Hearth; returns True if an admin killed this request."""
     if req_id is None:
-        return
+        return False
     try:
-        requests.post(
+        resp = requests.post(
             f"{_APP_BASE}/api/internal/live/update",
             json={"id": req_id, "delta_chars": delta_chars, "delta_content": delta_content,
                   **({"prompt_progress": prompt_progress} if prompt_progress is not None else {})},
             timeout=_TIMEOUT, verify=_VERIFY,
         )
-    except requests.RequestException:
+        if resp.ok:
+            return bool((resp.json() or {}).get("cancelled"))
+    except (requests.RequestException, ValueError, TypeError):
         pass
+    return False
+
+
+def is_cancelled(req_id: int | None) -> bool:
+    """Poll whether an admin requested killing this active stream from Live logs."""
+    if req_id is None:
+        return False
+    try:
+        resp = requests.get(
+            f"{_APP_BASE}/api/internal/live/cancelled/{int(req_id)}",
+            timeout=_TIMEOUT, verify=_VERIFY,
+        )
+        if resp.ok:
+            return bool((resp.json() or {}).get("cancelled"))
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+    return False
 
 
 def finish(

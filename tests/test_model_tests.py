@@ -837,6 +837,7 @@ class ModelHandoffVerificationTests(unittest.TestCase):
              patch.object(app.q38rocm, 'list_models', return_value=[]), \
              patch.object(app.llamacpp, 'list_models', return_value=[]), \
              patch.object(app.fastflowlm, 'list_models', return_value=[]), \
+             patch.object(app.hearth_npu, 'list_models', return_value=[]), \
              patch.object(app.kobold, 'unload_model', unload_resident), \
              patch.object(app.resource_guard, 'check_available_memory', return_value=None):
             unloaded = app._unload_reasoning_models_before_load('target', force=True)
@@ -852,7 +853,8 @@ class ModelHandoffVerificationTests(unittest.TestCase):
              patch.object(app.kobold, 'list_models', return_value=[]), \
              patch.object(app.q38rocm, 'list_models', return_value=[]), \
              patch.object(app.llamacpp, 'list_models', return_value=[]), \
-             patch.object(app.fastflowlm, 'list_models', return_value=[]):
+             patch.object(app.fastflowlm, 'list_models', return_value=[]), \
+             patch.object(app.hearth_npu, 'list_models', return_value=[]):
             loaded = app._test_loaded_reasoning_models()
         self.assertEqual([(m['backend'], m['id']) for m in loaded], [('lmstudio', 'target')])
 

@@ -81,6 +81,7 @@ class GenericNpuEngine:
             else self.model_dir / "qwen4_tokenizer.json"
         )
         self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
         self._config: dict[str, Any] = {}
         self._tokenizer: Qwen4Tokenizer | None = None
         self._sf: Any = None
@@ -166,7 +167,12 @@ class GenericNpuEngine:
                 "max_context_length": max_ctx,
             }
 
+    def request_cancel(self) -> None:
+        """Signal any active generation on this runner to stop cleanly at the next step."""
+        self._cancel_event.set()
+
     def close(self) -> None:
+        self._cancel_event.set()
         with self._lock:
             self._sf = None
             self._weights_cache.clear()
@@ -476,8 +482,11 @@ class GenericNpuEngine:
         top_k: int = 20,
         enable_thinking: bool = False,
         seed: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> Iterator[dict[str, Any]]:
         with self._lock:
+            self._cancel_event.clear()
             if not self.is_loaded:
                 self._sf = safe_open(str(self.q4nx_path), framework="numpy", device="cpu")
                 self._available_keys = set(self._sf.keys())
@@ -493,7 +502,12 @@ class GenericNpuEngine:
 
             assert self._tokenizer is not None
             tok = self._tokenizer
-            prompt_ids = tok.format_chat(messages, enable_thinking=enable_thinking)
+            prompt_ids = tok.format_chat(
+                messages,
+                enable_thinking=enable_thinking,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
             if not prompt_ids:
                 prompt_ids = [tok.im_start_id]
 
@@ -509,34 +523,49 @@ class GenericNpuEngine:
             t_prefill0 = time.perf_counter()
             prefill_npu_ms = 0.0
             logits = None
+            cancelled = False
             for idx, tid in enumerate(prompt_ids):
+                if self._cancel_event.is_set():
+                    cancelled = True
+                    break
                 logits, st = self._forward_token(tid, idx, state, compute_logits=(idx == len(prompt_ids) - 1))
                 prefill_npu_ms += st["npu_kernel_us"] / 1000.0
             prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
 
             generated_ids: list[int] = []
             prev_text = ""
-            finish_reason = "length"
+            finish_reason = "cancelled" if cancelled else "length"
             t_decode0 = time.perf_counter()
             decode_npu_ms = 0.0
             pos = len(prompt_ids)
 
-            for step in range(effective_max_tokens):
-                assert logits is not None
-                next_id = sample_next_token(logits, temperature=temperature, top_k=top_k, top_p=top_p, rng=rng)
-                if next_id in tok.stop_token_ids:
-                    finish_reason = "stop"
-                    break
-                generated_ids.append(next_id)
-                full_text = tok.decode(generated_ids, skip_special=True)
-                delta = full_text[len(prev_text):]
-                prev_text = full_text
-                yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
-                if step + 1 >= effective_max_tokens:
-                    break
-                logits, st = self._forward_token(next_id, pos, state, compute_logits=True)
-                decode_npu_ms += st["npu_kernel_us"] / 1000.0
-                pos += 1
+            if not cancelled:
+                for step in range(effective_max_tokens):
+                    if self._cancel_event.is_set():
+                        finish_reason = "cancelled"
+                        break
+                    assert logits is not None
+                    next_id = sample_next_token(logits, temperature=temperature, top_k=top_k, top_p=top_p, rng=rng)
+                    if next_id in tok.stop_token_ids:
+                        finish_reason = "stop"
+                        break
+                    generated_ids.append(next_id)
+                    full_text = tok.decode(
+                        generated_ids,
+                        skip_special=True,
+                        keep_special=frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>"}),
+                    )
+                    delta = full_text[len(prev_text):]
+                    prev_text = full_text
+                    yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
+                    if self._cancel_event.is_set():
+                        finish_reason = "cancelled"
+                        break
+                    if step + 1 >= effective_max_tokens:
+                        break
+                    logits, st = self._forward_token(next_id, pos, state, compute_logits=True)
+                    decode_npu_ms += st["npu_kernel_us"] / 1000.0
+                    pos += 1
 
             decode_ms = (time.perf_counter() - t_decode0) * 1000.0
             gen_count = len(generated_ids)

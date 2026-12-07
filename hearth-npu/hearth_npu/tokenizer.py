@@ -135,7 +135,13 @@ class Qwen4Tokenizer:
             ids.extend(self._encode_ordinary(text[pos:]))
         return ids
 
-    def decode(self, token_ids: list[int], *, skip_special: bool = True) -> str:
+    def decode(
+        self,
+        token_ids: list[int],
+        *,
+        skip_special: bool = True,
+        keep_special: set[str] | frozenset[str] | None = None,
+    ) -> str:
         byte_buf = bytearray()
         parts: list[str] = []
 
@@ -148,9 +154,10 @@ class Qwen4Tokenizer:
             if tid < 0 or tid >= len(self.decoder):
                 continue
             if tid < len(self.token_types) and self.token_types[tid] in (3, 4):
-                if not skip_special:
+                tok_str = self.decoder[tid]
+                if not skip_special or (keep_special and tok_str in keep_special):
                     flush_bytes()
-                    parts.append(self.decoder[tid])
+                    parts.append(tok_str)
                 continue
             tok = self.decoder[tid]
             for ch in tok:
@@ -163,8 +170,93 @@ class Qwen4Tokenizer:
         flush_bytes()
         return "".join(parts)
 
-    def format_chat(self, messages: list[dict[str, Any]], *, enable_thinking: bool = False) -> list[int]:
-        """Render OpenAI messages using the model's native chat markers (ChatML/Qwen, Llama-3, Gemma, or generic)."""
+    @staticmethod
+    def _render_tools_block(tools: list[dict[str, Any]], tool_choice: Any = None) -> str:
+        lines = [
+            "# Tools",
+            "",
+            "You may call one or more functions to assist with the user query.",
+            "",
+            "You are provided with function signatures within <tools></tools> XML tags:",
+            "<tools>",
+        ]
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            if tool.get("type") == "function" and "function" in tool:
+                spec = tool
+            elif "function" in tool:
+                spec = {"type": "function", "function": tool["function"]}
+            else:
+                spec = {"type": "function", "function": tool}
+            lines.append(json.dumps(spec, ensure_ascii=False, separators=(",", ":")))
+        lines.extend([
+            "</tools>",
+            "",
+            "If you choose to call a function, use exactly this format:",
+            "<tool_call>",
+            "<function={function-name}>",
+            "<parameter={parameter-name}>",
+            "{parameter-value}",
+            "</parameter>",
+            "</function>",
+            "</tool_call>",
+        ])
+        if tool_choice == "required":
+            lines.append("\nYou MUST call at least one of the provided functions to answer this turn.")
+        elif isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+            fn_name = (tool_choice.get("function") or {}).get("name")
+            if isinstance(fn_name, str) and fn_name.strip():
+                lines.append(f"\nYou MUST call the `{fn_name.strip()}` function for this turn.")
+        return "\n".join(lines)
+
+    def _encode_tool_calls_xml(self, tool_calls: list[dict[str, Any]]) -> list[int]:
+        """Encode assistant tool_calls using Qwen4's native `<tool_call>` special token markers."""
+        ids: list[int] = []
+        tc_open = self.encoder.get("<tool_call>")
+        tc_close = self.encoder.get("</tool_call>")
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), dict) else call
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    parsed = json.loads(raw_args) if raw_args.strip() else {}
+                    args = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    args = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                args = {}
+            if tc_open is not None:
+                ids.append(tc_open)
+            else:
+                ids.extend(self.encode("<tool_call>", allow_special=False))
+            ids.extend(self.encode(f"\n<function={name}>\n", allow_special=False))
+            for arg_name, arg_val in args.items():
+                val_str = arg_val if isinstance(arg_val, str) else json.dumps(arg_val, ensure_ascii=False)
+                ids.extend(self.encode(f"<parameter={arg_name}>\n{val_str}\n</parameter>\n", allow_special=False))
+            ids.extend(self.encode("</function>\n", allow_special=False))
+            if tc_close is not None:
+                ids.append(tc_close)
+            else:
+                ids.extend(self.encode("</tool_call>", allow_special=False))
+        return ids
+
+    def format_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        enable_thinking: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> list[int]:
+        """Render OpenAI messages (including tools, tool_calls, and tool results) using the model's native chat markers."""
         def _content(msg: dict[str, Any]) -> str:
             raw_content = msg.get("content")
             if isinstance(raw_content, list):
@@ -174,22 +266,70 @@ class Qwen4Tokenizer:
                 )
             return str(raw_content or "")
 
+        active_tools = tools if (tools and tool_choice != "none") else None
+        tools_block = self._render_tools_block(active_tools, tool_choice=tool_choice) if active_tools else ""
+
         if self.im_start_id is not None and self.im_end_id is not None:
             ids: list[int] = []
-            for msg in messages:
-                role = str(msg.get("role") or "user").strip()
+            has_qwen4_tool_tokens = "<tool_call>" in self.encoder and "</tool_call>" in self.encoder
+            has_think_tokens = "<think>" in self.encoder and "</think>" in self.encoder
+
+            if has_qwen4_tool_tokens and has_think_tokens:
+                # Match Qwen4's native `chat_template.jinja` preamble so tool calling works out of the box.
+                effort = "high" if enable_thinking else "off"
+                preamble = f"Reasoning effort is set to {effort}."
+                if tools_block:
+                    preamble += "\n\n" + tools_block
                 ids.append(self.im_start_id)
-                ids.extend(self.encode(f"{role}\n", allow_special=False))
-                ids.extend(self.encode(_content(msg), allow_special=False))
+                ids.extend(self.encode("system\n" + preamble, allow_special=False))
                 ids.append(self.im_end_id)
                 ids.extend(self.encode("\n", allow_special=False))
+            elif tools_block:
+                ids.append(self.im_start_id)
+                ids.extend(self.encode("system\n" + tools_block, allow_special=False))
+                ids.append(self.im_end_id)
+                ids.extend(self.encode("\n", allow_special=False))
+
+            for msg in messages:
+                role = str(msg.get("role") or "user").strip()
+                if role == "developer":
+                    role = "system"
+                ids.append(self.im_start_id)
+                if role == "assistant":
+                    ids.extend(self.encode("assistant\n", allow_special=False))
+                    if has_think_tokens:
+                        reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+                        ids.append(self.encoder["<think>"])
+                        if reasoning:
+                            ids.extend(self.encode(reasoning, allow_special=False))
+                        ids.append(self.encoder["</think>"])
+                    text_body = _content(msg).strip()
+                    if text_body:
+                        ids.extend(self.encode(text_body, allow_special=False))
+                    tcalls = msg.get("tool_calls")
+                    if isinstance(tcalls, list) and tcalls:
+                        ids.extend(self._encode_tool_calls_xml(tcalls))
+                    ids.append(self.im_end_id)
+                    ids.extend(self.encode("\n", allow_special=False))
+                elif role == "tool":
+                    ids.extend(self.encode("tool\n", allow_special=False))
+                    ids.extend(self.encode(_content(msg) + "\n", allow_special=False))
+                    ids.append(self.im_end_id)
+                    ids.extend(self.encode("\n", allow_special=False))
+                else:
+                    ids.extend(self.encode(f"{role}\n", allow_special=False))
+                    ids.extend(self.encode(_content(msg), allow_special=False))
+                    ids.append(self.im_end_id)
+                    ids.extend(self.encode("\n", allow_special=False))
+
             ids.append(self.im_start_id)
             ids.extend(self.encode("assistant\n", allow_special=False))
-            if "<think>" in self.encoder and "</think>" in self.encoder:
-                if enable_thinking:
-                    ids.extend(self.encode("<think>\n", allow_special=True))
+            if has_think_tokens:
+                ids.append(self.encoder["<think>"])
+                if not enable_thinking:
+                    ids.append(self.encoder["</think>"])
                 else:
-                    ids.extend(self.encode("<think>\n\n</think>\n\n", allow_special=True))
+                    ids.extend(self.encode("\n", allow_special=False))
             return ids
 
         if "<|start_header_id|>" in self.encoder and "<|eot_id|>" in self.encoder:
@@ -197,10 +337,16 @@ class Qwen4Tokenizer:
             sh = self.encoder["<|start_header_id|>"]
             eh = self.encoder["<|end_header_id|>"]
             eot = self.encoder["<|eot_id|>"]
+            if tools_block:
+                ids.extend([sh, *self.encode("system", allow_special=False), eh])
+                ids.extend(self.encode("\n\n" + tools_block, allow_special=False))
+                ids.append(eot)
             for msg in messages:
                 role = str(msg.get("role") or "user").strip()
                 ids.extend([sh, *self.encode(role, allow_special=False), eh])
                 ids.extend(self.encode("\n\n" + _content(msg), allow_special=False))
+                if role == "assistant" and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+                    ids.extend(self._encode_tool_calls_xml(msg["tool_calls"]))
                 ids.append(eot)
             ids.extend([sh, *self.encode("assistant", allow_special=False), eh, *self.encode("\n\n", allow_special=False)])
             return ids
@@ -209,6 +355,8 @@ class Qwen4Tokenizer:
             ids = [self.bos_token_id] if self.bos_token_id is not None else []
             st = self.encoder["<start_of_turn>"]
             et = self.encoder["<end_of_turn>"]
+            if tools_block:
+                ids.extend([st, *self.encode(f"user\n{tools_block}", allow_special=False), et, *self.encode("\n", allow_special=False)])
             for msg in messages:
                 role = "model" if str(msg.get("role") or "").strip() == "assistant" else "user"
                 ids.extend([st, *self.encode(f"{role}\n{_content(msg)}", allow_special=False), et, *self.encode("\n", allow_special=False)])
@@ -216,6 +364,8 @@ class Qwen4Tokenizer:
             return ids
 
         ids = [self.bos_token_id] if self.bos_token_id is not None else []
+        if tools_block:
+            ids.extend(self.encode(f"system: {tools_block}\n\n", allow_special=False))
         for msg in messages:
             role = str(msg.get("role") or "user").strip()
             ids.extend(self.encode(f"{role}: {_content(msg)}\n\n", allow_special=False))

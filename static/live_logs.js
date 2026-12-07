@@ -12,7 +12,11 @@
   const finalTraces = new Set();
   const loadingTraces = new Set();
   const traceOpenState = new Map();
+  const actionState = new Map();
   let latestRows = [];
+  let pollTimer = null;
+
+  const csrfToken = () => document.querySelector('meta[name="csrf-token"]')?.content || "";
 
   const addText = (parent, className, value) => {
     const span = document.createElement("span");
@@ -21,6 +25,50 @@
     parent.appendChild(span);
     return span;
   };
+
+  function getActionState(id) {
+    const key = String(id);
+    const st = actionState.get(key);
+    if (!st) return null;
+    if (!st.busy && st.expiresAt && Date.now() > st.expiresAt) {
+      actionState.delete(key);
+      return null;
+    }
+    return st;
+  }
+
+  async function runRowAction(row, { endpoint, payload, busyLabel, doneLabel }) {
+    const key = String(row.id);
+    actionState.set(key, { busy: true, label: busyLabel, statusText: busyLabel, isError: false });
+    render(latestRows);
+    try {
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken(),
+        },
+        body: JSON.stringify({ backend: row.backend, model: row.model, ...(payload || {}) }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      actionState.set(key, {
+        busy: false,
+        statusText: data.message || doneLabel,
+        isError: false,
+        expiresAt: Date.now() + 6000,
+      });
+    } catch (error) {
+      actionState.set(key, {
+        busy: false,
+        statusText: error.message || "Action failed",
+        isError: true,
+        expiresAt: Date.now() + 8000,
+      });
+    }
+    render(latestRows);
+    schedulePoll(50);
+  }
 
   function render(rows) {
     latestRows = rows;
@@ -59,23 +107,7 @@
       addText(line, "dev-client", row.source || "unknown");
       addText(line, "dev-route", `${row.backend || "unknown"} / ${row.model || "unknown"}`);
       if (row.is_npu) addText(line, "dev-npu", "NPU");
-      addText(line, "dev-event", done ? (failed ? "request failed" : cancelled ? "client closed stream" : "generation completed") : row.ttft_s != null ? "streaming" : row.prompt_progress ? "processing prompt" : "waiting for first token");
-      if (!done && row.can_cancel) {
-        const stop = document.createElement("button");
-        stop.className = "panel-btn danger";
-        stop.type = "button";
-        stop.textContent = "Kill request";
-        stop.addEventListener("click", async () => {
-          stop.disabled = true;
-          try {
-            const response = await fetch(`/api/metrics/live/${encodeURIComponent(row.id)}/cancel`, {method:"POST",headers:{"X-CSRF-Token":document.querySelector('meta[name="csrf-token"]').content}});
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-            stop.textContent = "Stopping…";
-          } catch (error) { stop.disabled = false; stop.textContent = `Stop failed: ${error.message}`; }
-        });
-        line.appendChild(stop);
-      }
+      addText(line, "dev-event", done ? (failed ? "request failed" : cancelled ? "request cancelled" : "generation completed") : row.ttft_s != null ? "streaming" : row.prompt_progress ? "processing prompt" : "waiting for first token");
       const progress = row.prompt_progress;
       const output = !done && row.ttft_s == null && !row.tokens
         ? "awaiting output" : `${row.tokens ?? 0} output tok`;
@@ -84,6 +116,60 @@
         row.pct != null ? `${row.pct}% max` : null].filter(Boolean).join(" · ");
       const input = progress ? `${progress.processed} input tokens processed · ${progress.cache} cached · ${progress.total} total input tokens` : "";
       addText(line, "dev-stats", [input, stats].filter(Boolean).join(" · "));
+
+      const rowAction = getActionState(row.id);
+      const showKill = !done && row.can_cancel;
+      const showFree = row.can_free_model;
+      if (showKill || showFree || rowAction) {
+        const actions = document.createElement("span");
+        actions.className = "dev-actions";
+        if (showKill) {
+          const stop = document.createElement("button");
+          stop.className = "panel-btn danger dev-action-btn";
+          stop.type = "button";
+          stop.disabled = Boolean(rowAction?.busy);
+          stop.textContent = "Kill request";
+          stop.addEventListener("click", () => runRowAction(row, {
+            endpoint: `/api/metrics/live/${encodeURIComponent(row.id)}/cancel`,
+            payload: { free_model: false },
+            busyLabel: "Killing…",
+            doneLabel: "Request killed.",
+          }));
+          actions.appendChild(stop);
+        }
+        if (showKill && showFree) {
+          const killFree = document.createElement("button");
+          killFree.className = "panel-btn danger dev-action-btn";
+          killFree.type = "button";
+          killFree.disabled = Boolean(rowAction?.busy);
+          killFree.textContent = "Kill & Free model";
+          killFree.addEventListener("click", () => runRowAction(row, {
+            endpoint: `/api/metrics/live/${encodeURIComponent(row.id)}/cancel`,
+            payload: { free_model: true },
+            busyLabel: "Killing & freeing…",
+            doneLabel: "Request killed & model freed.",
+          }));
+          actions.appendChild(killFree);
+        } else if (done && showFree) {
+          const freeBtn = document.createElement("button");
+          freeBtn.className = "panel-btn dev-action-btn";
+          freeBtn.type = "button";
+          freeBtn.disabled = Boolean(rowAction?.busy);
+          freeBtn.textContent = "Free model";
+          freeBtn.addEventListener("click", () => runRowAction(row, {
+            endpoint: `/api/metrics/live/${encodeURIComponent(row.id)}/free-model`,
+            payload: {},
+            busyLabel: "Freeing…",
+            doneLabel: "Model freed.",
+          }));
+          actions.appendChild(freeBtn);
+        }
+        if (rowAction?.statusText) {
+          addText(actions, rowAction.isError ? "dev-action-status is-error" : "dev-action-status", rowAction.statusText);
+        }
+        line.appendChild(actions);
+      }
+
       if (row.error_detail) addText(line, "dev-error-detail", row.error_detail);
       if (row.id != null) {
         const details = document.createElement("details");
@@ -134,7 +220,13 @@
 
   search.addEventListener("input", () => render(latestRows));
 
+  function schedulePoll(delay) {
+    if (pollTimer !== null) clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, delay);
+  }
+
   async function poll() {
+    pollTimer = null;
     try {
       const response = await fetch("/api/metrics/live");
       const data = await response.json();
@@ -154,7 +246,7 @@
       }
       notice.textContent = `Refresh failed: ${error.message}. ${loaded ? "Showing the last loaded logs. " : ""}Retrying in ${retryMs / 1000}s.`;
     }
-    setTimeout(poll, retryMs);
+    schedulePoll(retryMs);
   }
 
   document.getElementById("live-reset").addEventListener("click", async () => {

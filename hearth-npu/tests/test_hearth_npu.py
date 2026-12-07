@@ -31,6 +31,7 @@ from hearth_npu.runtime import (
     memlock_status,
 )
 from hearth_npu.server import create_app
+from hearth_npu.tool_parser import StreamingToolCallParser, extract_tool_calls_and_reasoning
 
 
 class HearthNpuTests(unittest.TestCase):
@@ -161,8 +162,152 @@ class HearthNpuTests(unittest.TestCase):
             bad_ctx = client.post("/v1/load", json={"model": q4_entries[0]["id"], "context_length": 128})
             self.assertEqual(bad_ctx.status_code, 400)
 
+        cancel_resp = client.post("/v1/cancel", json={})
+        self.assertEqual(cancel_resp.status_code, 200)
+        self.assertTrue(cancel_resp.get_json()["ok"])
+
+        unload_resp = client.post("/v1/unload", json={})
+        self.assertEqual(unload_resp.status_code, 200)
+        self.assertTrue(unload_resp.get_json()["ok"])
+
         missing = client.post("/v1/chat/completions", json={"model": "nonexistent", "messages": []})
         self.assertEqual(missing.status_code, 404)
+
+    def test_qwen4_tool_calling_formatting_and_streaming_parser(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "filePath": {"type": "string"},
+                            "offset": {"type": "integer"},
+                            "limit": {"type": "integer"},
+                        },
+                        "required": ["filePath"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "description": "Edit a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "filePath": {"type": "string"},
+                            "oldString": {"type": "string"},
+                            "newString": {"type": "string"},
+                            "replaceAll": {"type": "boolean"},
+                        },
+                        "required": ["filePath", "oldString", "newString"],
+                    },
+                },
+            },
+        ]
+
+        # Test streaming XML tool calls across arbitrary token chunk boundaries
+        raw_stream = (
+            "<think>Let me inspect README.md first.</think>"
+            "I'll read the file now.\n"
+            "<tool_call>\n"
+            "<function=read>\n"
+            "<parameter=filePath>\n"
+            "README.md\n"
+            "</parameter>\n"
+            "<parameter=offset>\n"
+            "1\n"
+            "</parameter>\n"
+            "<parameter=limit>\n"
+            "50\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+            "<tool_call>\n"
+            "<function=edit>\n"
+            "<parameter=filePath>\n"
+            "src/app.py\n"
+            "</parameter>\n"
+            "<parameter=oldString>\n"
+            "a = 1\nb = 2\n"
+            "</parameter>\n"
+            "<parameter=newString>\n"
+            "a = 1\nb = 3\n"
+            "</parameter>\n"
+            "<parameter=replaceAll>\n"
+            "false\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        parser = StreamingToolCallParser(tools)
+        events = []
+        # Feed 3 chars at a time to stress-test tag boundary buffering
+        for i in range(0, len(raw_stream), 3):
+            events.extend(parser.feed(raw_stream[i : i + 3]))
+        events.extend(parser.finalize())
+
+        reasoning = "".join(e["text"] for e in events if e["kind"] == "reasoning")
+        content = "".join(e["text"] for e in events if e["kind"] == "content")
+        tool_events = [e for e in events if e["kind"] == "tool_call"]
+
+        self.assertEqual(reasoning, "Let me inspect README.md first.")
+        self.assertEqual(content.strip(), "I'll read the file now.")
+        self.assertEqual(len(tool_events), 2)
+        self.assertEqual(tool_events[0]["index"], 0)
+        self.assertEqual(tool_events[0]["tool_call"]["function"]["name"], "read")
+        import json as _json
+        self.assertEqual(
+            _json.loads(tool_events[0]["tool_call"]["function"]["arguments"]),
+            {"filePath": "README.md", "offset": 1, "limit": 50},
+        )
+        self.assertEqual(tool_events[1]["index"], 1)
+        self.assertEqual(tool_events[1]["tool_call"]["function"]["name"], "edit")
+        self.assertEqual(
+            _json.loads(tool_events[1]["tool_call"]["function"]["arguments"]),
+            {"filePath": "src/app.py", "oldString": "a = 1\nb = 2", "newString": "a = 1\nb = 3", "replaceAll": False},
+        )
+
+        # Also test non-streaming extractor on JSON-style <tool_call>
+        c2, r2, tc2 = extract_tool_calls_and_reasoning(
+            '<tool_call>\n{"name": "read", "arguments": {"filePath": "notes.txt", "limit": "20"}}\n</tool_call>',
+            tools,
+        )
+        self.assertEqual(c2, "")
+        self.assertEqual(r2, "")
+        self.assertEqual(len(tc2), 1)
+        self.assertEqual(_json.loads(tc2[0]["function"]["arguments"]), {"filePath": "notes.txt", "limit": 20})
+
+        # Verify tokenizer chat template renders tools + assistant tool_calls + tool results
+        tok_path = DEFAULT_MODELS_DIR / "Qwen4-35B-A3B-NPU2" / "qwen4_tokenizer.json"
+        if tok_path.is_file():
+            tok = Qwen4Tokenizer(tok_path)
+            ids = tok.format_chat(
+                [
+                    {"role": "user", "content": "Read README.md"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": '{"filePath":"README.md"}'},
+                        }],
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "# Hearth"},
+                ],
+                tools=tools,
+                enable_thinking=False,
+            )
+            rendered = tok.decode(ids, skip_special=False)
+            self.assertIn("<tools>", rendered)
+            self.assertIn("<function=read>", rendered)
+            self.assertIn("<tool_call>", rendered)
+            self.assertIn("<|im_start|>tool\n# Hearth", rendered)
 
     def test_live_npu_execution_when_memlock_permits(self):
         ml = memlock_status()

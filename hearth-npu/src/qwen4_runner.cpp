@@ -368,6 +368,92 @@ void pack_x_q8nx_m16_i8(const float *X_flat, int M, uint8_t *out_36864) {
     }
 }
 
+// Single row-block (32 rows x kc*256 cols) Zen 5 AVX-512 VNNI (`vpdpwssd`) evaluator over FLM Q8NX.
+// Uses host-pre-quantized int16 `xq` (256*kc) + float `xs` (8*kc) -> 32 MACs per `vpdpwssd` instruction!
+inline void quantize_x_i16_sum(const float *x, int kc, int16_t *xq_out, float *xs_out, float *xsum_out) {
+    for (int k = 0; k < kc; ++k) {
+        const float *xk = x + k * 256;
+        for (int g = 0; g < 8; ++g) {
+            const float *xg = xk + g * 32;
+            float amax = 0.0f, s = 0.0f;
+            for (int c = 0; c < 32; ++c) {
+                s += xg[c];
+                const float a = std::fabs(xg[c]);
+                if (a > amax) amax = a;
+            }
+            if (xsum_out) xsum_out[k * 8 + g] = s;
+            int16_t *qd = xq_out + (k * 8 + g) * 32;
+            if (amax == 0.0f) {
+                xs_out[k * 8 + g] = 0.0f;
+                std::memset(qd, 0, 32 * sizeof(int16_t));
+            } else {
+                const float inv_s = 32767.0f / amax;
+                xs_out[k * 8 + g] = amax * (1.0f / 32767.0f);
+                for (int c = 0; c < 32; ++c) {
+                    const int v = static_cast<int>(std::lrintf(xg[c] * inv_s));
+                    qd[c] = static_cast<int16_t>(v > 32767 ? 32767 : (v < -32767 ? -32767 : v));
+                }
+            }
+        }
+    }
+}
+
+inline void q8nx_rb_eval_vnni(const uint8_t *raw, int r, int kc,
+                              const int16_t *xq, const float *xs, float *y_dst32) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    __m512 acc_lo = _mm512_setzero_ps();
+    __m512 acc_hi = _mm512_setzero_ps();
+    const __m512i perm_lo_sc = _mm512_set_epi32(27,26,25,24, 19,18,17,16, 11,10,9,8, 3,2,1,0);
+    const __m512i perm_hi_sc = _mm512_set_epi32(31,30,29,28, 23,22,21,20, 15,14,13,12, 7,6,5,4);
+    for (int k = 0; k < kc; ++k) {
+        const uint8_t *blk = raw + static_cast<size_t>(r * kc + k) * kQ8nxChunkBytes;
+        if (k + 1 < kc) _mm_prefetch(reinterpret_cast<const char *>(blk + kQ8nxChunkBytes), _MM_HINT_T0);
+        const auto *scales = reinterpret_cast<const uint16_t *>(blk);
+        const auto *quants = reinterpret_cast<const int8_t *>(blk + 512);
+        for (int g = 0; g < 8; ++g) {
+            const float xsg = xs[k * 8 + g];
+            if (xsg == 0.0f) continue;
+            const int16_t *xg = xq + (k * 8 + g) * 32;
+            const int8_t *qbase = quants + g * 32 * 32;
+            __m512i a0 = _mm512_setzero_si512();
+            __m512i a1 = _mm512_setzero_si512();
+            __m512i b0 = _mm512_setzero_si512();
+            __m512i b1 = _mm512_setzero_si512();
+            for (int c = 0; c < 32; c += 4) {
+                const uint32_t x01 = static_cast<uint16_t>(xg[c]) | (static_cast<uint32_t>(static_cast<uint16_t>(xg[c + 1])) << 16);
+                const uint32_t x23 = static_cast<uint16_t>(xg[c + 2]) | (static_cast<uint32_t>(static_cast<uint16_t>(xg[c + 3])) << 16);
+                const __m512i vx01 = _mm512_set1_epi32(static_cast<int>(x01));
+                const __m512i vx23 = _mm512_set1_epi32(static_cast<int>(x23));
+                const __m512i w0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(qbase + (c + 0) * 32)));
+                const __m512i w1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(qbase + (c + 1) * 32)));
+                const __m512i w2 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(qbase + (c + 2) * 32)));
+                const __m512i w3 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(qbase + (c + 3) * 32)));
+                a0 = _mm512_dpwssd_epi32(a0, _mm512_unpacklo_epi16(w0, w1), vx01);
+                a1 = _mm512_dpwssd_epi32(a1, _mm512_unpackhi_epi16(w0, w1), vx01);
+                b0 = _mm512_dpwssd_epi32(b0, _mm512_unpacklo_epi16(w2, w3), vx23);
+                b1 = _mm512_dpwssd_epi32(b1, _mm512_unpackhi_epi16(w2, w3), vx23);
+            }
+            const __m512 q_lo = _mm512_cvtepi32_ps(_mm512_add_epi32(a0, b0));
+            const __m512 q_hi = _mm512_cvtepi32_ps(_mm512_add_epi32(a1, b1));
+            const uint16_t *sg = scales + g * 32;
+            const __m512 s0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(sg))), 16));
+            const __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(sg + 16))), 16));
+            const __m512 vxs = _mm512_set1_ps(xsg);
+            const __m512 s_lo = _mm512_mul_ps(_mm512_permutex2var_ps(s0, perm_lo_sc, s1), vxs);
+            const __m512 s_hi = _mm512_mul_ps(_mm512_permutex2var_ps(s0, perm_hi_sc, s1), vxs);
+            acc_lo = _mm512_fmadd_ps(q_lo, s_lo, acc_lo);
+            acc_hi = _mm512_fmadd_ps(q_hi, s_hi, acc_hi);
+        }
+    }
+    const __m512i out_perm0 = _mm512_set_epi32(23,22,21,20, 7,6,5,4, 19,18,17,16, 3,2,1,0);
+    const __m512i out_perm1 = _mm512_set_epi32(31,30,29,28, 15,14,13,12, 27,26,25,24, 11,10,9,8);
+    _mm512_storeu_ps(y_dst32,      _mm512_permutex2var_ps(acc_lo, out_perm0, acc_hi));
+    _mm512_storeu_ps(y_dst32 + 16, _mm512_permutex2var_ps(acc_lo, out_perm1, acc_hi));
+#else
+    (void)raw; (void)r; (void)kc; (void)xq; (void)xs; (void)y_dst32;
+#endif
+}
+
 // Single row-block (32 rows x kc*256 cols) Zen 5 AVX-512 evaluator over FLM Q8NX.
 inline void q8nx_rb_eval_cpu(const uint8_t *raw, int r, int kc, const float *x, float *y_dst32) {
 #if defined(__AVX512F__)
@@ -426,8 +512,22 @@ inline void q8nx_rb_eval_cpu(const uint8_t *raw, int r, int kc, const float *x, 
 #endif
 }
 
-// Fast Zen 5 AVX-512 OpenMP CPU matvec directly over unmodified FLM Q8NX `(rb, kc, 8704)` blocks.
+// Fast Zen 5 AVX-512 VNNI OpenMP CPU matvec directly over unmodified FLM Q8NX `(rb, kc, 8704)` blocks.
 void q8nx_matvec_cpu(const uint8_t *raw, int rb, int kc, const float *x, float *y_out) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    if (kc <= 16) {
+        alignas(64) int16_t xq[4096];
+        alignas(64) float xs[128];
+        quantize_x_i16_sum(x, kc, xq, xs, nullptr);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
+        for (int r = 0; r < rb; ++r) {
+            q8nx_rb_eval_vnni(raw, r, kc, xq, xs, y_out + r * 32);
+        }
+        return;
+    }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(12)
 #endif
@@ -507,6 +607,10 @@ inline void q4k_eval_rb_1(const uint8_t *w_base, int r, int kc, const float *x, 
     __m512 acc_odd = _mm512_setzero_ps();
     for (int k = 0; k < kc; ++k) {
         const uint8_t *blk = w_base + static_cast<size_t>(r * kc + k) * kQ4kChunkBytes;
+        if (k + 1 < kc) {
+            _mm_prefetch(reinterpret_cast<const char *>(blk + kQ4kChunkBytes), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char *>(blk + kQ4kChunkBytes + 512), _MM_HINT_T0);
+        }
         const uint8_t *scales = blk;
         const uint8_t *mins = blk + 256;
         const uint8_t *qs = blk + 512;
@@ -644,12 +748,119 @@ inline void q4k_eval_rb_multi(const uint8_t *w_base, int r, int kc,
 #endif
 }
 
-// Single-barrier Zen 5 AVX-512 OpenMP pass over ALL 8 MoE experts' `gate` + `up` (`16 rb x 8 kc` each),
+// Zen 5 AVX-512 VNNI (`vpdpwssd`) FLM Q4_K row-block evaluator (pre-quantized int16 x + precomputed group sums).
+inline void q4k_eval_rb_vnni(const uint8_t *w_base, int r, int kc,
+                             const int16_t *xq, const float *xs, const float *xsum, float *dst32) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+    const __m512i mask_hi16 = _mm512_set1_epi32(static_cast<int>(0xFFFF0000u));
+    __m512 acc_a = _mm512_setzero_ps();
+    __m512 acc_b = _mm512_setzero_ps();
+    const __m512i perm_sc_a = _mm512_set_epi32(27,26,25,24, 19,18,17,16, 11,10,9,8, 3,2,1,0);
+    const __m512i perm_sc_b = _mm512_set_epi32(31,30,29,28, 23,22,21,20, 15,14,13,12, 7,6,5,4);
+    for (int k = 0; k < kc; ++k) {
+        const uint8_t *blk = w_base + static_cast<size_t>(r * kc + k) * kQ4kChunkBytes;
+        if (k + 1 < kc) {
+            _mm_prefetch(reinterpret_cast<const char *>(blk + kQ4kChunkBytes), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char *>(blk + kQ4kChunkBytes + 512), _MM_HINT_T0);
+        }
+        const uint8_t *scales = blk, *mins = blk + 256, *qs = blk + 512;
+        const __m512i S_all = _mm512_loadu_si512(blk + 4608);
+        const __m512i M_all = _mm512_loadu_si512(blk + 4672);
+        const __m512 vSe = _mm512_castsi512_ps(_mm512_slli_epi32(S_all, 16));
+        const __m512 vSo = _mm512_castsi512_ps(_mm512_and_epi32(S_all, mask_hi16));
+        const __m512 vMe = _mm512_castsi512_ps(_mm512_slli_epi32(M_all, 16));
+        const __m512 vMo = _mm512_castsi512_ps(_mm512_and_epi32(M_all, mask_hi16));
+        const __m512 vSa = _mm512_permutex2var_ps(vSe, perm_sc_a, vSo);
+        const __m512 vSb = _mm512_permutex2var_ps(vSe, perm_sc_b, vSo);
+        const __m512 vMa = _mm512_permutex2var_ps(vMe, perm_sc_a, vMo);
+        const __m512 vMb = _mm512_permutex2var_ps(vMe, perm_sc_b, vMo);
+        for (int g = 0; g < 8; ++g) {
+            const float xsg = xs[k * 8 + g];
+            const float sxg = xsum[k * 8 + g];
+            const int16_t *xg = xq + (k * 8 + g) * 32;
+            const uint8_t *qbase = qs + g * 32 * 16;
+            __m512i qa0 = _mm512_setzero_si512(), qb0 = _mm512_setzero_si512();
+            __m512i qa1 = _mm512_setzero_si512(), qb1 = _mm512_setzero_si512();
+            for (int c = 0; c < 32; c += 4) {
+                const uint32_t x01 = static_cast<uint16_t>(xg[c]) | (static_cast<uint32_t>(static_cast<uint16_t>(xg[c + 1])) << 16);
+                const uint32_t x23 = static_cast<uint16_t>(xg[c + 2]) | (static_cast<uint32_t>(static_cast<uint16_t>(xg[c + 3])) << 16);
+                const __m512i vx01 = _mm512_set1_epi32(static_cast<int>(x01));
+                const __m512i vx23 = _mm512_set1_epi32(static_cast<int>(x23));
+
+                const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qbase + (c + 0) * 16));
+                const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qbase + (c + 1) * 16));
+                const __m256i p0_eh = _mm256_inserti128_si256(_mm256_castsi128_si256(p0), _mm_srli_epi16(p0, 4), 1);
+                const __m256i p1_eh = _mm256_inserti128_si256(_mm256_castsi128_si256(p1), _mm_srli_epi16(p1, 4), 1);
+                const __m512i w0 = _mm512_cvtepu8_epi16(_mm256_and_si256(p0_eh, mask0f));
+                const __m512i w1 = _mm512_cvtepu8_epi16(_mm256_and_si256(p1_eh, mask0f));
+                qa0 = _mm512_dpwssd_epi32(qa0, _mm512_unpacklo_epi16(w0, w1), vx01);
+                qb0 = _mm512_dpwssd_epi32(qb0, _mm512_unpackhi_epi16(w0, w1), vx01);
+
+                const __m128i p2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qbase + (c + 2) * 16));
+                const __m128i p3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qbase + (c + 3) * 16));
+                const __m256i p2_eh = _mm256_inserti128_si256(_mm256_castsi128_si256(p2), _mm_srli_epi16(p2, 4), 1);
+                const __m256i p3_eh = _mm256_inserti128_si256(_mm256_castsi128_si256(p3), _mm_srli_epi16(p3, 4), 1);
+                const __m512i w2 = _mm512_cvtepu8_epi16(_mm256_and_si256(p2_eh, mask0f));
+                const __m512i w3 = _mm512_cvtepu8_epi16(_mm256_and_si256(p3_eh, mask0f));
+                qa1 = _mm512_dpwssd_epi32(qa1, _mm512_unpacklo_epi16(w2, w3), vx23);
+                qb1 = _mm512_dpwssd_epi32(qb1, _mm512_unpackhi_epi16(w2, w3), vx23);
+            }
+            const __m512 qfa = _mm512_cvtepi32_ps(_mm512_add_epi32(qa0, qa1));
+            const __m512 qfb = _mm512_cvtepi32_ps(_mm512_add_epi32(qb0, qb1));
+            const __m512i sw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(scales + g * 32)));
+            const __m512i mw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + g * 32)));
+            const __m512 se = _mm512_cvtepi32_ps(_mm512_and_epi32(sw, mask_ff));
+            const __m512 so = _mm512_cvtepi32_ps(_mm512_srli_epi32(sw, 8));
+            const __m512 me = _mm512_cvtepi32_ps(_mm512_and_epi32(mw, mask_ff));
+            const __m512 mo = _mm512_cvtepi32_ps(_mm512_srli_epi32(mw, 8));
+            const __m512 vxs = _mm512_set1_ps(xsg);
+            const __m512 vsx = _mm512_set1_ps(sxg);
+            const __m512 sa = _mm512_mul_ps(_mm512_mul_ps(vSa, _mm512_permutex2var_ps(se, perm_sc_a, so)), vxs);
+            const __m512 sb = _mm512_mul_ps(_mm512_mul_ps(vSb, _mm512_permutex2var_ps(se, perm_sc_b, so)), vxs);
+            const __m512 ma = _mm512_mul_ps(vMa, _mm512_permutex2var_ps(me, perm_sc_a, mo));
+            const __m512 mb = _mm512_mul_ps(vMb, _mm512_permutex2var_ps(me, perm_sc_b, mo));
+            acc_a = _mm512_fmadd_ps(sa, qfa, _mm512_fmadd_ps(ma, vsx, acc_a));
+            acc_b = _mm512_fmadd_ps(sb, qfb, _mm512_fmadd_ps(mb, vsx, acc_b));
+        }
+    }
+    const __m512i p_ev = _mm512_set_epi32(23,22,21,20, 7,6,5,4, 19,18,17,16, 3,2,1,0);
+    const __m512i p_od = _mm512_set_epi32(31,30,29,28, 15,14,13,12, 27,26,25,24, 11,10,9,8);
+    const __m512 ev = _mm512_permutex2var_ps(acc_a, p_ev, acc_b);
+    const __m512 od = _mm512_permutex2var_ps(acc_a, p_od, acc_b);
+    alignas(64) float eo[16], oo[16];
+    _mm512_store_ps(eo, ev);
+    _mm512_store_ps(oo, od);
+    for (int b = 0; b < 16; ++b) { dst32[2 * b] = eo[b]; dst32[2 * b + 1] = oo[b]; }
+#else
+    (void)w_base; (void)r; (void)kc; (void)xq; (void)xs; (void)xsum; (void)dst32;
+#endif
+}
+
+// Single-barrier Zen 5 AVX-512 VNNI OpenMP pass over ALL 8 MoE experts' `gate` + `up` (`16 rb x 8 kc` each),
 // fusing `h_out[e] = SiLU(gate[e] @ x) * (up[e] @ x)` directly into `h_out[8][512]`.
 void q4k_moe_gate_up_8exp_cpu(const uint8_t *const *gate_ptrs,
                               const uint8_t *const *up_ptrs,
                               const float *x,
                               float h_out[kTopKExperts][kMoeInter]) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    alignas(64) int16_t xq[kHidden];
+    alignas(64) float xs[64], xsum[64];
+    quantize_x_i16_sum(x, 8, xq, xs, xsum);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) num_threads(12)
+#endif
+    for (int er = 0; er < kTopKExperts * 16; ++er) {
+        const int e = er / 16;
+        const int r = er % 16;
+        alignas(64) float g32[32], u32[32];
+        q4k_eval_rb_vnni(gate_ptrs[e], r, 8, xq, xs, xsum, g32);
+        q4k_eval_rb_vnni(up_ptrs[e], r, 8, xq, xs, xsum, u32);
+        float *dst = h_out[e] + r * 32;
+        for (int i = 0; i < 32; ++i) dst[i] = silu_f(g32[i]) * u32[i];
+    }
+#else
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(12)
 #endif
@@ -662,27 +873,115 @@ void q4k_moe_gate_up_8exp_cpu(const uint8_t *const *gate_ptrs,
         float *dst = h_out[e] + r * 32;
         for (int i = 0; i < 32; ++i) dst[i] = silu_f(g32[i]) * u32[i];
     }
+#endif
 }
 
-// Single-barrier Zen 5 AVX-512 OpenMP pass over ALL 8 MoE `down` experts (`64 rb x 2 kc` each)
+// Single-barrier Zen 5 AVX-512 VNNI OpenMP pass over ALL 8 MoE `down` experts (`64 rb x 2 kc` each)
 // accumulating `sum_e top_w[e] * (W_down[e] @ h[e])` directly into `y_out[2048]`.
 void q4k_moe_down_8exp_cpu(const uint8_t *const *w_ptrs,
                            const float h_in[kTopKExperts][kMoeInter],
                            const float *top_w,
                            float *y_out) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    alignas(64) int16_t hq[kTopKExperts][kMoeInter];
+    alignas(64) float hs[kTopKExperts][16], hsum[kTopKExperts][16];
+    for (int e = 0; e < kTopKExperts; ++e) {
+        quantize_x_i16_sum(h_in[e], 2, hq[e], hs[e], hsum[e]);
+    }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(12)
+#pragma omp parallel for schedule(dynamic, 2) num_threads(12)
 #endif
     for (int r = 0; r < 64; ++r) {
         alignas(64) float acc_tot[32] = {0.0f};
         alignas(64) float tmp[32];
         for (int e = 0; e < kTopKExperts; ++e) {
+            if (e + 1 < kTopKExperts) {
+                const uint8_t *nxt = w_ptrs[e + 1] + static_cast<size_t>(r * 2) * kQ4kChunkBytes;
+                _mm_prefetch(reinterpret_cast<const char *>(nxt), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(nxt + 512), _MM_HINT_T0);
+            }
+            q4k_eval_rb_vnni(w_ptrs[e], r, 2, hq[e], hs[e], hsum[e], tmp);
+            const float wr = top_w[e];
+            for (int rr = 0; rr < 32; ++rr) acc_tot[rr] += wr * tmp[rr];
+        }
+        std::memcpy(y_out + r * 32, acc_tot, 32 * sizeof(float));
+    }
+#else
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 2) num_threads(12)
+#endif
+    for (int r = 0; r < 64; ++r) {
+        alignas(64) float acc_tot[32] = {0.0f};
+        alignas(64) float tmp[32];
+        for (int e = 0; e < kTopKExperts; ++e) {
+            if (e + 1 < kTopKExperts) {
+                const uint8_t *nxt = w_ptrs[e + 1] + static_cast<size_t>(r * 2) * kQ4kChunkBytes;
+                _mm_prefetch(reinterpret_cast<const char *>(nxt), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(nxt + 512), _MM_HINT_T0);
+            }
             q4k_eval_rb_1(w_ptrs[e], r, 2, h_in[e], tmp);
             const float wr = top_w[e];
             for (int rr = 0; rr < 32; ++rr) acc_tot[rr] += wr * tmp[rr];
         }
         std::memcpy(y_out + r * 32, acc_tot, 32 * sizeof(float));
     }
+#endif
+}
+
+// Fast AVX-512 single-head DeltaNet state update (128x128 S matrix kept hot in L1 registers).
+inline void deltanet_update_head_128(float *S,
+                                     const float *qh,
+                                     const float *kh,
+                                     const float *vh,
+                                     float decay,
+                                     float beta,
+                                     float *o_h) {
+#if defined(__AVX512F__)
+    const __m512 vdec = _mm512_set1_ps(decay);
+    __m512 vk[8], vq[8];
+    for (int j = 0; j < 8; ++j) {
+        vk[j] = _mm512_loadu_ps(kh + j * 16);
+        vq[j] = _mm512_loadu_ps(qh + j * 16);
+    }
+    for (int vi = 0; vi < 128; ++vi) {
+        float *Srow = S + vi * 128;
+        __m512 sreg[8];
+        __m512 vp0 = _mm512_setzero_ps(), vp1 = _mm512_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+            sreg[j] = _mm512_mul_ps(_mm512_loadu_ps(Srow + j * 16), vdec);
+            if (j & 1) vp1 = _mm512_fmadd_ps(sreg[j], vk[j], vp1);
+            else       vp0 = _mm512_fmadd_ps(sreg[j], vk[j], vp0);
+        }
+        const float v_pred = _mm512_reduce_add_ps(_mm512_add_ps(vp0, vp1));
+        const __m512 vdelta = _mm512_set1_ps((vh[vi] - v_pred) * beta);
+        __m512 vo0 = _mm512_setzero_ps(), vo1 = _mm512_setzero_ps();
+        for (int j = 0; j < 8; ++j) {
+            __m512 sn = _mm512_fmadd_ps(vdelta, vk[j], sreg[j]);
+            _mm512_storeu_ps(Srow + j * 16, sn);
+            if (j & 1) vo1 = _mm512_fmadd_ps(sn, vq[j], vo1);
+            else       vo0 = _mm512_fmadd_ps(sn, vq[j], vo0);
+        }
+        o_h[vi] = _mm512_reduce_add_ps(_mm512_add_ps(vo0, vo1));
+    }
+#else
+    for (int vi = 0; vi < 128; ++vi) {
+        float *Srow = S + vi * 128;
+        float v_pred = 0.0f;
+        for (int d = 0; d < 128; ++d) {
+            float s_dec = Srow[d] * decay;
+            Srow[d] = s_dec;
+            v_pred += s_dec * kh[d];
+        }
+        const float delta = (vh[vi] - v_pred) * beta;
+        float o_val = 0.0f;
+        for (int d = 0; d < 128; ++d) {
+            float s_new = Srow[d] + delta * kh[d];
+            Srow[d] = s_new;
+            o_val += s_new * qh[d];
+        }
+        o_h[vi] = o_val;
+    }
+#endif
 }
 
 // Milestone 7: Expert-grouped batched MoE FFN across M <= 16 prefill tokens!
@@ -1213,6 +1512,12 @@ struct LayerWeights {
     std::vector<float> ple_norm_query;       // 8192
     std::vector<float> ple_norm_conv;        // 8192
     std::vector<float> ple_conv1d_t;         // 4 x 8192
+
+    // Milestone 8+: Zero-copy pre-staged NPU weight tile BOs (staged ONCE at open, 0 memcpy/token!)
+    hearth_npu_weight_bo *wbo_qkv_gate = nullptr;
+    hearth_npu_weight_bo *wbo_q_proj = nullptr;
+    hearth_npu_weight_bo *wbo_out_k0 = nullptr;
+    hearth_npu_weight_bo *wbo_share_gu = nullptr;
 };
 
 struct DeltaNetState {
@@ -1339,6 +1644,14 @@ struct PersistentNpuWorker {
 
 }  // namespace
 
+struct PrefixSnapshot {
+    bool valid = false;
+    std::array<DeltaNetState, kNumLayers> dn_states;
+    std::array<KvCache, kNumLayers> kv_caches;
+    std::vector<float> ple_conv_hist;
+    std::vector<int32_t> token_history;
+};
+
 struct hearth_qwen4_ctx {
     hearth_npu_pool *pool = nullptr;  // borrowed, owned by caller
     MmapSafetensors sf;
@@ -1358,10 +1671,26 @@ struct hearth_qwen4_ctx {
     std::array<KvCache, kNumLayers> kv_caches;
     std::vector<float> ple_conv_hist;  // 10 x 8192
     std::vector<int32_t> token_history;
+    std::array<PrefixSnapshot, 2> prefix_slots;
+    std::atomic<int> cancel_flag{0};
 
     // Reusable NPU output scratch buffers (zero heap allocations in hot loop)
     std::vector<uint16_t> npu_bf16_m1;   // up to 242 * 1024 (lm_head)
     std::vector<uint16_t> npu_bf16_m16;  // up to 8 * 16 * 1024 (qkv_proj)
+    hearth_npu_weight_bo *wbo_lm_head = nullptr;
+    bool has_q4k_fast = false;
+    bool use_npu_q4k_moe = true;
+    int hetero_cpu_threads = 11;
+
+    ~hearth_qwen4_ctx() {
+        hearth_npu_weight_bo_destroy(wbo_lm_head);
+        for (auto &lw : layers) {
+            hearth_npu_weight_bo_destroy(lw.wbo_qkv_gate);
+            hearth_npu_weight_bo_destroy(lw.wbo_q_proj);
+            hearth_npu_weight_bo_destroy(lw.wbo_out_k0);
+            hearth_npu_weight_bo_destroy(lw.wbo_share_gu);
+        }
+    }
 
     void reset_state() {
         for (int l = 0; l < kNumLayers; ++l) {
@@ -1461,7 +1790,8 @@ struct hearth_qwen4_ctx {
                        double &npu_t_us,
                        uint32_t &dispatches,
                        char *err_buf,
-                       size_t err_buf_len) {
+                       size_t err_buf_len,
+                       const hearth_npu_weight_bo *wbo = nullptr) {
         // Avoid NPU single-tile tail stall on small M=1 matrices (< 8 tiles = 17.8 MB) where
         // 12 Zen 5 AVX-512 cores finish faster (~135-270 us) than 1 NPU launch (~480 us).
         if (total_rb < 256) {
@@ -1478,21 +1808,37 @@ struct hearth_qwen4_ctx {
         char worker_err[256] = {0};
 
         npu_worker.start([&]() {
-            worker_rc = hearth_npu_pool_exec_steal_front(
-                pool, "q8nx_1024_m7", x_packed_4352, w_ptr, kQ8Tile1024Bytes,
-                npu_bf16_m1.data(), 1024 * 2, 32, &range_u64, &tiles_claimed,
-                &npu_st, worker_err, sizeof(worker_err));
+            if (wbo) {
+                worker_rc = hearth_npu_pool_exec_steal_front_wbo(
+                    pool, "q8nx_1024_m7", x_packed_4352, wbo,
+                    npu_bf16_m1.data(), 1024 * 2, 32, &range_u64, &tiles_claimed,
+                    &npu_st, worker_err, sizeof(worker_err));
+            } else {
+                worker_rc = hearth_npu_pool_exec_steal_front(
+                    pool, "q8nx_1024_m7", x_packed_4352, w_ptr, kQ8Tile1024Bytes,
+                    npu_bf16_m1.data(), 1024 * 2, 32, &range_u64, &tiles_claimed,
+                    &npu_st, worker_err, sizeof(worker_err));
+            }
         });
 
-        // 11 Zen 5 AVX-512 physical cores run concurrently (1 core dedicated to NPU DMA/worker!)
+        // Zen 5 AVX-512 VNNI physical cores run concurrently (1 core dedicated to NPU DMA/worker!)
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        alignas(64) int16_t xq[kHidden];
+        alignas(64) float xs[64];
+        quantize_x_i16_sum(x_f32, 8, xq, xs, nullptr);
+#endif
 #ifdef _OPENMP
-#pragma omp parallel num_threads(11)
+#pragma omp parallel num_threads(hetero_cpu_threads)
 #endif
         {
             uint32_t r0 = 0, r1 = 0;
             while (claim_back_rb(*range_atom, 4, r0, r1)) {
                 for (uint32_t r = r0; r < r1; ++r) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    q8nx_rb_eval_vnni(w_ptr, static_cast<int>(r), 8, xq, xs, y_out_f32 + r * 32);
+#else
                     q8nx_rb_eval_cpu(w_ptr, static_cast<int>(r), 8, x_f32, y_out_f32 + r * 32);
+#endif
                 }
             }
         }
@@ -1507,6 +1853,388 @@ struct hearth_qwen4_ctx {
             npu_k_us += npu_st.kernel_us;
             npu_t_us += npu_st.total_us;
             dispatches += tiles_claimed;
+        }
+        return 0;
+    }
+
+    // Milestone 8: Fused two-matrix heterogeneous M=1 Q8NX projection sharing `x_packed_4352`
+    // (e.g., DeltaNet `qkv_proj` [256 rb] + `gate_proj` [128 rb] = 12 full NPU tiles in ONE pass!).
+    int q8nx_hetero_m1_pair(const float *x_f32,
+                            const uint8_t *x_packed_4352,
+                            const uint8_t *w_a,
+                            uint32_t rb_a,
+                            float *y_a,
+                            const uint8_t *w_b,
+                            uint32_t rb_b,
+                            float *y_b,
+                            double &npu_k_us,
+                            double &npu_t_us,
+                            uint32_t &dispatches,
+                            char *err_buf,
+                            size_t err_buf_len,
+                            const hearth_npu_weight_bo *wbo = nullptr) {
+        constexpr size_t kQ8Tile1024Bytes = 32 * 8 * kQ8nxChunkBytes;
+        const uint32_t tiles_a = rb_a / 32;
+        const uint32_t tiles_b = rb_b / 32;
+        const uint32_t total_tiles = tiles_a + tiles_b;
+        const uint32_t total_rb = rb_a + rb_b;
+
+        std::vector<const void *> w_ptrs;
+        std::vector<void *> out_ptrs;
+        if (!wbo) {
+            w_ptrs.resize(total_tiles);
+            out_ptrs.resize(total_tiles);
+            for (uint32_t t = 0; t < tiles_a; ++t) {
+                w_ptrs[t] = w_a + static_cast<size_t>(t) * kQ8Tile1024Bytes;
+                out_ptrs[t] = npu_bf16_m1.data() + static_cast<size_t>(t) * 1024;
+            }
+            for (uint32_t t = 0; t < tiles_b; ++t) {
+                w_ptrs[tiles_a + t] = w_b + static_cast<size_t>(t) * kQ8Tile1024Bytes;
+                out_ptrs[tiles_a + t] = npu_bf16_m1.data() + static_cast<size_t>(tiles_a + t) * 1024;
+            }
+        }
+
+        alignas(64) uint64_t range_u64 = static_cast<uint64_t>(total_rb) << 32;
+        auto *range_atom = reinterpret_cast<std::atomic<uint64_t> *>(&range_u64);
+
+        uint32_t tiles_claimed = 0;
+        hearth_npu_run_stats npu_st{};
+        int worker_rc = 0;
+        char worker_err[256] = {0};
+
+        npu_worker.start([&]() {
+            if (wbo) {
+                worker_rc = hearth_npu_pool_exec_steal_front_wbo(
+                    pool, "q8nx_1024_m7", x_packed_4352, wbo,
+                    npu_bf16_m1.data(), 1024 * 2, 32,
+                    &range_u64, &tiles_claimed, &npu_st, worker_err, sizeof(worker_err));
+            } else {
+                worker_rc = hearth_npu_pool_exec_steal_front_grouped(
+                    pool, "q8nx_1024_m7", x_packed_4352,
+                    w_ptrs.data(), kQ8Tile1024Bytes, 1,
+                    out_ptrs.data(), 1024 * 2, 32,
+                    &range_u64, &tiles_claimed, &npu_st, worker_err, sizeof(worker_err));
+            }
+        });
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        alignas(64) int16_t xq[kHidden];
+        alignas(64) float xs[64];
+        quantize_x_i16_sum(x_f32, 8, xq, xs, nullptr);
+#endif
+#ifdef _OPENMP
+#pragma omp parallel num_threads(hetero_cpu_threads)
+#endif
+        {
+            uint32_t r0 = 0, r1 = 0;
+            while (claim_back_rb(*range_atom, 4, r0, r1)) {
+                for (uint32_t r = r0; r < r1; ++r) {
+                    if (r < rb_a) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                        q8nx_rb_eval_vnni(w_a, static_cast<int>(r), 8, xq, xs, y_a + r * 32);
+#else
+                        q8nx_rb_eval_cpu(w_a, static_cast<int>(r), 8, x_f32, y_a + r * 32);
+#endif
+                    } else {
+                        const uint32_t rb_local = r - rb_a;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                        q8nx_rb_eval_vnni(w_b, static_cast<int>(rb_local), 8, xq, xs, y_b + rb_local * 32);
+#else
+                        q8nx_rb_eval_cpu(w_b, static_cast<int>(rb_local), 8, x_f32, y_b + rb_local * 32);
+#endif
+                    }
+                }
+            }
+        }
+
+        npu_worker.wait();
+        if (worker_rc != 0) {
+            write_err_q4(err_buf, err_buf_len, worker_err[0] ? worker_err : "NPU hetero pair worker failed");
+            return worker_rc;
+        }
+        if (tiles_claimed > 0) {
+            const uint32_t from_a = std::min(tiles_claimed, tiles_a);
+            if (from_a > 0) {
+                bf16_to_f32_vec(npu_bf16_m1.data(), y_a, static_cast<int>(from_a * 1024));
+            }
+            if (tiles_claimed > tiles_a) {
+                const uint32_t from_b = tiles_claimed - tiles_a;
+                bf16_to_f32_vec(npu_bf16_m1.data() + static_cast<size_t>(tiles_a) * 1024, y_b,
+                                static_cast<int>(from_b * 1024));
+            }
+            npu_k_us += npu_st.kernel_us;
+            npu_t_us += npu_st.total_us;
+            dispatches += tiles_claimed;
+        }
+        return 0;
+    }
+
+    // Milestone 8: Lock-free work-stealing NPU + Zen 5 VNNI split for 2048x4096 output projections
+    // (`ssm_out_proj` and `o_proj`): NPU steals 32-rb tiles from `k0` (same `q8nx_1024_m7` xclbin, 0 switches!)
+    // WHILE Zen 5 cores compute `k1 @ x[2048:4096]` and then steal any unclaimed `k0` row-blocks from back!
+    int q8nx_hetero_m1_k4096_split(const float *x_4096,
+                                   const uint8_t *w_k0,
+                                   const uint8_t *w_k1,
+                                   float *y_out_2048,
+                                   double &npu_k_us,
+                                   double &npu_t_us,
+                                   uint32_t &dispatches,
+                                   char *err_buf,
+                                   size_t err_buf_len,
+                                   const hearth_npu_weight_bo *wbo_k0 = nullptr) {
+        constexpr size_t kQ8Tile1024Bytes = 32 * 8 * kQ8nxChunkBytes;
+        alignas(64) uint8_t x0_q16[4352];
+        pack_x_q8nx_m7_i16(x_4096, x0_q16);
+
+        alignas(64) uint64_t range_u64 = static_cast<uint64_t>(64) << 32;
+        auto *range_atom = reinterpret_cast<std::atomic<uint64_t> *>(&range_u64);
+
+        alignas(64) uint16_t y0_bf16[kHidden];
+        uint32_t tiles_claimed = 0;
+        hearth_npu_run_stats npu_st{};
+        int worker_rc = 0;
+        char worker_err[256] = {0};
+
+        npu_worker.start([&]() {
+            if (wbo_k0) {
+                worker_rc = hearth_npu_pool_exec_steal_front_wbo(
+                    pool, "q8nx_1024_m7", x0_q16, wbo_k0,
+                    y0_bf16, 1024 * 2, 32, &range_u64, &tiles_claimed,
+                    &npu_st, worker_err, sizeof(worker_err));
+            } else {
+                worker_rc = hearth_npu_pool_exec_steal_front(
+                    pool, "q8nx_1024_m7", x0_q16, w_k0, kQ8Tile1024Bytes,
+                    y0_bf16, 1024 * 2, 32, &range_u64, &tiles_claimed,
+                    &npu_st, worker_err, sizeof(worker_err));
+            }
+        });
+
+        const float *x1 = x_4096 + kHidden;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        alignas(64) int16_t x0q[kHidden], x1q[kHidden];
+        alignas(64) float x0s[64], x1s[64];
+        quantize_x_i16_sum(x_4096, 8, x0q, x0s, nullptr);
+        quantize_x_i16_sum(x1, 8, x1q, x1s, nullptr);
+#endif
+#ifdef _OPENMP
+#pragma omp parallel num_threads(hetero_cpu_threads)
+#endif
+        {
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (int r = 0; r < 64; ++r) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                q8nx_rb_eval_vnni(w_k1, r, 8, x1q, x1s, y_out_2048 + r * 32);
+#else
+                q8nx_rb_eval_cpu(w_k1, r, 8, x1, y_out_2048 + r * 32);
+#endif
+            }
+            // Steal any unclaimed `k0` row-blocks from back so CPU never stalls waiting on NPU!
+            uint32_t r0 = 0, r1 = 0;
+            while (claim_back_rb(*range_atom, 4, r0, r1)) {
+                for (uint32_t r = r0; r < r1; ++r) {
+                    alignas(64) float tmp0[32];
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    q8nx_rb_eval_vnni(w_k0, static_cast<int>(r), 8, x0q, x0s, tmp0);
+#else
+                    q8nx_rb_eval_cpu(w_k0, static_cast<int>(r), 8, x_4096, tmp0);
+#endif
+                    float *dst = y_out_2048 + r * 32;
+                    for (int i = 0; i < 32; ++i) dst[i] += tmp0[i];
+                }
+            }
+        }
+
+        npu_worker.wait();
+        if (worker_rc != 0) {
+            write_err_q4(err_buf, err_buf_len, worker_err[0] ? worker_err : "NPU k4096 steal worker failed");
+            return worker_rc;
+        }
+        if (tiles_claimed > 0) {
+            alignas(64) float y0_f32[kHidden];
+            const int n_elems = static_cast<int>(tiles_claimed * 1024);
+            bf16_to_f32_vec(y0_bf16, y0_f32, n_elems);
+            for (int i = 0; i < n_elems; ++i) y_out_2048[i] += y0_f32[i];
+            npu_k_us += npu_st.kernel_us;
+            npu_t_us += npu_st.total_us;
+            dispatches += tiles_claimed;
+        }
+        return 0;
+    }
+
+    // Milestone 8: Heterogeneous 32-core NPU (`q4k_1024_fast`) + Zen 5 MoE gate/up + shared expert!
+    // NPU steals `(gate[e], up[e])` expert pairs from front (`0..7`) WHILE Zen 5 cores compute
+    // the Q8NX shared expert AND steal remaining routed expert pairs from back (`7..0`)!
+    int q4k_moe_hetero_gate_up_and_shared(const uint8_t *const *gate_ptrs,
+                                          const uint8_t *const *up_ptrs,
+                                          const LayerWeights &lw,
+                                          const float *cur,
+                                          float h_f32[kTopKExperts][kMoeInter],
+                                          float sd_f32[kHidden],
+                                          double &npu_k_us,
+                                          double &npu_t_us,
+                                          uint32_t &dispatches,
+                                          char *err_buf,
+                                          size_t err_buf_len) {
+        if (!has_q4k_fast || !use_npu_q4k_moe) {
+            // Milestone 8+ (zero-copy, zero-switch NPU overlap!):
+            // 32-core NPU (`q8nx_1024_m7`, pre-staged WBO = 0 memcpy, 0 fabric switches!) computes
+            // `share_gate` (16 rb) + `share_up` (16 rb) = 1 exact 1024x2048 tile CONCURRENTLY
+            // while 11 Zen 5 AVX-512 VNNI cores compute all 8 routed Q4_K experts' gate+up!
+            constexpr size_t kShareHalfBytes = 16 * 8 * kQ8nxChunkBytes;
+            alignas(64) uint8_t cur_q16[4352];
+            pack_x_q8nx_m7_i16(cur, cur_q16);
+            alignas(64) uint16_t share_bf16[2 * kMoeInter];
+            uint16_t *sg_bf16 = share_bf16;
+            uint16_t *su_bf16 = share_bf16 + kMoeInter;
+            const void *share_w[2] = {lw.share_gate_ptr, lw.share_up_ptr};
+            void *share_out[2] = {sg_bf16, su_bf16};
+            hearth_npu_run_stats npu_st{};
+            int worker_rc = 0;
+            char worker_err[256] = {0};
+            alignas(64) uint64_t one_tile_range = static_cast<uint64_t>(32) << 32;
+            uint32_t one_claimed = 0;
+
+            npu_worker.start([&]() {
+                if (lw.wbo_share_gu) {
+                    worker_rc = hearth_npu_pool_exec_steal_front_wbo(
+                        pool, "q8nx_1024_m7", cur_q16, lw.wbo_share_gu,
+                        share_bf16, 1024 * 2, 32,
+                        &one_tile_range, &one_claimed, &npu_st, worker_err, sizeof(worker_err));
+                } else {
+                    worker_rc = hearth_npu_pool_exec_grouped_ptrs(
+                        pool, "q8nx_1024_m7", cur_q16,
+                        share_w, kShareHalfBytes, 2,
+                        share_out, kMoeInter * 2, 1,
+                        &npu_st, worker_err, sizeof(worker_err));
+                }
+            });
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            alignas(64) int16_t xq[kHidden];
+            alignas(64) float xs[64], xsum[64];
+            quantize_x_i16_sum(cur, 8, xq, xs, xsum);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) num_threads(hetero_cpu_threads)
+#endif
+            for (int er = 0; er < kTopKExperts * 16; ++er) {
+                const int e = er / 16;
+                const int r = er % 16;
+                alignas(64) float g32[32], u32[32];
+                q4k_eval_rb_vnni(gate_ptrs[e], r, 8, xq, xs, xsum, g32);
+                q4k_eval_rb_vnni(up_ptrs[e], r, 8, xq, xs, xsum, u32);
+                float *dst = h_f32[e] + r * 32;
+                for (int i = 0; i < 32; ++i) dst[i] = silu_f(g32[i]) * u32[i];
+            }
+#else
+            q4k_moe_gate_up_8exp_cpu(gate_ptrs, up_ptrs, cur, h_f32);
+#endif
+            npu_worker.wait();
+            if (worker_rc != 0) {
+                write_err_q4(err_buf, err_buf_len, worker_err[0] ? worker_err : "NPU shared expert worker failed");
+                return worker_rc;
+            }
+            npu_k_us += npu_st.kernel_us;
+            npu_t_us += npu_st.total_us;
+            dispatches += 1;
+
+            alignas(64) float sg_f32[kMoeInter], su_f32[kMoeInter], sh_f32[kMoeInter];
+            bf16_to_f32_vec(sg_bf16, sg_f32, kMoeInter);
+            bf16_to_f32_vec(su_bf16, su_f32, kMoeInter);
+            for (int i = 0; i < kMoeInter; ++i) sh_f32[i] = silu_f(sg_f32[i]) * su_f32[i];
+            q8nx_matvec_cpu(lw.share_down_ptr, 64, 2, sh_f32, sd_f32);
+            return 0;
+        }
+
+        alignas(64) uint16_t cur_bf16[kHidden];
+        f32_to_bf16_vec(cur, cur_bf16, kHidden);
+
+        alignas(64) uint16_t npu_gate_bf16[kTopKExperts][kMoeInter];
+        alignas(64) uint16_t npu_up_bf16[kTopKExperts][kMoeInter];
+        const void *w_sub_ptrs[kTopKExperts * 2];
+        void *out_sub_ptrs[kTopKExperts * 2];
+        for (int e = 0; e < kTopKExperts; ++e) {
+            w_sub_ptrs[e * 2 + 0] = gate_ptrs[e];
+            w_sub_ptrs[e * 2 + 1] = up_ptrs[e];
+            out_sub_ptrs[e * 2 + 0] = npu_gate_bf16[e];
+            out_sub_ptrs[e * 2 + 1] = npu_up_bf16[e];
+        }
+
+        alignas(64) uint64_t range_u64 = static_cast<uint64_t>(kTopKExperts) << 32;
+        auto *range_atom = reinterpret_cast<std::atomic<uint64_t> *>(&range_u64);
+
+        uint32_t experts_claimed = 0;
+        hearth_npu_run_stats npu_st{};
+        int worker_rc = 0;
+        char worker_err[256] = {0};
+
+        constexpr size_t kQ4ExpBytes = 16 * 8 * kQ4kChunkBytes;
+        npu_worker.start([&]() {
+            worker_rc = hearth_npu_pool_exec_steal_front_grouped(
+                pool, "q4k_1024_fast", cur_bf16,
+                w_sub_ptrs, kQ4ExpBytes, 2,
+                out_sub_ptrs, kMoeInter * 2, 1,
+                &range_u64, &experts_claimed, &npu_st, worker_err, sizeof(worker_err));
+        });
+
+        // Concurrently on Zen 5: compute Q8NX shared expert FIRST (fully hidden behind NPU!),
+        // then steal remaining routed expert pairs from back (`e = 7, 6, ...`) until meeting NPU!
+        alignas(64) float sg_f32[kMoeInter], su_f32[kMoeInter], sh_f32[kMoeInter];
+#ifdef _OPENMP
+#pragma omp parallel num_threads(hetero_cpu_threads)
+#endif
+        {
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (int r = 0; r < 16; ++r) {
+                q8nx_rb_eval_cpu(lw.share_gate_ptr, r, 8, cur, sg_f32 + r * 32);
+                q8nx_rb_eval_cpu(lw.share_up_ptr, r, 8, cur, su_f32 + r * 32);
+            }
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp single
+#endif
+            {
+                for (int i = 0; i < kMoeInter; ++i) sh_f32[i] = silu_f(sg_f32[i]) * su_f32[i];
+            }
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for (int r = 0; r < 64; ++r) {
+                q8nx_rb_eval_cpu(lw.share_down_ptr, r, 2, sh_f32, sd_f32 + r * 32);
+            }
+
+            // Steal remaining whole experts from back while NPU steals from front!
+            uint32_t e0 = 0, e1 = 0;
+            while (claim_back_rb(*range_atom, 1, e0, e1)) {
+                const uint32_t e = e0;
+                for (int r = 0; r < 16; ++r) {
+                    alignas(64) float g32[32], u32[32];
+                    q4k_eval_rb_1(gate_ptrs[e], r, 8, cur, g32);
+                    q4k_eval_rb_1(up_ptrs[e], r, 8, cur, u32);
+                    float *dst = h_f32[e] + r * 32;
+                    for (int i = 0; i < 32; ++i) dst[i] = silu_f(g32[i]) * u32[i];
+                }
+            }
+        }
+
+        npu_worker.wait();
+        if (worker_rc != 0) {
+            write_err_q4(err_buf, err_buf_len, worker_err[0] ? worker_err : "NPU Q4_K MoE worker failed");
+            return worker_rc;
+        }
+        if (experts_claimed > 0) {
+            for (uint32_t e = 0; e < experts_claimed; ++e) {
+                alignas(64) float gf[kMoeInter], uf[kMoeInter];
+                bf16_to_f32_vec(npu_gate_bf16[e], gf, kMoeInter);
+                bf16_to_f32_vec(npu_up_bf16[e], uf, kMoeInter);
+                for (int i = 0; i < kMoeInter; ++i) h_f32[e][i] = silu_f(gf[i]) * uf[i];
+            }
+            npu_k_us += npu_st.kernel_us;
+            npu_t_us += npu_st.total_us;
+            dispatches += experts_claimed;
         }
         return 0;
     }
@@ -1616,6 +2344,28 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
             if (rc != 0) return nullptr;
         }
 
+        // Opt-in `q4k_1024_fast` MoE slot: switching between two 8-col .xclbins (`q8nx_1024_m7` <->
+        // `q4k_1024_fast`) 80x/token forces ~2.3 ms AIE2P fabric reconfigurations per switch on amdxdna.
+        // Keep `q8nx_1024_m7` locked resident (0 fabric switches!) across all decode projections by default.
+        const char *env_q4k_moe = std::getenv("HEARTH_NPU_USE_Q4K_MOE");
+        ctx->use_npu_q4k_moe = (env_q4k_moe && env_q4k_moe[0] == '1');
+        if (const char *env_thr = std::getenv("HEARTH_NPU_CPU_THREADS")) {
+            const int parsed = std::atoi(env_thr);
+            if (parsed >= 1 && parsed <= 24) ctx->hetero_cpu_threads = parsed;
+        }
+        const std::string q4k_fast_dir = kroot + "/kernels_q4k_1024_fast";
+        const std::string q4k_xclbin = q4k_fast_dir + "/aie.xclbin";
+        const std::string q4k_insts = q4k_fast_dir + "/insts_main_sequence.bin";
+        if (ctx->use_npu_q4k_moe && std::ifstream(q4k_xclbin).good() && std::ifstream(q4k_insts).good()) {
+            char q4k_err[256] = {0};
+            if (hearth_npu_pool_register_slot(
+                    pool, "q4k_1024_fast", q4k_xclbin.c_str(), q4k_insts.c_str(),
+                    kHidden * 2, 32 * 8 * kQ4kChunkBytes, 1024 * 2, 1024,
+                    q4k_err, sizeof(q4k_err)) == 0) {
+                ctx->has_q4k_fast = true;
+            }
+        }
+
         const std::string mdir(model_dir);
         ctx->sf.open_file(mdir + "/model.q4nx");
         ctx->ple.open_if_present(mdir);
@@ -1684,6 +2434,39 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
                 lw.ple_norm_query = ctx->sf.load_f32(p + "qwen4_ple.ple_norm_query.weight");
                 lw.ple_norm_conv = ctx->sf.load_f32(p + "qwen4_ple.ple_norm_conv.weight");
                 lw.ple_conv1d_t = ctx->sf.load_f32_transposed_2d(p + "qwen4_ple.ple_conv1d.weight");
+            }
+        }
+
+        // Pre-stage zero-copy persistent NPU weight tile BOs ONCE at load time (~748 MB total):
+        // eliminates 100% of per-token `memcpy` + `bo_in1.sync()` (3x -> 1x DDR5 traffic) and
+        // enables back-to-back double-queued hardware execution on all 32 AIE2P cores!
+        const char *env_wbo = std::getenv("HEARTH_NPU_PRE_STAGE_WBO");
+        const bool want_wbo = (!env_wbo || env_wbo[0] != '0');
+        constexpr size_t kQ8TileBytes = 32 * 8 * kQ8nxChunkBytes;
+        constexpr size_t kShareHalfBytes = 16 * 8 * kQ8nxChunkBytes;
+        auto stage_contiguous_wbo = [&](const uint8_t *base_ptr, uint32_t n_tiles) -> hearth_npu_weight_bo * {
+            if (!want_wbo || !base_ptr || n_tiles == 0) return nullptr;
+            std::vector<const void *> ptrs(n_tiles);
+            for (uint32_t t = 0; t < n_tiles; ++t) ptrs[t] = base_ptr + static_cast<size_t>(t) * kQ8TileBytes;
+            char wbo_err[256] = {0};
+            return hearth_npu_pool_create_weight_bo(
+                pool, "q8nx_1024_m7", ptrs.data(), kQ8TileBytes, 1, n_tiles, wbo_err, sizeof(wbo_err));
+        };
+        if (want_wbo) {
+            ctx->wbo_lm_head = stage_contiguous_wbo(ctx->lm_head_ptr, 96);
+            for (int l = 0; l < kNumLayers; ++l) {
+                auto &lw = ctx->layers[l];
+                if (lw.is_full_attn) {
+                    lw.wbo_q_proj = stage_contiguous_wbo(lw.q_proj_ptr, 4);
+                    lw.wbo_out_k0 = stage_contiguous_wbo(lw.o_proj_k0.data(), 1);
+                } else {
+                    lw.wbo_qkv_gate = stage_contiguous_wbo(lw.qkv_proj_ptr, 4);
+                    lw.wbo_out_k0 = stage_contiguous_wbo(lw.ssm_out_k0.data(), 1);
+                }
+                const void *share_ptrs[2] = {lw.share_gate_ptr, lw.share_up_ptr};
+                char wbo_err[256] = {0};
+                lw.wbo_share_gu = hearth_npu_pool_create_weight_bo(
+                    pool, "q8nx_1024_m7", share_ptrs, kShareHalfBytes, 2, 1, wbo_err, sizeof(wbo_err));
             }
         }
 
@@ -1795,14 +2578,13 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
             alignas(64) float y_attn[kHidden];
 
             if (!lw.is_full_attn) {
-                // --- Gated DeltaNet SSM (Heterogeneous NPU + Zen 5 AVX-512 Work-Stealing!) ---
+                // --- Gated DeltaNet SSM (Milestone 8: Fused qkv_proj + gate_proj = 12 NPU tiles in ONE pass!) ---
                 alignas(64) float qkv_f32[8192], z_f32[4096];
-                if (int rc = ctx->q8nx_hetero_m1(
-                        cur, cur_q16, lw.qkv_proj_ptr, 256, qkv_f32,
-                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
-                if (int rc = ctx->q8nx_hetero_m1(
-                        cur, cur_q16, lw.gate_proj_ptr, 128, z_f32,
-                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
+                if (int rc = ctx->q8nx_hetero_m1_pair(
+                        cur, cur_q16,
+                        lw.qkv_proj_ptr, 256, qkv_f32,
+                        lw.gate_proj_ptr, 128, z_f32,
+                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, lw.wbo_qkv_gate)) return rc;
 
                 auto &dn = ctx->dn_states[l];
                 std::memmove(dn.conv_state.data(), dn.conv_state.data() + 8192, 3 * 8192 * sizeof(float));
@@ -1841,7 +2623,7 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
 
                 alignas(64) float o_gated_f32[4096];
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(12)
+#pragma omp parallel for schedule(dynamic, 2) num_threads(12)
 #endif
                 for (int h = 0; h < 32; ++h) {
                     const int g_idx = h / 2;  // converter rearranged (q=2,g=16) -> (g=16,q=2)
@@ -1855,24 +2637,8 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                     const float beta = sigmoid_f(beta_v[h]);
 
                     float *S = dn.ssm_state.data() + static_cast<size_t>(h) * 128 * 128;
-                    float o_h[128];
-                    for (int vi = 0; vi < 128; ++vi) {
-                        float *Srow = S + vi * 128;
-                        float v_pred = 0.0f;
-                        for (int d = 0; d < 128; ++d) {
-                            float s_dec = Srow[d] * decay;
-                            Srow[d] = s_dec;
-                            v_pred += s_dec * kh[d];
-                        }
-                        const float delta = (vh[vi] - v_pred) * beta;
-                        float o_val = 0.0f;
-                        for (int d = 0; d < 128; ++d) {
-                            float s_new = Srow[d] + delta * kh[d];
-                            Srow[d] = s_new;
-                            o_val += s_new * qh[d];
-                        }
-                        o_h[vi] = o_val;
-                    }
+                    alignas(64) float o_h[128];
+                    deltanet_update_head_128(S, qh, kh, vh, decay, beta, o_h);
                     float o_norm[128];
                     rms_norm_vec(o_h, lw.ssm_norm.data(), o_norm, 128);
                     for (int d = 0; d < 128; ++d) {
@@ -1880,13 +2646,15 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                     }
                 }
 
-                q8nx_matvec_cpu(lw.ssm_out_full_ptr, 64, 16, o_gated_f32, y_attn);
+                if (int rc = ctx->q8nx_hetero_m1_k4096_split(
+                        o_gated_f32, lw.ssm_out_k0.data(), lw.ssm_out_k1.data(), y_attn,
+                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, lw.wbo_out_k0)) return rc;
             } else {
                 // --- Full GQA Attention + Partial RoPE (64) + Sparse Indexer ---
                 alignas(64) float q_full_f32[8192];
                 if (int rc = ctx->q8nx_hetero_m1(
                         cur, cur_q16, lw.q_proj_ptr, 256, q_full_f32,
-                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
+                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, lw.wbo_q_proj)) return rc;
 
                 std::array<float, 512> k_arr{}, v_arr{};
                 q8nx_matvec_cpu(lw.k_proj_ptr, 16, 8, cur, k_arr.data());
@@ -1973,7 +2741,9 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                     }
                 }
 
-                q8nx_matvec_cpu(lw.o_proj_full_ptr, 64, 16, attn_gated_f32, y_attn);
+                if (int rc = ctx->q8nx_hetero_m1_k4096_split(
+                        attn_gated_f32, lw.o_proj_k0.data(), lw.o_proj_k1.data(), y_attn,
+                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, lw.wbo_out_k0)) return rc;
             }
 
             ctx->hc_combine_run(res_hc, y_attn, inject);
@@ -1998,9 +2768,10 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
             }
             for (int e = 0; e < kTopKExperts; ++e) top_w[e] /= sum_l;
 
-            // Zero-stack-deinterleave Zen 5 AVX-512 fused MoE (gate+up+SiLU+down)
+            // Milestone 8: Heterogeneous 32-core NPU (`q4k_1024_fast`) + Zen 5 MoE gate/up + shared expert!
             alignas(64) float y_ffn[kHidden];
             alignas(64) float h_f32[kTopKExperts][kMoeInter];
+            alignas(64) float sd_f32[kHidden];
             const uint8_t *gate_ptrs[kTopKExperts], *up_ptrs[kTopKExperts], *down_ptrs[kTopKExperts];
             for (int e = 0; e < kTopKExperts; ++e) {
                 const size_t idx = static_cast<size_t>(order[e]);
@@ -2008,15 +2779,10 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                 up_ptrs[e] = lw.up_exps_ptr + idx * kQ4ExpBytes;
                 down_ptrs[e] = lw.down_exps_ptr + idx * kQ4DownBytes;
             }
-            q4k_moe_gate_up_8exp_cpu(gate_ptrs, up_ptrs, cur, h_f32);
+            if (int rc = ctx->q4k_moe_hetero_gate_up_and_shared(
+                    gate_ptrs, up_ptrs, lw, cur, h_f32, sd_f32,
+                    npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
             q4k_moe_down_8exp_cpu(down_ptrs, h_f32, top_w, y_ffn);
-
-            // Shared expert (3.3 MB Q8NX) on Zen 5 OpenMP threads
-            alignas(64) float sg_f32[kMoeInter], su_f32[kMoeInter], sh_f32[kMoeInter], sd_f32[kHidden];
-            q8nx_matvec_cpu(lw.share_gate_ptr, 16, 8, cur, sg_f32);
-            q8nx_matvec_cpu(lw.share_up_ptr, 16, 8, cur, su_f32);
-            for (int i = 0; i < kMoeInter; ++i) sh_f32[i] = silu_f(sg_f32[i]) * su_f32[i];
-            q8nx_matvec_cpu(lw.share_down_ptr, 64, 2, sh_f32, sd_f32);
 
             float sg_dot = 0.0f;
             for (int i = 0; i < kHidden; ++i) sg_dot += lw.shared_expert_gate[i] * cur[i];
@@ -2035,10 +2801,10 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                             ctx->output_hc_up, ctx->output_hc_down, head_cur, nullptr);
             pack_x_q8nx_m7_i16(head_cur, head_q16);
 
-            // lm_head is [7760, 8, 8704] (540 MB): NPU steals 1024-row tiles from front WHILE 11 Zen 5 cores steal from back!
+            // lm_head is [7760, 8, 8704] (540 MB): NPU steals zero-copy pre-staged tiles from front WHILE 11 Zen 5 VNNI cores steal from back!
             if (int rc = ctx->q8nx_hetero_m1(
                     head_cur, head_q16, ctx->lm_head_ptr, 7760, out_logits_248320,
-                    npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
+                    npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, ctx->wbo_lm_head)) return rc;
             lm_head_ms = std::chrono::duration<double, std::milli>(clock::now() - t_lm0).count();
         }
 
@@ -2059,6 +2825,44 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
     }
 }
 
+int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot) {
+    if (!ctx || slot < 0 || slot >= 2) return -1;
+    auto &snap = ctx->prefix_slots[slot];
+    for (int l = 0; l < kNumLayers; ++l) {
+        if ((l % 4) == 3) {
+            snap.kv_caches[l] = ctx->kv_caches[l];
+        } else {
+            snap.dn_states[l] = ctx->dn_states[l];
+        }
+    }
+    snap.ple_conv_hist = ctx->ple_conv_hist;
+    snap.token_history = ctx->token_history;
+    snap.valid = true;
+    return static_cast<int>(snap.token_history.size());
+}
+
+int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot) {
+    if (!ctx || slot < 0 || slot >= 2) return -1;
+    const auto &snap = ctx->prefix_slots[slot];
+    if (!snap.valid) return -1;
+    for (int l = 0; l < kNumLayers; ++l) {
+        if ((l % 4) == 3) {
+            ctx->kv_caches[l] = snap.kv_caches[l];
+        } else {
+            ctx->dn_states[l] = snap.dn_states[l];
+        }
+    }
+    ctx->ple_conv_hist = snap.ple_conv_hist;
+    ctx->token_history = snap.token_history;
+    return static_cast<int>(ctx->token_history.size());
+}
+
+void hearth_qwen4_set_cancel(hearth_qwen4_ctx *ctx, int cancelled) {
+    if (ctx) {
+        ctx->cancel_flag.store(cancelled ? 1 : 0, std::memory_order_relaxed);
+    }
+}
+
 int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                                 const int32_t *token_ids,
                                 int32_t num_tokens,
@@ -2068,7 +2872,7 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                                 char *err_buf,
                                 size_t err_buf_len) {
     try {
-        if (!ctx || !token_ids || num_tokens <= 0 || !out_logits_248320) {
+        if (!ctx || !token_ids || num_tokens <= 0) {
             throw std::invalid_argument("Invalid arguments to hearth_qwen4_prefill_tokens");
         }
         using clock = std::chrono::steady_clock;
@@ -2082,6 +2886,9 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
 
         int32_t offset = 0;
         while (offset + 4 <= num_tokens) {
+            if (ctx->cancel_flag.load(std::memory_order_relaxed)) {
+                return 2;
+            }
             // Milestone 7: Process up to 16 prompt tokens in parallel using:
             //   - Batched BF16 HC GEMM (`_mm512_dpbf16_ps`, 16x weight reuse)
             //   - Heterogeneous 32-core `mmul<8,8,8>` NPU + 11-core Zen 5 AVX-512 work-stealing
@@ -2202,7 +3009,7 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                         alignas(64) float o_gated[4096];
                         const float *zm = z_all.data() + static_cast<size_t>(m) * 4096;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(12)
+#pragma omp parallel for schedule(dynamic, 2) num_threads(12)
 #endif
                         for (int h = 0; h < 32; ++h) {
                             const int g_idx = h / 2;
@@ -2210,15 +3017,8 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                             float g_log = std::max(-50.0f, std::min(0.0f, softplus_f(alpha_all[m][h] + lw.ssm_dt_bias[h]) * lw.ssm_a[h]));
                             const float decay = std::exp(g_log), beta = sigmoid_f(beta_all[m][h]);
                             float *S = dn.ssm_state.data() + static_cast<size_t>(h) * 128 * 128;
-                            float o_h[128];
-                            for (int vi = 0; vi < 128; ++vi) {
-                                float *Srow = S + vi * 128, v_pred = 0.0f;
-                                for (int d = 0; d < 128; ++d) { float sd = Srow[d] * decay; Srow[d] = sd; v_pred += sd * kh[d]; }
-                                const float delta = (vh[vi] - v_pred) * beta;
-                                float o_val = 0.0f;
-                                for (int d = 0; d < 128; ++d) { float sn = Srow[d] + delta * kh[d]; Srow[d] = sn; o_val += sn * qh[d]; }
-                                o_h[vi] = o_val;
-                            }
+                            alignas(64) float o_h[128];
+                            deltanet_update_head_128(S, qh, kh, vh, decay, beta, o_h);
                             float o_norm[128];
                             rms_norm_vec(o_h, lw.ssm_norm.data(), o_norm, 128);
                             for (int d = 0; d < 128; ++d) o_gated[h * 128 + d] = o_norm[d] * sigmoid_f(zm[h * 128 + d]);
@@ -2277,31 +3077,56 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                         kv.idx_k.push_back(idx_k_arr);
 
                         const size_t T = kv.k.size();
+                        std::vector<size_t> active_pos(T);
+                        std::iota(active_pos.begin(), active_pos.end(), 0);
+                        if (T > 2048) {
+                            float idx_q[512];
+                            matvec_f32(lw.idx_q_proj.data(), cur[m], idx_q, 512, kHidden);
+                            for (int h = 0; h < 4; ++h) rms_norm_vec(idx_q + h * 128, lw.idx_q_norm.data(), idx_q + h * 128, 128);
+                            apply_partial_rope_inplace(idx_q, 4, 128, pos_m);
+                            std::vector<std::pair<float, size_t>> scored(T);
+                            for (size_t t = 0; t < T; ++t) {
+                                float kn[128];
+                                rms_norm_vec(kv.idx_k[t].data(), lw.idx_k_norm.data(), kn, 128);
+                                float sc = 0.0f;
+                                for (int h = 0; h < 4; ++h) {
+                                    float dot = 0.0f;
+                                    for (int d = 0; d < 128; ++d) dot += kn[d] * idx_q[h * 128 + d];
+                                    if (dot > 0.0f) sc += dot;
+                                }
+                                scored[t] = {sc, t};
+                            }
+                            std::nth_element(scored.begin(), scored.begin() + 2048, scored.end(),
+                                             [](const auto &a, const auto &b) { return a.first > b.first; });
+                            active_pos.resize(2048);
+                            for (size_t i = 0; i < 2048; ++i) active_pos[i] = scored[i].second;
+                        }
                         alignas(64) float ag[4096];
                         constexpr float kKqScale = 1.0f / 16.0f;
+                        const size_t n_act = active_pos.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(12)
 #endif
                         for (int h = 0; h < 16; ++h) {
                             const int kv_h = h / 8;
                             const float *qh = q_f + h * 256;
-                            std::vector<float> scores(T);
+                            std::vector<float> scores(n_act);
                             float max_s = -1e30f;
-                            for (size_t t = 0; t < T; ++t) {
-                                const float *kh = kv.k[t].data() + kv_h * 256;
+                            for (size_t i = 0; i < n_act; ++i) {
+                                const float *kh = kv.k[active_pos[i]].data() + kv_h * 256;
                                 float dot = 0.0f;
                                 for (int d = 0; d < 256; ++d) dot += qh[d] * kh[d];
                                 float s = dot * kKqScale;
-                                scores[t] = s;
+                                scores[i] = s;
                                 if (s > max_s) max_s = s;
                             }
                             float sum_e = 0.0f;
-                            for (size_t t = 0; t < T; ++t) { scores[t] = std::exp(scores[t] - max_s); sum_e += scores[t]; }
+                            for (size_t i = 0; i < n_act; ++i) { scores[i] = std::exp(scores[i] - max_s); sum_e += scores[i]; }
                             const float inv_e = 1.0f / sum_e;
                             float ctx_h[256] = {0.0f};
-                            for (size_t t = 0; t < T; ++t) {
-                                const float p = scores[t] * inv_e;
-                                const float *vh = kv.v[t].data() + kv_h * 256;
+                            for (size_t i = 0; i < n_act; ++i) {
+                                const float p = scores[i] * inv_e;
+                                const float *vh = kv.v[active_pos[i]].data() + kv_h * 256;
                                 for (int d = 0; d < 256; ++d) ctx_h[d] += p * vh[d];
                             }
                             for (int d = 0; d < 256; ++d) ag[h * 256 + d] = ctx_h[d] * sigmoid_f(q_gate[h * 256 + d]);
@@ -2374,7 +3199,7 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                 }
             }
 
-            if (is_final_chunk) {
+            if (is_final_chunk && out_logits_248320 != nullptr) {
                 const auto t_lm0 = clock::now();
                 alignas(64) float head_cur[kHidden];
                 alignas(64) uint8_t head_q16[4352];
@@ -2383,7 +3208,7 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                 pack_x_q8nx_m7_i16(head_cur, head_q16);
                 if (int rc = ctx->q8nx_hetero_m1(
                         head_cur, head_q16, ctx->lm_head_ptr, 7760, out_logits_248320,
-                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
+                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, ctx->wbo_lm_head)) return rc;
                 lm_head_ms = std::chrono::duration<double, std::milli>(clock::now() - t_lm0).count();
             }
             offset += cur_m;
@@ -2391,7 +3216,10 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
 
         // Process any remaining 1..3 prompt tokens cleanly via heterogeneous single-token forward
         for (; offset < num_tokens; ++offset) {
-            const bool is_last = (offset == num_tokens - 1);
+            if (ctx->cancel_flag.load(std::memory_order_relaxed)) {
+                return 2;
+            }
+            const bool is_last = (offset == num_tokens - 1) && (out_logits_248320 != nullptr);
             hearth_qwen4_step_stats st{};
             int rc = hearth_qwen4_forward_token(
                 ctx, token_ids[offset], start_pos + offset, is_last ? 1 : 0,

@@ -1393,6 +1393,7 @@ def chat_completions():
             live_text = ""
             held_text = ""
             reported_finish = False
+            cancelled = False
             try:
                 lines = upstream.iter_lines(chunk_size=1)
                 for raw_line in _flm_stream_lines(lines, model) if upstream.ok else lines:
@@ -1461,15 +1462,25 @@ def chat_completions():
                     # FastFlowLM can stream many small chunks/sec, and the live feed only
                     # needs to look like it's moving, not track every single token.
                     if pending_chars >= 20:
-                        live_report.update(
+                        if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        )
+                        ):
+                            pending_chars = 0
+                            pending_content = []
+                            cancelled = True
+                            break
                         pending_chars = 0
                         pending_content = []
                     if watch_degeneracy and _looks_degenerate("".join(text_seen)):
                         aborted_reason = "generation aborted — repetition-collapse detected"
                         break
+                if cancelled:
+                    _record_chat_metric(
+                        started=started, source=source, model=model,
+                        status=499, usage=usage, client_ip=client_ip, skip=caller_logged,
+                    )
+                    return
                 if pending_chars:
                     live_report.update(
                         live_id, delta_chars=pending_chars,
@@ -1546,13 +1557,19 @@ def chat_completions():
                         upstream.close()
                     except Exception:
                         pass
-                    live_report.finish(live_id, status="error", total_tokens=usage.get("completion_tokens"))
+                    live_report.finish(
+                        live_id,
+                        status="cancelled" if cancelled else "error",
+                        total_tokens=usage.get("completion_tokens"),
+                    )
                 npu_request_lock.release(cross_npu_lock)
         response = Response(
             stream_with_context(tee()),
             status=upstream.status_code,
             content_type=upstream.headers.get("content-type", "text/event-stream"),
         )
+        response.headers["Cache-Control"] = "no-cache, no-transform"
+        response.headers["X-Accel-Buffering"] = "no"
         response.headers["X-Hearth-Metrics-Recorded"] = "1"
         return response
     usage = {}

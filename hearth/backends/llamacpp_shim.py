@@ -317,7 +317,9 @@ def chat_completions():
                         usage = obj["usage"]
                     progress = _extract_prompt_progress(obj)
                     if progress is not None:
-                        live_report.update(live_id, delta_chars=0, prompt_progress=progress)
+                        if live_report.update(live_id, delta_chars=0, prompt_progress=progress):
+                            cancelled = True
+                            break
                     choices = obj.get("choices") or []
                     if not choices or not isinstance(choices[0], dict):
                         continue
@@ -341,12 +343,22 @@ def chat_completions():
                             pending_chars += len(args)
                             pending_content.append(f"[tool arguments] {args}")
                     if pending_chars >= 20:
-                        live_report.update(
+                        if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        )
+                        ):
+                            pending_chars = 0
+                            pending_content = []
+                            cancelled = True
+                            break
                         pending_chars = 0
                         pending_content = []
+                if cancelled:
+                    _record_chat_metric(
+                        started=started, source=source, model=model,
+                        status=499, usage=usage, client_ip=client_ip, skip=caller_logged,
+                    )
+                    return
                 if pending_chars:
                     live_report.update(
                         live_id, delta_chars=pending_chars,
@@ -399,6 +411,8 @@ def chat_completions():
             status=upstream.status_code,
             content_type=upstream.headers.get("content-type", "text/event-stream"),
         )
+        response.headers["Cache-Control"] = "no-cache, no-transform"
+        response.headers["X-Accel-Buffering"] = "no"
         response.headers["X-Hearth-Metrics-Recorded"] = "1"
         return response
 

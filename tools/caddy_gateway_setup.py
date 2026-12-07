@@ -34,6 +34,7 @@ BACKENDS = (
     ("fastflowlm", 8447, 52626),
     ("llamacpp", 8448, 5016),
     ("hearth_npu", 8450, 52630),
+    ("q38rocm", 8451, 8008),
 )
 TOKEN_LABELS = ("opencode", "vscode", "lan")
 
@@ -132,7 +133,11 @@ def render_caddyfile(addresses: list[str], tokens: dict[str, str], backends=BACK
             "\t\timport client_auth",
         ]
         for label in TOKEN_LABELS:
-            lines.append(f"\t\treverse_proxy @{label} localhost:{upstream}")
+            lines += [
+                f"\t\treverse_proxy @{label} localhost:{upstream} {{",
+                "\t\t\tflush_interval -1",
+                "\t\t}",
+            ]
         lines += ["\t\trespond 401", "\t}", "}"]
     return "\n".join(lines) + "\n"
 

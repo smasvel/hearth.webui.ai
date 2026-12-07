@@ -39,6 +39,7 @@ prints a warning when an unexpected listener is present.
 | 8447 | Caddy FastFlowLM gateway |
 | 8448 | Caddy llama.cpp gateway |
 | 8450 | Caddy Hearth-NPU gateway |
+| 8451 | Caddy q38rocm gateway |
 | 1234 | LM Studio OpenAI-compatible API |
 | 13305 | Lemonade API |
 | 13306 | Lemonade guard shim (Caddy upstream) |
@@ -240,9 +241,32 @@ multiplies KV/compute memory, and concurrent large prompts on a multi-slot load 
 memory-constrained host into swap thrash and stall the engine. Administrators with RAM
 headroom can raise this under Settings → LM Studio ("Parallel predictions per load"); the
 value applies to the next load, not to an already-loaded model.
-Generated OpenCode configs give the local backends a 15-minute response-header budget so a
-cold load is not cut off by the client's 5-minute default. Failed gateway requests record
-their cause in Live Logs. Every client remains subject to the model's actual loaded limit.
+Generated OpenCode configs give all local backends a 15-minute response-header and
+stream-chunk budget (`headerTimeout` and `chunkTimeout` = `900000` ms) so cold loads and
+long prompt prefills over Tailscale are not cut off by client defaults. All Hearth Caddy
+backend gateways (`:9443`, `:8444`–`:8448`, `:8450`, and `:8451` for `q38rocm`) configure
+`flush_interval -1`, and all backend shims send `Cache-Control: no-cache, no-transform` and
+`X-Accel-Buffering: no`, ensuring unbuffered incremental SSE streaming through Tailscale for
+OpenCode Desktop. On an existing host, run `sudo bash deploy/wire-tailscale-streaming-caddy.sh`
+once to add `flush_interval -1` across all gateway blocks and expose `q38rocm` on `:8451`.
+Failed gateway requests record their cause in Live Logs. Every client remains subject to the
+model's actual loaded limit.
+On **Live logs** (`/live-logs`), administrators can click **Kill request** or **Kill & Free
+model** on any active (`INFO`) request across all backends and client sources (including
+Hearth chat, OpenCode, LAN shims, model tests, and agent relays) to cancel generation
+immediately and close the upstream stream, or click **Free model** on any completed,
+cancelled, or failed row for any local backend (LM Studio, Lemonade, Hearth-NPU, FastFlowLM,
+llama.cpp, KoboldCPP, vLLM, and Q38-ROCm) to unload that model from RAM, VRAM, or NPU.
+Hearth-NPU exposes `POST /v1/cancel` (and automatically cancels active generation on
+`POST /v1/unload`) so unloading a busy NPU model releases `/dev/accel/accel0` cleanly.
+Hearth-NPU also supports native OpenAI tool calling (`tools`, `tool_choice`, `role="tool"`
+results, and streaming/non-streaming `tool_calls` with Qwen4 XML & JSON `<tool_call>`
+parsing) and advertises `capabilities.tools = true` in generated OpenCode configs so
+OpenCode Desktop can run `read`, `edit`, `glob`, `grep`, and `bash` tools against
+Hearth-NPU models. The C++ Qwen4 runner maintains a 2-slot KV + DeltaNet prefix cache
+(Slot 0 for the static system+tools preamble, Slot 1 for the rolling conversation prefix)
+and `hearth-npu-shim` emits 15-second SSE keepalives during long initial prefills so
+multi-turn OpenCode Build sessions reuse the cached ~7K prefix across turns in seconds.
 Administrators start model downloads individually. Hearth rejects batch download
 requests and new downloads while another model download is active. Chat and
 agent prompts can suggest models for an administrator to download.
@@ -1077,8 +1101,10 @@ authenticated `:8450` Hearth-NPU gateway block. On an existing host that does no
 `deploy/caddy/hearth-npu-caddy-block.txt`) to add the block, validate and reload Caddy,
 and restart `hearth-npu.service`. `hearth-npu-shim.service` listens on `127.0.0.1:13310`,
 patches Caddy's live `:8450` upstream through the shim via Caddy's `:2019` admin API,
-enforces the model's configured context window on load, and reports streaming token counts
-and NPU timings into Hearth's **Live logs** and **Metrics** pages. Configure optional
+enforces the model's configured context window on load, serializes concurrent NPU
+requests through the shared NPU lock, short-circuits OpenCode's background session-title
+prompts locally so they do not spawn duplicate NPU inference calls, and reports streaming
+token counts and NPU timings into Hearth's **Live logs** and **Metrics** pages. Configure optional
 overrides (`hearth_npu_base_url`, `hearth_npu_api_key`) in **Settings → Backends →
 Hearth-NPU**.
 

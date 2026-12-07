@@ -116,7 +116,7 @@ class AdminAccountIsolationTests(unittest.TestCase):
                     self.assertIn("no-store", response.headers["Cache-Control"])
                 self.assertEqual(self.admin.get(path).status_code, 404)
 
-    def test_admin_live_log_visibility_does_not_allow_cancelling_or_clearing_anothers_trace(self):
+    def test_admin_live_log_kill_spans_accounts_while_regular_accounts_stay_locked_out(self):
         store = app.live_requests
         request_id = store.start(source="fixture", backend="fixture", model="fixture",
                                  request_content="private trace", owner_id=self.owner_id)
@@ -125,18 +125,26 @@ class AdminAccountIsolationTests(unittest.TestCase):
         path = f"/api/metrics/live/{request_id}"
         self.assertEqual(self.owner.get(path + "/trace").json["request_content"], "private trace")
         rows = self.admin.get("/api/metrics/live").json["rows"]
-        self.assertFalse(next(row for row in rows if row["id"] == request_id)["can_cancel"])
+        # Admins may kill any active request across accounts (Live Logs "Kill request");
+        # the owner keeps the same control over their own row.
+        self.assertTrue(next(row for row in rows if row["id"] == request_id)["can_cancel"])
         owner_rows = self.owner.get("/api/metrics/live").json["rows"]
         self.assertTrue(next(row for row in owner_rows if row["id"] == request_id)["can_cancel"])
         self.assertEqual(self.admin.get(path + "/trace").json["request_content"], "private trace")
         account = app.users_store.create_user("regular", test_credentials.fixture("fixture_password"))
         regular = app.app.test_client()
         with regular.session_transaction() as session:
-            session.update(logged_in=True, user_id=account["id"], last_activity=time.time())
+            session.update(logged_in=True, user_id=account["id"], last_activity=time.time(),
+                           login_csrf_token="test")
         self.assertEqual(regular.get("/api/metrics/live").status_code, 403)
         self.assertEqual(regular.get(path + "/trace").status_code, 403)
-        self.assertEqual(self.admin.post(path + "/cancel", headers=self.csrf).status_code, 409)
-        self.assertFalse(store.cancel_event(request_id).is_set())
+        self.assertEqual(
+            regular.post(path + "/cancel", headers={"X-CSRF-Token": "test"}).status_code, 403)
+        # An admin kill of another account's active request succeeds and stops the stream.
+        killed = self.admin.post(path + "/cancel", json={"free_model": False}, headers=self.csrf)
+        self.assertEqual(killed.status_code, 200)
+        self.assertTrue(killed.json["cancelled"])
+        self.assertTrue(store.cancel_event(request_id).is_set())
         store.finish(request_id)
         self.assertEqual(self.admin.post("/api/metrics/live/reset", headers=self.csrf).status_code, 200)
         self.assertEqual(self.admin.get(path + "/trace").status_code, 200)

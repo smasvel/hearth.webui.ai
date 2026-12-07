@@ -11,6 +11,10 @@ WorkingDirectory=HEARTH_NPU_DIR
 Environment=HOME=HEARTH_HOME
 Environment=HEARTH_NPU_HOST=127.0.0.1
 Environment=HEARTH_NPU_PORT=52630
+Environment=HEARTH_NPU_MAX_PERF_QOS=1
+Environment=OMP_PROC_BIND=close
+Environment=OMP_PLACES=cores
+Environment=OMP_WAIT_POLICY=ACTIVE
 # Required by the Linux amdxdna driver (allocates a 64 MiB MAP_LOCKED device buffer on open)
 LimitMEMLOCK=infinity
 ExecStart=HEARTH_NPU_DIR/.venv/bin/python -m hearth_npu.server

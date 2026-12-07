@@ -405,6 +405,7 @@ def chat_completions():
             live_text = ""
             held_text = ""
             reported_finish = False
+            cancelled = False
             stream_error = None
             tool_calls_seen = {}
             pending_tools = [] if body.get('tools') and body.get('tool_choice') != 'none' else None
@@ -414,6 +415,9 @@ def chat_completions():
                          else upstream.iter_lines(chunk_size=1))
                 for raw_line in lines:
                     if raw_line is None:
+                        if live_report.is_cancelled(live_id):
+                            cancelled = True
+                            break
                         yield _KEEPALIVE
                         continue
                     wire_line = raw_line + b"\n" if raw_line else b"\n"
@@ -440,8 +444,10 @@ def chat_completions():
                     if reasoning_only:
                         reasoning_text = delta.get('reasoning_content') or delta.get('reasoning')
                         if isinstance(reasoning_text, str):
-                            live_report.update(live_id, delta_chars=len(reasoning_text),
-                                               delta_content=reasoning_text)
+                            if live_report.update(live_id, delta_chars=len(reasoning_text),
+                                                  delta_content=reasoning_text):
+                                cancelled = True
+                                break
                         yield wire_line + b'\n'
                         continue
                     if pending_tools is None:
@@ -483,12 +489,22 @@ def chat_completions():
                             pending_chars += len(args)
                             pending_content.append(f"[tool arguments] {args}")
                     if pending_chars >= 20:
-                        live_report.update(
+                        if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        )
+                        ):
+                            pending_chars = 0
+                            pending_content = []
+                            cancelled = True
+                            break
                         pending_chars = 0
                         pending_content = []
+                if cancelled:
+                    _record_chat_metric(
+                        started=started, source=source, model=model,
+                        status=499, usage=usage, client_ip=client_ip, skip=caller_logged,
+                    )
+                    return
                 if pending_chars:
                     live_report.update(
                         live_id, delta_chars=pending_chars,
@@ -536,14 +552,16 @@ def chat_completions():
                         upstream.close()
                     except Exception:
                         pass
-                    live_report.finish(live_id, status="error",
+                    live_report.finish(live_id, status="cancelled" if cancelled else "error",
                                        total_tokens=usage.get("completion_tokens"),
-                                       error_detail=stream_error)
+                                       error_detail=None if cancelled else stream_error)
         response = Response(
             tee(),
             status=upstream.status_code,
             content_type=upstream.headers.get("content-type", "text/event-stream"),
         )
+        response.headers["Cache-Control"] = "no-cache, no-transform"
+        response.headers["X-Accel-Buffering"] = "no"
         response.headers["X-Hearth-Metrics-Recorded"] = "1"
         return response
 

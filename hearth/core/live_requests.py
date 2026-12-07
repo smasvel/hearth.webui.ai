@@ -23,7 +23,20 @@ import time
 _lock = threading.Lock()
 _active: dict[int, dict] = {}
 _cancel_events: dict[int, threading.Event] = {}
+_cancelled_ids: dict[int, float] = {}
 _recent: list[dict] = []  # finished entries kept briefly so a fast reply doesn't just vanish
+
+_LOCAL_UNLOADABLE_BACKENDS = frozenset({
+    "lmstudio", "lm-studio", "lm_studio",
+    "lemonade",
+    "vllm",
+    "kobold", "koboldcpp",
+    "fastflowlm", "flm",
+    "llamacpp", "llama.cpp", "llama-cpp",
+    "hearth_npu", "hearth-npu",
+    "q38rocm",
+})
+_CANCELLED_ID_TTL_SECONDS = 300.0
 
 # Finished request/response traces remain available for debugging for two days, including
 # across an ai-webui restart. Active streaming state remains RAM-only.
@@ -349,22 +362,99 @@ def finish(
         _persist_finished(entry)
 
 
-def cancel(request_id: int, *, owner_id: str | None = None) -> bool:
-    """Request cancellation for a stream owned by this Hearth process."""
+def is_cancelled(request_id: int) -> bool:
+    """True when an active or recently-killed request has been marked cancelled."""
+    now = time.monotonic()
+    with _lock:
+        ev = _cancel_events.get(request_id)
+        if ev is not None and ev.is_set():
+            return True
+        ts = _cancelled_ids.get(request_id)
+        if ts is not None:
+            if now - ts <= _CANCELLED_ID_TTL_SECONDS:
+                return True
+            _cancelled_ids.pop(request_id, None)
+        return False
+
+
+def get_entry(request_id: int) -> dict | None:
+    """Return metadata for an active, recent, or persisted live-log request."""
+    with _lock:
+        entry = _active.get(request_id)
+        if entry is None:
+            entry = next((row for row in reversed(_recent) if row.get("id") == request_id), None)
+        if entry is not None:
+            return {
+                "id": entry.get("id"),
+                "source": entry.get("source"),
+                "backend": entry.get("backend"),
+                "model": entry.get("model"),
+                "status": entry.get("status"),
+                "owner_id": entry.get("owner_id"),
+                "is_npu": entry.get("is_npu", False),
+            }
+    try:
+        with database.connect() as conn:
+            row = conn.execute("SELECT payload FROM developer_traces WHERE id = %s", (request_id,)).fetchone()
+        if not row:
+            return None
+        entry = json.loads(row["payload"])
+        return {
+            "id": entry.get("id", request_id),
+            "source": entry.get("source"),
+            "backend": entry.get("backend"),
+            "model": entry.get("model"),
+            "status": entry.get("status"),
+            "owner_id": entry.get("owner_id"),
+            "is_npu": entry.get("is_npu", False),
+        }
+    except (OSError, database.Error, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def cancel(request_id: int, *, owner_id: str | None = None, allow_admin: bool = False) -> bool:
+    """Request cancellation for an active stream (in-process or shim-reported)."""
+    now = time.monotonic()
+    callback = None
+    force_finish_entry = None
     with _lock:
         event = _cancel_events.get(request_id)
         entry = _active.get(request_id)
-        if event is None or (owner_id is not None and (not entry or entry.get("owner_id") != owner_id)):
+        if event is None or entry is None:
+            return False
+        if not allow_admin and owner_id is not None and entry.get("owner_id") != owner_id:
             return False
         event.set()
-        callback = next((row.get("cancel_callback") for row in _active.values()
-                         if row.get("id") == request_id), None)
-        if callback:
-            try:
-                callback()
-            except Exception:
-                return False
-        return True
+        _cancelled_ids[request_id] = now
+        # Prune expired cancel tombstones
+        for old_id in [k for k, ts in _cancelled_ids.items() if now - ts > _CANCELLED_ID_TTL_SECONDS]:
+            _cancelled_ids.pop(old_id, None)
+        callback = entry.get("cancel_callback")
+        if callback is None and entry.get("owner_id") is None:
+            # Out-of-process shim stream: transition immediately to cancelled in Live Logs
+            # while `_cancelled_ids` tells the shim to close its upstream connection.
+            force_finish_entry = _active.pop(request_id, None)
+            _cancel_events.pop(request_id, None)
+            if force_finish_entry is not None:
+                force_finish_entry["status"] = "cancelled"
+                force_finish_entry["updated"] = now
+                force_finish_entry["finished_at"] = time.time()
+                force_finish_entry["error_detail"] = "Killed from Live logs."
+                force_finish_entry["tokens_per_sec"] = _completed_rate(
+                    force_finish_entry.get("tokens"),
+                    force_finish_entry["updated"] - force_finish_entry["started"],
+                )
+                _recent.append(force_finish_entry)
+                cutoff = time.time() - _RECENT_KEEP_SECONDS
+                while _recent and ((_recent[0].get("finished_at") or 0) < cutoff or len(_recent) > _RECENT_MAX):
+                    _recent.pop(0)
+                _persist_finished(force_finish_entry)
+    if callback:
+        try:
+            callback()
+        except Exception:
+            return False
+    return True
 
 
 def cancel_event(request_id: int) -> threading.Event:
@@ -379,7 +469,7 @@ def set_cancel_callback(request_id: int, callback) -> None:
             entry["cancel_callback"] = callback
 
 
-def snapshot(limit: int = 500, *, viewer_id: str | None = None) -> list[dict]:
+def snapshot(limit: int = 500, *, viewer_id: str | None = None, is_admin: bool = False) -> list[dict]:
     now = time.monotonic()
     with _lock:
         cutoff = time.time() - _RECENT_KEEP_SECONDS
@@ -414,8 +504,14 @@ def snapshot(limit: int = 500, *, viewer_id: str | None = None) -> list[dict]:
                 if e.get("first_token_at") and e.get("started_at") else None
             ),
             "status": e["status"],
-            "can_cancel": viewer_id is not None and e.get("owner_id") == viewer_id
-                          and e.get("status") == "streaming",
+            "can_cancel": e.get("status") == "streaming" and (
+                is_admin or (viewer_id is not None and e.get("owner_id") == viewer_id)
+            ),
+            "can_free_model": bool(
+                is_admin
+                and (e.get("backend") or "").strip().lower() in _LOCAL_UNLOADABLE_BACKENDS
+                and (e.get("model") or "").strip()
+            ),
             "status_code": e.get("status_code"),
             "error_detail": e.get("error_detail"),
             "response_truncated": e.get("response_truncated", False),

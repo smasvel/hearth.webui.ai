@@ -239,7 +239,7 @@ class _ModelProxyHandler(BaseHTTPRequestHandler):
                     task_id=proxy.get('task_id'), owner_id=proxy.get('owner_id'),
                     model=proxy.get('model_id') or request_body.get('model') or 'unknown',
                     max_tokens=request_body.get('max_tokens') or request_body.get('max_completion_tokens'),
-                    is_npu=proxy.get('provider_id') == 'fastflowlm',
+                    is_npu=proxy.get('provider_id') in ('fastflowlm', 'hearth_npu'),
                     request_content=request_text,
                 )
             base_url = proxy['base_url']
@@ -666,11 +666,11 @@ class ContainerOpenCode(OpenCode):
             # Some providers expose aliases in their model inventory; do not broaden the
             # container config to unrelated models if the exact model is missing.
             raise ValueError('The selected model is missing from the OpenCode provider configuration.')
-        if provider_id == 'kobold':
+        if provider_id in ('kobold', 'hearth_npu'):
             # The selected provider/model may come from an older desktop config or
             # an OpenCode catalog entry that marks tool support unavailable. Agent
-            # sessions require native OpenCode tools, and KoboldCPP's compatible
-            # endpoint supports them; make that capability explicit per assignment.
+            # sessions require native OpenCode tools, and KoboldCPP/Hearth-NPU
+            # endpoints support them; make that capability explicit per assignment.
             model = copy.deepcopy(model)
             capabilities = model.get('capabilities')
             if not isinstance(capabilities, dict):
@@ -694,7 +694,7 @@ class ContainerOpenCode(OpenCode):
         # and agent name, so a rebuilt container keeps the same identifier.
         headers['X-Hearth-Agent-Session'] = hashlib.sha256(
             f'{socket_path}:{agent_name}'.encode()).hexdigest()[:40]
-        if provider_id in ('lemonade', 'fastflowlm', 'lmstudio'):
+        if provider_id in ('lemonade', 'fastflowlm', 'lmstudio', 'llamacpp', 'kobold', 'hearth_npu'):
             headers['X-Hearth-Agent-Relay'] = '1'
         api_key = options.get('apiKey')
         auth_plan = None

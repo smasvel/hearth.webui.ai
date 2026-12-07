@@ -266,16 +266,36 @@ def chat_completions():
     if body.get("stream"):
         if not transform:
             def passthrough():
+                cancelled = False
+                last_check = time.monotonic()
                 try:
                     for line in upstream.iter_lines(chunk_size=1):
                         if line is None:
                             continue
+                        now = time.monotonic()
+                        if live_id and (now - last_check) >= 0.75:
+                            last_check = now
+                            if live_report.is_cancelled(live_id):
+                                cancelled = True
+                                break
                         if isinstance(line, str):
                             line = line.encode("utf-8")
                         yield line + b"\n\n"
                 finally:
-                    live_report.finish(live_id, status="done" if upstream.ok else "error", status_code=upstream.status_code)
-            return Response(passthrough(), content_type="text/event-stream")
+                    if cancelled:
+                        try:
+                            upstream.close()
+                        except Exception:
+                            pass
+                    live_report.finish(
+                        live_id,
+                        status="cancelled" if cancelled else ("done" if upstream.ok else "error"),
+                        status_code=499 if cancelled else upstream.status_code,
+                    )
+            resp = Response(passthrough(), content_type="text/event-stream")
+            resp.headers["Cache-Control"] = "no-cache, no-transform"
+            resp.headers["X-Accel-Buffering"] = "no"
+            return resp
         lines = _collect_stream(upstream)
         payload = _stream_payload(lines)
         changed = _repair_completion(payload, body)

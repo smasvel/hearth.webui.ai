@@ -21,10 +21,13 @@ class CaddyGatewaySetupTests(unittest.TestCase):
         self.assertIn('@lan header Authorization "Bearer ' + tokens["lan"] + '"', text)
         self.assertIn("192.0.2.10:9443, localhost:9443, 127.0.0.1:9443", text)
         self.assertIn("192.0.2.10:8450, localhost:8450, 127.0.0.1:8450", text)
-        self.assertIn("reverse_proxy @lan localhost:52630", text)
+        self.assertIn("192.0.2.10:8451, localhost:8451, 127.0.0.1:8451", text)
+        self.assertIn("reverse_proxy @lan localhost:52630 {", text)
+        self.assertIn("reverse_proxy @lan localhost:8008 {", text)
         for _name, port, upstream in gateway.BACKENDS:
             self.assertIn(f":{port}", text)
-            self.assertIn(f"reverse_proxy @lan localhost:{upstream}", text)
+            self.assertIn(f"reverse_proxy @lan localhost:{upstream} {{", text)
+        self.assertEqual(text.count("flush_interval -1"), len(gateway.BACKENDS) * len(gateway.TOKEN_LABELS))
         self.assertEqual(text.count("tls internal"), len(gateway.BACKENDS))
 
     def test_parse_tokens_round_trips_and_ignores_other_headers(self):

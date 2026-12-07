@@ -18,8 +18,8 @@
 | Voice and translation | Accurate local speech recognition with faster-whisper, spoken replies, a floating hands-free voice call with an animated assistant (with silent thinking and AI-chosen online research or Playwright DuckDuckGo lookup), and supported local text, image, and video translation workflows |
 | Image and video | Local image generation through Lemonade and Anima-Turbo; text-to-video with Wan 2.2 through Lemonade's bundled sd.cpp runtime |
 | Hosted models | Optional opencode.ai catalog access for chat and agent assignments |
-| Coding clients | Authenticated OpenAI-compatible endpoints and generated OpenCode (`opencode.jsonc`) configurations for LAN and Tailscale access |
-| Monitoring and learning | Live logs, request metrics, admin-only header CPU/RAM/disk/temperature stats, quizzes, and DMV practice tests |
+| Coding clients | Authenticated unbuffered OpenAI-compatible SSE endpoints (`flush_interval -1`) and generated OpenCode (`opencode.jsonc`) configurations for LAN and Tailscale access across all local backends |
+| Monitoring and learning | Live logs with per-request kill and model-free controls across all backends, request metrics, admin-only header CPU/RAM/disk/temperature stats, quizzes, and DMV practice tests |
 | Administration | Tabbed feature and backend settings, encrypted database credentials, user accounts and roles, service controls, and host security reports |
 
 Feature availability depends on the configured runtime, installed models, and host
@@ -46,8 +46,8 @@ runtime or optional hosted provider.
 | [vLLM](https://github.com/vllm-project/vllm) | Local model serving | Connect Hearth to a configured vLLM OpenAI-compatible endpoint |
 | [KoboldCPP](https://github.com/LostRuins/koboldcpp) | Local GGUF chat models | CPU or GPU execution supported by the installed build |
 | [FastFlowLM](https://github.com/ROCm/FastFlowLM) | Ryzen AI NPU chat models | Runs as a separate host service |
-| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models (`qwen4exp`, `qwen35`, `dense_transformer`) | Source in `hearth-npu/`; discovers `~/.local/share/hearth-npu/models` and `~/.config/flm/models`; includes **Tools → Hearth-NPU Converter** for local GGUFs; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
-| q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend; see the setup guide |
+| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models (`qwen4exp`, `qwen35`, `dense_transformer`) | Source in `hearth-npu/`; discovers `~/.local/share/hearth-npu/models` and `~/.config/flm/models`; includes **Tools → Hearth-NPU Converter** for local GGUFs, native OpenAI tool calling (OpenCode Build agent), 2-slot KV+DeltaNet prefix caching, and cooperative `/v1/cancel`; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
+| q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend served on `:8008` and Tailscale/LAN Caddy (`:8451`); see the setup guide |
 | [opencode.ai](https://opencode.ai) | Optional hosted chat and coding models | Account and plan access are managed by the provider |
 
 Check each model's license and hardware requirements before downloading. See the

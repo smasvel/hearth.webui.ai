@@ -9,6 +9,7 @@ extern "C" {
 
 typedef struct hearth_npu_ctx hearth_npu_ctx;
 typedef struct hearth_npu_pool hearth_npu_pool;
+typedef struct hearth_npu_weight_bo hearth_npu_weight_bo;
 typedef struct hearth_qwen4_ctx hearth_qwen4_ctx;
 
 typedef struct hearth_npu_run_stats {
@@ -148,6 +149,50 @@ int hearth_npu_pool_exec_steal_front(hearth_npu_pool *pool,
                                      char *err_buf,
                                      size_t err_buf_len);
 
+// Milestone 8: Lock-free double-ended work-stealing ping-pong NPU execution over arbitrary
+// grouped sub-weight / sub-output pointer tables (e.g. fused qkv_proj+gate_proj or MoE gate+up).
+int hearth_npu_pool_exec_steal_front_grouped(hearth_npu_pool *pool,
+                                             const char *slot_name,
+                                             const void *in0,
+                                             const void *const *w_sub_ptrs,
+                                             size_t sub_w_bytes,
+                                             uint32_t subs_per_tile,
+                                             void *const *out_sub_ptrs,
+                                             size_t sub_out_bytes,
+                                             uint32_t tile_units,
+                                             uint64_t *packed_range_u64,
+                                             uint32_t *out_tiles_claimed,
+                                             hearth_npu_run_stats *out_stats,
+                                             char *err_buf,
+                                             size_t err_buf_len);
+
+// Milestone 8+: Zero-copy persistent NPU weight tile BOs (staged ONCE at model load!).
+// Eliminates per-token `memcpy` + `bo_in1.sync()` (3x -> 1x DDR5 traffic) and enables
+// back-to-back pipelined hardware execution on all 32 AIE2P cores!
+hearth_npu_weight_bo *hearth_npu_pool_create_weight_bo(hearth_npu_pool *pool,
+                                                       const char *slot_name,
+                                                       const void *const *w_sub_ptrs,
+                                                       size_t sub_w_bytes,
+                                                       uint32_t subs_per_tile,
+                                                       uint32_t num_tiles,
+                                                       char *err_buf,
+                                                       size_t err_buf_len);
+
+void hearth_npu_weight_bo_destroy(hearth_npu_weight_bo *wbo);
+
+int hearth_npu_pool_exec_steal_front_wbo(hearth_npu_pool *pool,
+                                         const char *slot_name,
+                                         const void *in0,
+                                         const hearth_npu_weight_bo *wbo,
+                                         void *out_base,
+                                         size_t out_tile_stride_bytes,
+                                         uint32_t tile_rb,
+                                         uint64_t *packed_range_u64,
+                                         uint32_t *out_tiles_claimed,
+                                         hearth_npu_run_stats *out_stats,
+                                         char *err_buf,
+                                         size_t err_buf_len);
+
 uint32_t hearth_npu_pool_evict_count(hearth_npu_pool *pool);
 
 int hearth_npu_pool_info(hearth_npu_pool *pool,
@@ -164,6 +209,11 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
                                     size_t err_buf_len);
 
 void hearth_qwen4_reset(hearth_qwen4_ctx *ctx);
+
+// Multi-turn KV + DeltaNet + PLE prefix cache (2 slots: 0=system+tools, 1=conversation).
+int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot);
+int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot);
+void hearth_qwen4_set_cancel(hearth_qwen4_ctx *ctx, int cancelled);
 
 int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                                int32_t token_id,

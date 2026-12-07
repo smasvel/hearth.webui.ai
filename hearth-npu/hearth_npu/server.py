@@ -16,6 +16,7 @@ from hearth_npu.generic_engine import GenericNpuEngine
 from hearth_npu.qwen4_engine import Qwen4AutoregressiveEngine
 from hearth_npu.qwen4_layer import run_qwen4_layer_step, verify_qwen4_moe_block
 from hearth_npu.runtime import NpuGemmEngine, discover_q4nx_models
+from hearth_npu.tool_parser import StreamingToolCallParser, extract_tool_calls_and_reasoning
 
 SUPPORTED_ARCHITECTURES = frozenset({"qwen4exp", "qwen35", "dense_transformer"})
 
@@ -227,6 +228,9 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         # Unload any other resident model first so only one model holds the NPU.
         for other_id, other_runner in list(qwen4_runners.items()):
             if other_id != model_id and other_runner.is_loaded:
+                cancel_fn = getattr(other_runner, "request_cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
                 other_runner.close()
         runner = _get_runner(entry)
         if not runner.is_ready:
@@ -242,19 +246,43 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         except Exception as exc:
             return jsonify({"ok": False, "error": {"message": str(exc)}}), 503
 
+    @app.post("/v1/cancel")
+    def cancel_active_endpoint():
+        body = request.get_json(silent=True) or {}
+        model_id = str(body.get("model") or body.get("model_name") or "").strip()
+        if model_id.startswith("hearth-npu/"):
+            model_id = model_id[len("hearth-npu/"):]
+        cancelled: list[str] = []
+        for mid, runner in list(qwen4_runners.items()):
+            if not model_id or mid == model_id:
+                cancel_fn = getattr(runner, "request_cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                    cancelled.append(mid)
+        return jsonify({"ok": True, "cancelled": cancelled}), 200
+
     @app.post("/v1/unload")
     def unload_model_endpoint():
         body = request.get_json(silent=True) or {}
         model_id = str(body.get("model") or body.get("model_name") or "").strip()
         if model_id.startswith("hearth-npu/"):
             model_id = model_id[len("hearth-npu/"):]
+        # Signal any active generation to stop first so close() does not block waiting on _lock.
+        matching = [
+            (mid, runner)
+            for mid, runner in list(qwen4_runners.items())
+            if not model_id or mid == model_id
+        ]
+        for _mid, runner in matching:
+            cancel_fn = getattr(runner, "request_cancel", None)
+            if callable(cancel_fn):
+                cancel_fn()
         unloaded: list[str] = []
-        for mid, runner in list(qwen4_runners.items()):
-            if not model_id or mid == model_id:
-                if runner.is_loaded:
-                    runner.close()
-                    unloaded.append(mid)
-                qwen4_runners.pop(mid, None)
+        for mid, runner in matching:
+            if runner.is_loaded:
+                runner.close()
+                unloaded.append(mid)
+            qwen4_runners.pop(mid, None)
         # Release the XRT NPU pool whenever no model remains resident so FastFlowLM / Lemonade
         # can claim /dev/accel/accel0 without restarting hearth-npu.service.
         if not any(r.is_loaded for r in qwen4_runners.values()):
@@ -297,13 +325,16 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                 }
             }), 400
 
-        max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 64)
+        max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 4096)
         temperature = float(body.get("temperature", 0.0))
         top_p = float(body.get("top_p", 0.95))
         top_k = int(body.get("top_k", 20))
         seed = body.get("seed")
         seed_int = int(seed) if seed is not None else None
         enable_thinking = bool(body.get("enable_thinking", False))
+        tools = body.get("tools") if isinstance(body.get("tools"), list) else None
+        tool_choice = body.get("tool_choice")
+        active_tools = tools if (tools and tool_choice != "none") else None
         stream = bool(body.get("stream", False))
 
         runner = _get_runner(entry)
@@ -319,6 +350,33 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         created = int(time.time())
 
         if stream:
+            def _emit_parsed_events(parsed_events):
+                for pev in parsed_events:
+                    if pev["kind"] == "content":
+                        delta_obj = {"content": pev["text"]}
+                    elif pev["kind"] == "reasoning":
+                        delta_obj = {"reasoning_content": pev["text"]}
+                    elif pev["kind"] == "tool_call":
+                        call = pev["tool_call"]
+                        delta_obj = {
+                            "tool_calls": [{
+                                "index": pev["index"],
+                                "id": call["id"],
+                                "type": "function",
+                                "function": call["function"],
+                            }]
+                        }
+                    else:
+                        continue
+                    chunk = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+
             def sse_events():
                 first_chunk = {
                     "id": req_id,
@@ -328,6 +386,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
                 }
                 yield f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n"
+                parser = StreamingToolCallParser(active_tools, start_in_think=enable_thinking)
                 try:
                     for ev in runner.stream_chat(
                         messages,
@@ -337,23 +396,22 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                         top_k=top_k,
                         enable_thinking=enable_thinking,
                         seed=seed_int,
+                        tools=active_tools,
+                        tool_choice=tool_choice,
                     ):
                         if ev["type"] == "token":
-                            chunk = {
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_id,
-                                "choices": [{"index": 0, "delta": {"content": ev["text"]}, "finish_reason": None}],
-                            }
-                            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                            yield from _emit_parsed_events(parser.feed(ev["text"]))
                         elif ev["type"] == "done":
+                            yield from _emit_parsed_events(parser.finalize())
+                            finish_reason = ev["finish_reason"]
+                            if parser.tool_call_count > 0 and finish_reason in ("stop", "length"):
+                                finish_reason = "tool_calls"
                             end_chunk = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": ev["finish_reason"]}],
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                                 "usage": _enrich_usage(ev["usage"], ev["timings"]),
                                 "hearth_npu_timings": ev["timings"],
                             }
@@ -363,7 +421,10 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                     yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
 
-            return Response(stream_with_context(sse_events()), mimetype="text/event-stream")
+            resp = Response(stream_with_context(sse_events()), mimetype="text/event-stream")
+            resp.headers["Cache-Control"] = "no-cache, no-transform"
+            resp.headers["X-Accel-Buffering"] = "no"
+            return resp
 
         try:
             final_ev = None
@@ -375,10 +436,27 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                 top_k=top_k,
                 enable_thinking=enable_thinking,
                 seed=seed_int,
+                tools=active_tools,
+                tool_choice=tool_choice,
             ):
                 if ev["type"] == "done":
                     final_ev = ev
             assert final_ev is not None
+            raw_text = final_ev["text"]
+            if enable_thinking and "</think>" in raw_text and not raw_text.lstrip().startswith("<think>"):
+                raw_text = "<think>" + raw_text
+            content, reasoning, tool_calls = extract_tool_calls_and_reasoning(raw_text, active_tools)
+            finish_reason = final_ev["finish_reason"]
+            if tool_calls and finish_reason in ("stop", "length"):
+                finish_reason = "tool_calls"
+            assistant_msg: dict = {
+                "role": "assistant",
+                "content": content if content else (None if tool_calls else ""),
+            }
+            if reasoning:
+                assistant_msg["reasoning_content"] = reasoning
+            if tool_calls:
+                assistant_msg["tool_calls"] = tool_calls
             return jsonify({
                 "id": req_id,
                 "object": "chat.completion",
@@ -387,8 +465,8 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": final_ev["text"]},
-                        "finish_reason": final_ev["finish_reason"],
+                        "message": assistant_msg,
+                        "finish_reason": finish_reason,
                     }
                 ],
                 "usage": _enrich_usage(final_ev["usage"], final_ev["timings"]),

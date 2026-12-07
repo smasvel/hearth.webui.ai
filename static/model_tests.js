@@ -237,7 +237,10 @@
     const wasRunning = running;
     running = !!job && activeStates.has(job.status);
     const runningPill = el("model-tests-running-pill");
-    if (runningPill) runningPill.hidden = !running;
+    if (runningPill) {
+      runningPill.hidden = !running;
+      runningPill.textContent = running ? "Running" : "";
+    }
     el("tests-run").disabled = running || starting || !el("tests-model").value;
     el("tests-auto-repair").disabled = running || !repairableSuites.has(selectedSuite);
     el("tests-history").disabled = running;

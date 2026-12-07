@@ -236,6 +236,39 @@ class SyncConfigTests(unittest.TestCase):
         self.assertEqual(list(updated['providers']['llamacpp']['models'].keys()), ['llamacpp/Qwen4-35B-A3B-Q4_K_M'])
         self.assertEqual(updated['model'], 'llamacpp/llamacpp/Qwen4-35B-A3B-Q4_K_M')
 
+    def test_tailscale_q38rocm_and_chunk_timeout_propagate_to_desktop_encoded_config(self):
+        cfg = json.loads(help_data.build_opencode_config(
+            '100.64.0.10', '{from_test_user}', help_data._DEFAULT_PORTS,
+            {'q38rocm': ['q38rocm/Qwen3.8-27B-Q3_K_M'], 'hearth_npu': ['hearth-npu/Qwen4-35B-A3B-NPU2']},
+            {}, network_label='Tailscale',
+        ))
+        existing = {
+            'model': 'hearth_npu/hearth-npu/Qwen4-35B-A3B-NPU2',
+            'providers': {
+                'q38rocm': {
+                    'name': 'q38rocm (this desktop)',
+                    'settings': {'baseURL': 'http://127.0.0.1:8008/v1', 'apiKey': 'old'},
+                    'models': {'Qwen3.8-27B-Q3_K_M': {'name': 'old', 'limit': {'context': 8192, 'output': 4096}}},
+                },
+                'hearth_npu': {
+                    'package': 'aisdk:@ai-sdk/openai-compatible',
+                    'name': 'Hearth-NPU (LAN via Caddy)',
+                    'settings': {'baseURL': 'https://100.64.0.10:8450/v1', 'apiKey': '{from_test_user}'},
+                    'models': {},
+                },
+            },
+        }
+        _, synced, _ = self._run(existing, cfg)
+        q38 = synced['providers']['q38rocm']
+        self.assertEqual(q38['package'], 'aisdk:@ai-sdk/openai-compatible')
+        self.assertEqual(q38['settings']['baseURL'], 'https://100.64.0.10:8451/v1')
+        self.assertEqual(q38['settings']['headerTimeout'], 900000)
+        self.assertEqual(q38['settings']['chunkTimeout'], 900000)
+        self.assertIn('Tailscale', q38['name'])
+        npu = synced['providers']['hearth_npu']
+        self.assertEqual(npu['name'], 'Hearth-NPU (Tailscale via Caddy)')
+        self.assertEqual(npu['settings']['chunkTimeout'], 900000)
+
 
 if __name__ == '__main__':
     unittest.main()

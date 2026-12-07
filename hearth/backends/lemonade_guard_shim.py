@@ -845,12 +845,17 @@ def chat_completions():
             pending_content = []
             think_state = {"inside": False, "pending": ""}
             reported_finish = False
+            cancelled = False
             metric_recorded = False
             failure_status = 502
             reader = _KeepaliveLineReader(upstream)
             try:
                 for raw_line in _flm_stream_lines(reader, model) if is_npu and upstream.ok else reader:
                     if raw_line is None:
+                        if live_report.is_cancelled(live_id):
+                            cancelled = True
+                            failure_status = 499
+                            break
                         # SSE comment: ignored by clients, but keeps OpenCode's undici
                         # body/header timeout from firing while prompt ingestion or
                         # buffered tool-output repair is still in progress.
@@ -978,12 +983,19 @@ def chat_completions():
                             pending_content.append(f"[tool arguments] {args}")
                     # Throttled: one HTTP round-trip per ~20 characters, not per SSE chunk.
                     if pending_chars >= 20:
-                        live_report.update(
+                        if live_report.update(
                             live_id, delta_chars=pending_chars,
                             delta_content="".join(pending_content),
-                        )
+                        ):
+                            pending_chars = 0
+                            pending_content = []
+                            cancelled = True
+                            failure_status = 499
+                            break
                         pending_chars = 0
                         pending_content = []
+                if cancelled:
+                    return
                 if pending_chars:
                     live_report.update(
                         live_id, delta_chars=pending_chars,
@@ -1027,7 +1039,11 @@ def chat_completions():
                 # flm_tool_shim.py's identical guard for the full reasoning. Idempotent, so
                 # this is a no-op in the normal-completion case.
                 if not reported_finish:
-                    live_report.finish(live_id, status="error", total_tokens=usage.get("completion_tokens"))
+                    live_report.finish(
+                        live_id,
+                        status="cancelled" if cancelled else "error",
+                        total_tokens=usage.get("completion_tokens"),
+                    )
                 if not metric_recorded:
                     _record_chat_metric(
                         started=started, source=source, model=model, is_npu=is_npu,
@@ -1041,6 +1057,8 @@ def chat_completions():
             status=upstream.status_code,
             content_type=upstream.headers.get("content-type", "text/event-stream"),
         )
+        response.headers["Cache-Control"] = "no-cache, no-transform"
+        response.headers["X-Accel-Buffering"] = "no"
         response.headers["X-Hearth-NPU-Retries"] = str(utf8_retries)
         response.headers["X-Hearth-Metrics-Recorded"] = "1"
         return response

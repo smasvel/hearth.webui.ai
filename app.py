@@ -2514,12 +2514,18 @@ def api_metrics_live():
     activity feed. Polled every ~1s. Webui-chat rows are reported by this app's streaming
     worker; project-agent rows are reported by the host-side model relay, which also reads
     each upstream SSE chunk and labels the row with the task's agent name. Other supported
-    LAN traffic may be reported by the Lemonade/FastFlowLM/LM Studio shims."""
+    LAN traffic may be reported by the Lemonade/FastFlowLM/LM Studio/llama.cpp/Hearth-NPU shims."""
     try:
         limit = int(request.args.get("limit", 500))
     except ValueError:
         limit = 500
-    return jsonify({"rows": live_requests.snapshot(limit=limit, viewer_id=session["user_id"])})
+    return jsonify({
+        "rows": live_requests.snapshot(
+            limit=limit,
+            viewer_id=session["user_id"],
+            is_admin=(session.get("role") == "admin"),
+        )
+    })
 
 
 @app.post("/api/metrics/live/reset")
@@ -2538,12 +2544,188 @@ def api_metrics_live_trace(request_id):
     return jsonify(trace)
 
 
+_LIVE_BACKEND_ALIASES = {
+    "hearth-npu": "hearth_npu",
+    "hearth_npu": "hearth_npu",
+    "flm": "fastflowlm",
+    "fastflowlm": "fastflowlm",
+    "lm-studio": "lmstudio",
+    "lm_studio": "lmstudio",
+    "lmstudio": "lmstudio",
+    "lemonade": "lemonade",
+    "llama.cpp": "llamacpp",
+    "llama-cpp": "llamacpp",
+    "llamacpp": "llamacpp",
+    "koboldcpp": "kobold",
+    "kobold": "kobold",
+    "vllm": "vllm",
+    "q38rocm": "q38rocm",
+    "opencode": "opencode",
+}
+
+
+def _normalize_live_backend(backend: str | None, model_id: str | None = None) -> str:
+    raw = str(backend or "").strip().lower()
+    if raw in _LIVE_BACKEND_ALIASES:
+        return _LIVE_BACKEND_ALIASES[raw]
+    mid = str(model_id or "").strip()
+    if mid:
+        if hearth_npu.owns_model(mid):
+            return "hearth_npu"
+        if fastflowlm.owns_model(mid):
+            return "fastflowlm"
+        if llamacpp.owns_model(mid):
+            return "llamacpp"
+        if q38rocm.owns_model(mid):
+            return "q38rocm"
+        if vllm.owns_model(mid):
+            return "vllm"
+        if kobold.owns_model(mid):
+            return "kobold"
+        if zen.owns_model(mid):
+            return "opencode"
+    return raw
+
+
+def _abort_backend_request(backend: str | None, model_id: str | None = None) -> bool:
+    """Best-effort backend-native abort when an admin kills an active request."""
+    be = _normalize_live_backend(backend, model_id)
+    if be == "hearth_npu":
+        return bool(hearth_npu.cancel_active(model_id))
+    if be == "kobold":
+        try:
+            resp = requests.post(f"{kobold.base_url()}/api/extra/abort", timeout=3)
+            return 200 <= resp.status_code < 300
+        except requests.RequestException:
+            return False
+    return False
+
+
+def _free_backend_model(backend: str | None, model_id: str | None = None) -> tuple[bool, str, int]:
+    """Unload/free a local backend model from RAM/VRAM/NPU. Returns (ok, message, http_status)."""
+    be = _normalize_live_backend(backend, model_id)
+    mid = str(model_id or "").strip() or None
+    if be == "opencode" or (mid and zen.owns_model(mid)):
+        return False, "opencode.ai models are hosted remotely and cannot be freed locally.", 409
+    try:
+        if be == "hearth_npu":
+            hearth_npu.unload_model(mid)
+            label = hearth_npu.resolve_model(mid) if mid else "active model"
+            return True, f"Freed Hearth-NPU model ({label}).", 200
+        if be == "fastflowlm":
+            fastflowlm.unload_model(mid)
+            return True, "Freed FastFlowLM model (stopped flm.service).", 200
+        if be == "lemonade":
+            target = mid
+            if target and target.startswith("lemonade/"):
+                target = target[len("lemonade/"):]
+            if not target:
+                return False, "Model identifier is required to free a Lemonade model.", 400
+            lemonade.unload_model(target)
+            return True, f"Freed Lemonade model ({target}).", 200
+        if be == "llamacpp":
+            llamacpp.unload_model(mid)
+            return True, "Freed llama.cpp model (stopped llamacpp.service).", 200
+        if be == "q38rocm":
+            q38rocm.unload_model(mid)
+            return True, "Freed Q38-ROCm model (stopped q38rocm.service).", 200
+        if be == "vllm":
+            vllm.unload_model(mid)
+            return True, "Freed vLLM model (stopped vllm.service).", 200
+        if be == "kobold":
+            kobold.unload_model(mid)
+            return True, "Freed KoboldCPP model (stopped koboldcpp.service).", 200
+        if be == "lmstudio":
+            target = mid
+            if target and target.startswith("lmstudio/"):
+                target = target[len("lmstudio/"):]
+            if not target:
+                return False, "Model identifier is required to free an LM Studio model.", 400
+            try:
+                lms.unload_model(target)
+            except lms.LMStudioError as exc:
+                low = str(exc).lower()
+                if "not loaded" in low or "no models" in low or "no loaded model" in low:
+                    return True, f"LM Studio model ({target}) is already unloaded.", 200
+                matched = None
+                try:
+                    for item in lms.list_models():
+                        if item.get("state") == "loaded" and target in {
+                            item.get("id"), item.get("name"), item.get("modelKey"),
+                        }:
+                            matched = item.get("id")
+                            break
+                except Exception:
+                    matched = None
+                if matched and matched != target:
+                    lms.unload_model(matched)
+                    return True, f"Freed LM Studio model ({matched}).", 200
+                raise
+            return True, f"Freed LM Studio model ({target}).", 200
+        return False, f"Backend '{be or 'unknown'}' does not support freeing models from Live logs.", 409
+    except (
+        hearth_npu.HearthNpuError,
+        fastflowlm.FastFlowLMError,
+        lemonade.LemonadeError,
+        llamacpp.LlamaCppError,
+        q38rocm.Q38RocmError,
+        vllm.VLLMError,
+        kobold.KoboldError,
+        lms.LMStudioError,
+    ) as exc:
+        return False, str(exc), 502
+
+
 @app.post("/api/metrics/live/<int:request_id>/cancel")
 @admin_required
 def api_metrics_live_cancel(request_id):
-    if not live_requests.cancel(request_id, owner_id=session["user_id"]):
+    body = request.get_json(silent=True) or {}
+    free_model = bool(body.get("free_model"))
+    entry = live_requests.get_entry(request_id)
+    backend = (entry or {}).get("backend") or body.get("backend")
+    model_id = (entry or {}).get("model") or body.get("model")
+    cancelled = live_requests.cancel(request_id, owner_id=session["user_id"], allow_admin=True)
+    if cancelled:
+        _abort_backend_request(backend, model_id)
+    if free_model:
+        freed, message, status_code = _free_backend_model(backend, model_id)
+        if not freed:
+            prefix = "Request killed, but freeing model failed: " if cancelled else ""
+            return jsonify({
+                "ok": False,
+                "cancelled": cancelled,
+                "freed": False,
+                "error": f"{prefix}{message}",
+            }), status_code
+        return jsonify({
+            "ok": True,
+            "cancelled": cancelled,
+            "freed": True,
+            "message": message,
+        })
+    if not cancelled:
         return jsonify({"error": "This stream is no longer active or cannot be stopped from Hearth."}), 409
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "cancelled": True})
+
+
+@app.post("/api/metrics/live/<int:request_id>/free-model")
+@admin_required
+def api_metrics_live_free_model(request_id):
+    body = request.get_json(silent=True) or {}
+    entry = live_requests.get_entry(request_id)
+    backend = (entry or {}).get("backend") or body.get("backend")
+    model_id = (entry or {}).get("model") or body.get("model")
+    if not backend and not model_id:
+        return jsonify({"error": "Request not found."}), 404
+    cancelled = False
+    if entry and entry.get("status") == "streaming":
+        cancelled = live_requests.cancel(request_id, owner_id=session["user_id"], allow_admin=True)
+        if cancelled:
+            _abort_backend_request(backend, model_id)
+    freed, message, status_code = _free_backend_model(backend, model_id)
+    if not freed:
+        return jsonify({"ok": False, "cancelled": cancelled, "freed": False, "error": message}), status_code
+    return jsonify({"ok": True, "cancelled": cancelled, "freed": True, "message": message})
 
 
 @app.post("/api/metrics/requests/<int:request_id>/coding-review")
@@ -2649,13 +2831,23 @@ def api_internal_live_update():
         return forbidden
     body = request.get_json(force=True, silent=True) or {}
     req_id = body.get("id")
+    cancelled = False
     if req_id is not None:
         live_requests.update(
             req_id, delta_chars=body.get("delta_chars") or 0,
             delta_content=body.get("delta_content"), unowned_only=True,
             prompt_progress=body.get("prompt_progress"),
         )
-    return jsonify({"ok": True})
+        cancelled = live_requests.is_cancelled(req_id)
+    return jsonify({"ok": True, "cancelled": cancelled})
+
+
+@app.get("/api/internal/live/cancelled/<int:request_id>")
+def api_internal_live_cancelled(request_id):
+    forbidden = _require_localhost()
+    if forbidden:
+        return forbidden
+    return jsonify({"cancelled": live_requests.is_cancelled(request_id)})
 
 
 @app.post("/api/internal/live/finish")
@@ -6270,6 +6462,8 @@ def _read_caddy_info() -> dict | None:
             ports["llamacpp"] = caddy_port
         elif target_port in ("52630", "13310"):
             ports["hearth_npu"] = caddy_port
+        elif target_port == "8008":
+            ports["q38rocm"] = caddy_port
         elif target_port in ("52625", "52626"):
             # 52625 = FastFlowLM's own server directly; 52626 = flm_tool_shim.py, which Caddy's
             # :8447 block now proxies to instead (see its module docstring) so LAN clients like
@@ -6290,7 +6484,7 @@ def _read_caddy_info() -> dict | None:
 # module docstring.
 _CADDY_UPSTREAM = {
     "lmstudio": 1234, "lemonade": 13306, "vllm": 8000, "kobold": 5001, "fastflowlm": 52626,
-    "llamacpp": 5016, "hearth_npu": 52630,
+    "llamacpp": 5016, "hearth_npu": 52630, "q38rocm": 8008,
 }
 
 
@@ -6570,7 +6764,10 @@ def api_test_settings():
             (body.get("base_url") or "").strip() or hearth_npu.base_url(),
             body.get("api_key") or hearth_npu.api_key(),
         )
-    elif target in ("caddy_lmstudio", "caddy_lemonade", "caddy_vllm", "caddy_kobold", "caddy_fastflowlm", "caddy_llamacpp", "caddy_hearth_npu"):
+    elif target in (
+        "caddy_lmstudio", "caddy_lemonade", "caddy_vllm", "caddy_kobold",
+        "caddy_fastflowlm", "caddy_llamacpp", "caddy_hearth_npu", "caddy_q38rocm",
+    ):
         caddy = _read_caddy_info()
         if not caddy or not caddy.get("bearer_token"):
             return jsonify({"ok": False, "message": "Caddyfile not found/readable, or no bearer token in it."})
@@ -6582,7 +6779,7 @@ def api_test_settings():
         ok, message = _test_caddy(port, caddy["bearer_token"], path)
     elif target in (
         "tailscale_lmstudio", "tailscale_lemonade", "tailscale_vllm", "tailscale_kobold",
-        "tailscale_fastflowlm", "tailscale_llamacpp", "tailscale_hearth_npu",
+        "tailscale_fastflowlm", "tailscale_llamacpp", "tailscale_hearth_npu", "tailscale_q38rocm",
     ):
         ts_ip = _effective_tailscale_ip()
         if not ts_ip:

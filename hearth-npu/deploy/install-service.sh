@@ -39,5 +39,6 @@ PYTHON
 
 chmod 0644 /etc/systemd/system/hearth-npu.service
 systemctl daemon-reload
-systemctl enable --now hearth-npu.service
-echo "Installed and started hearth-npu.service from $npu_dir for user $target_user."
+systemctl enable hearth-npu.service
+systemctl restart hearth-npu.service
+echo "Installed and restarted hearth-npu.service from $npu_dir for user $target_user."

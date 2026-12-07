@@ -105,6 +105,7 @@ class Qwen4AutoregressiveEngine:
         self.prefer_cpp = prefer_cpp
 
         self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
         self._tokenizer: Qwen4Tokenizer | None = None
         self._config: dict[str, Any] = {}
         self._loaded_context_length: int | None = None
@@ -112,6 +113,7 @@ class Qwen4AutoregressiveEngine:
         # C++20 fast runner state
         self._cpp_ctx: ctypes.c_void_p | None = None
         self._cpp_logits_buf: np.ndarray | None = None
+        self._prefix_tokens: dict[int, list[int]] = {}
 
         # Python fallback state
         self._sf: Any = None
@@ -246,11 +248,24 @@ class Qwen4AutoregressiveEngine:
         self._ensure_tokenizer_and_config()
         return int(self._config.get("num_hidden_layers", 40))
 
+    def request_cancel(self) -> None:
+        """Signal any active generation or prefill on this runner to stop cleanly."""
+        self._cancel_event.set()
+        ctx = self._cpp_ctx
+        lib = self.npu._lib
+        if ctx is not None and lib is not None and hasattr(lib, "hearth_qwen4_set_cancel"):
+            try:
+                lib.hearth_qwen4_set_cancel(ctx, 1)
+            except Exception:
+                pass
+
     def close(self) -> None:
+        self.request_cancel()
         with self._lock:
             if self._cpp_ctx is not None and self.npu._lib is not None:
                 self.npu._lib.hearth_qwen4_close(self._cpp_ctx)
                 self._cpp_ctx = None
+            self._prefix_tokens.clear()
             if self._ple is not None:
                 self._ple.close()
                 self._ple = None
@@ -376,12 +391,20 @@ class Qwen4AutoregressiveEngine:
         top_k: int = 20,
         enable_thinking: bool = False,
         seed: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> Iterator[dict[str, Any]]:
         """Run prompt prefill + autoregressive decode on NPU2, yielding token events."""
         with self._lock:
+            self._cancel_event.clear()
             self._ensure_tokenizer_and_config()
             tok = self.tokenizer
-            prompt_ids = tok.format_chat(messages, enable_thinking=enable_thinking)
+            prompt_ids = tok.format_chat(
+                messages,
+                enable_thinking=enable_thinking,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
             if not prompt_ids:
                 prompt_ids = [tok.im_start_id]
 
@@ -397,54 +420,120 @@ class Qwen4AutoregressiveEngine:
                 )
             effective_max_tokens = min(max(1, int(max_tokens)), max(1, ctx_limit - len(prompt_ids)))
             backend_name = "cpp_32core_npu" if use_cpp else "python_npu"
-            if use_cpp:
-                assert self.npu._lib is not None and self._cpp_ctx is not None
-                self.npu._lib.hearth_qwen4_reset(self._cpp_ctx)
-                py_state = None
-            else:
-                py_state = Qwen4SessionState(num_layers=self.num_layers)
-
             rng = np.random.default_rng(seed)
             t_prefill0 = time.perf_counter()
             prefill_npu_ms = 0.0
             prefill_cpu_ms = 0.0
             logits: np.ndarray | None = None
+            cancelled = False
+            cached_tokens = 0
 
-            if use_cpp and hasattr(self.npu._lib, "hearth_qwen4_prefill_tokens") and len(prompt_ids) >= 8:
+            if use_cpp:
                 assert self.npu._lib is not None and self._cpp_ctx is not None and self._cpp_logits_buf is not None
-                ids_arr = np.ascontiguousarray(prompt_ids, dtype=np.int32)
-                pstats = _Qwen4StepStats()
-                err = ctypes.create_string_buffer(512)
-                rc = self.npu._lib.hearth_qwen4_prefill_tokens(
-                    self._cpp_ctx,
-                    ids_arr.ctypes.data,
-                    len(prompt_ids),
-                    0,
-                    self._cpp_logits_buf.ctypes.data,
-                    ctypes.byref(pstats),
-                    err,
-                    len(err),
-                )
-                if rc != 0:
-                    raise RuntimeError(err.value.decode("utf-8", errors="replace") or f"C++ prefill error rc={rc}")
-                logits = self._cpp_logits_buf
-                prefill_npu_ms = float(pstats.npu_kernel_ms)
-                prefill_cpu_ms = float(pstats.cpu_ops_ms)
+                lib = self.npu._lib
+                if hasattr(lib, "hearth_qwen4_set_cancel"):
+                    lib.hearth_qwen4_set_cancel(self._cpp_ctx, 0)
+                has_prefix_api = hasattr(lib, "hearth_qwen4_save_prefix") and hasattr(lib, "hearth_qwen4_restore_prefix")
+                start_pos = 0
+                if has_prefix_api and len(prompt_ids) > 1:
+                    best_slot = None
+                    best_len = 0
+                    for slot, cached_ids in self._prefix_tokens.items():
+                        clen = len(cached_ids)
+                        if 0 < clen < len(prompt_ids) and clen > best_len and prompt_ids[:clen] == cached_ids:
+                            best_slot = slot
+                            best_len = clen
+                    if best_slot is not None:
+                        restored = lib.hearth_qwen4_restore_prefix(self._cpp_ctx, int(best_slot))
+                        if restored == best_len:
+                            start_pos = best_len
+                            cached_tokens = best_len
+                if start_pos == 0:
+                    lib.hearth_qwen4_reset(self._cpp_ctx)
+                py_state = None
+
+                # Locate the static system+tools prefix boundary (just before the first user turn)
+                # so even a brand-new OpenCode Build session hits Slot 0 (~6.8K tokens cached).
+                sys_end = 0
+                if has_prefix_api and tok.im_start_id is not None and len(prompt_ids) >= 256:
+                    user_marker = [tok.im_start_id, *tok.encode("user\n", allow_special=False)]
+                    mlen = len(user_marker)
+                    for i in range(256, len(prompt_ids) - mlen):
+                        if prompt_ids[i : i + mlen] == user_marker:
+                            sys_end = i
+                            break
+
+                def _prefill_cpp_segment(seg_ids: list[int], seg_start: int, *, compute_logits: bool) -> bool:
+                    nonlocal logits, prefill_npu_ms, prefill_cpu_ms, cancelled
+                    if not seg_ids or cancelled:
+                        return not cancelled
+                    if hasattr(lib, "hearth_qwen4_prefill_tokens") and len(seg_ids) >= 4:
+                        ids_arr = np.ascontiguousarray(seg_ids, dtype=np.int32)
+                        pstats = _Qwen4StepStats()
+                        err = ctypes.create_string_buffer(512)
+                        logits_ptr = self._cpp_logits_buf.ctypes.data if compute_logits else 0
+                        rc = lib.hearth_qwen4_prefill_tokens(
+                            self._cpp_ctx,
+                            ids_arr.ctypes.data,
+                            len(seg_ids),
+                            int(seg_start),
+                            logits_ptr,
+                            ctypes.byref(pstats),
+                            err,
+                            len(err),
+                        )
+                        if rc == 2 or self._cancel_event.is_set():
+                            cancelled = True
+                            return False
+                        if rc != 0:
+                            raise RuntimeError(err.value.decode("utf-8", errors="replace") or f"C++ prefill error rc={rc}")
+                        if compute_logits:
+                            logits = self._cpp_logits_buf
+                        prefill_npu_ms += float(pstats.npu_kernel_ms)
+                        prefill_cpu_ms += float(pstats.cpu_ops_ms)
+                        return True
+                    for i, tid in enumerate(seg_ids):
+                        if self._cancel_event.is_set():
+                            cancelled = True
+                            return False
+                        is_last = compute_logits and (i == len(seg_ids) - 1)
+                        out_l, st = self._forward_token_cpp(tid, seg_start + i, compute_logits=is_last)
+                        if is_last:
+                            logits = out_l
+                        prefill_npu_ms += float(st["npu_kernel_ms"])
+                        prefill_cpu_ms += float(st["cpu_ops_ms"])
+                    return True
+
+                if has_prefix_api and len(prompt_ids) > 1:
+                    if 256 <= sys_end < len(prompt_ids) - 1 and start_pos < sys_end:
+                        if _prefill_cpp_segment(prompt_ids[start_pos:sys_end], start_pos, compute_logits=False):
+                            if lib.hearth_qwen4_save_prefix(self._cpp_ctx, 0) == sys_end:
+                                self._prefix_tokens[0] = list(prompt_ids[:sys_end])
+                            start_pos = sys_end
+                    if not cancelled and start_pos < len(prompt_ids) - 1:
+                        if _prefill_cpp_segment(prompt_ids[start_pos : len(prompt_ids) - 1], start_pos, compute_logits=False):
+                            if lib.hearth_qwen4_save_prefix(self._cpp_ctx, 1) == len(prompt_ids) - 1:
+                                self._prefix_tokens[1] = list(prompt_ids[:-1])
+                            start_pos = len(prompt_ids) - 1
+                    if not cancelled:
+                        _prefill_cpp_segment([prompt_ids[-1]], len(prompt_ids) - 1, compute_logits=True)
+                else:
+                    _prefill_cpp_segment(prompt_ids[start_pos:], start_pos, compute_logits=True)
             else:
+                py_state = Qwen4SessionState(num_layers=self.num_layers)
                 for idx, tid in enumerate(prompt_ids):
+                    if self._cancel_event.is_set():
+                        cancelled = True
+                        break
                     is_last = idx == (len(prompt_ids) - 1)
-                    if use_cpp:
-                        logits, st = self._forward_token_cpp(tid, idx, compute_logits=is_last)
-                    else:
-                        assert py_state is not None
-                        logits, st = self._forward_token_python(tid, idx, py_state, compute_logits=is_last)
+                    logits, st = self._forward_token_python(tid, idx, py_state, compute_logits=is_last)
                     prefill_npu_ms += float(st["npu_kernel_ms"])
                     prefill_cpu_ms += float(st["cpu_ops_ms"])
             prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
 
             generated_ids: list[int] = []
             prev_text = ""
-            finish_reason = "length"
+            finish_reason = "cancelled" if cancelled else "length"
             t_decode0 = time.perf_counter()
             decode_npu_ms = 0.0
             decode_cpu_ms = 0.0
@@ -452,42 +541,53 @@ class Qwen4AutoregressiveEngine:
             total_evicts = 0
             pos = len(prompt_ids)
 
-            for step in range(effective_max_tokens):
-                assert logits is not None
-                next_id = sample_next_token(
-                    logits,
-                    temperature=temperature,
-                    top_k=top_k,
-                    top_p=top_p,
-                    rng=rng,
-                )
-                if next_id in tok.stop_token_ids:
-                    finish_reason = "stop"
-                    break
-                generated_ids.append(next_id)
-                full_text = tok.decode(generated_ids, skip_special=True)
-                delta = full_text[len(prev_text):]
-                prev_text = full_text
+            if not cancelled:
+                for step in range(effective_max_tokens):
+                    if self._cancel_event.is_set():
+                        finish_reason = "cancelled"
+                        break
+                    assert logits is not None
+                    next_id = sample_next_token(
+                        logits,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        rng=rng,
+                    )
+                    if next_id in tok.stop_token_ids:
+                        finish_reason = "stop"
+                        break
+                    generated_ids.append(next_id)
+                    full_text = tok.decode(
+                        generated_ids,
+                        skip_special=True,
+                        keep_special=frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>"}),
+                    )
+                    delta = full_text[len(prev_text):]
+                    prev_text = full_text
 
-                yield {
-                    "type": "token",
-                    "step": step,
-                    "token_id": next_id,
-                    "text": delta,
-                }
+                    yield {
+                        "type": "token",
+                        "step": step,
+                        "token_id": next_id,
+                        "text": delta,
+                    }
 
-                if step + 1 >= effective_max_tokens:
-                    break
-                if use_cpp:
-                    logits, st = self._forward_token_cpp(next_id, pos, compute_logits=True)
-                else:
-                    assert py_state is not None
-                    logits, st = self._forward_token_python(next_id, pos, py_state, compute_logits=True)
-                decode_npu_ms += float(st["npu_kernel_ms"])
-                decode_cpu_ms += float(st["cpu_ops_ms"])
-                decode_lm_ms += float(st["lm_head_ms"])
-                total_evicts += int(st.get("npu_evicts", 0))
-                pos += 1
+                    if self._cancel_event.is_set():
+                        finish_reason = "cancelled"
+                        break
+                    if step + 1 >= effective_max_tokens:
+                        break
+                    if use_cpp:
+                        logits, st = self._forward_token_cpp(next_id, pos, compute_logits=True)
+                    else:
+                        assert py_state is not None
+                        logits, st = self._forward_token_python(next_id, pos, py_state, compute_logits=True)
+                    decode_npu_ms += float(st["npu_kernel_ms"])
+                    decode_cpu_ms += float(st["cpu_ops_ms"])
+                    decode_lm_ms += float(st["lm_head_ms"])
+                    total_evicts += int(st.get("npu_evicts", 0))
+                    pos += 1
 
             decode_ms = (time.perf_counter() - t_decode0) * 1000.0
             gen_count = len(generated_ids)
@@ -500,11 +600,14 @@ class Qwen4AutoregressiveEngine:
                     "prompt_tokens": len(prompt_ids),
                     "completion_tokens": gen_count,
                     "total_tokens": len(prompt_ids) + gen_count,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
                 },
                 "timings": {
                     "backend": backend_name,
                     "prefill_ms": round(prefill_ms, 2),
-                    "prefill_tok_per_s": round(len(prompt_ids) / max(prefill_ms / 1000.0, 1e-6), 3),
+                    "prefill_cached_tokens": cached_tokens,
+                    "prefill_eval_tokens": max(0, len(prompt_ids) - cached_tokens),
+                    "prefill_tok_per_s": round(max(1, len(prompt_ids) - cached_tokens) / max(prefill_ms / 1000.0, 1e-6), 3),
                     "prefill_npu_kernel_ms": round(prefill_npu_ms, 2),
                     "prefill_cpu_ops_ms": round(prefill_cpu_ms, 2),
                     "decode_ms": round(decode_ms, 2),

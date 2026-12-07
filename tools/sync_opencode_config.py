@@ -43,7 +43,9 @@ def _strip_jsonc(text: str) -> dict:
 
 
 def _add_desktop_q38_provider(config: dict) -> None:
-    """Expose the loopback-only q38rocm model to OpenCode on this desktop."""
+    """Expose q38rocm on loopback only when Caddy (:8451) has not already routed it over Tailscale/LAN."""
+    if 'q38rocm' in (config.get('provider') or {}):
+        return
     if not q38rocm_client._MODEL_PATH.is_file():
         return
     model = q38rocm_client._MODEL_NAME
@@ -53,6 +55,11 @@ def _add_desktop_q38_provider(config: dict) -> None:
         'options': {
             'baseURL': q38rocm_client.base_url().rstrip('/') + '/v1',
             'apiKey': q38rocm_client.api_key() or 'q38rocm-local',
+            'headers': {'X-Hearth-Client': 'opencode'},
+            'timeout': {
+                'headers': help_data._LOCAL_HEADER_TIMEOUT_MS,
+                'chunk': help_data._LOCAL_HEADER_TIMEOUT_MS,
+            },
         },
         'models': {
             model: {
@@ -149,7 +156,14 @@ def _merge_encoded(existing: dict, generated: dict) -> dict:
             providers[be] = _to_encoded(pdata)
             continue
         target = dict(target)
-        if not target.get('name') and pdata.get('name'):
+        if not target.get('package'):
+            target['package'] = 'aisdk:' + pdata.get('npm', '@ai-sdk/openai-compatible')
+        old_name = target.get('name') or ''
+        if pdata.get('name') and (
+            not old_name
+            or old_name.endswith(' via Caddy)')
+            or old_name == 'q38rocm (this desktop)'
+        ):
             target['name'] = pdata['name']
         settings = dict(target.get('settings') or {})
         for key in ('baseURL', 'apiKey'):

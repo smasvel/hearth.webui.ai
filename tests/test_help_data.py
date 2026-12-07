@@ -259,15 +259,23 @@ class ResolvedModelContextTests(unittest.TestCase):
 
 class LocalHeaderTimeoutTests(unittest.TestCase):
     @patch.object(help_data.settings_store, "get", return_value=None)
-    def test_local_backends_get_a_cold_load_header_budget(self, _get):
+    def test_local_backends_get_a_cold_load_header_and_chunk_budget(self, _get):
         cfg = json.loads(help_data.build_opencode_config(
-            "203.0.113.10", "{from_test_user}", help_data._DEFAULT_PORTS,
+            "100.64.0.10", "{from_test_user}", help_data._DEFAULT_PORTS,
             {"lmstudio": ["a"], "lemonade": ["b"], "vllm": ["c"],
-             "kobold": ["d"], "fastflowlm": []}, {}))
-        for be in ("lmstudio", "lemonade", "vllm", "kobold"):
+             "kobold": ["d"], "fastflowlm": [], "llamacpp": ["e"],
+             "hearth_npu": ["f"], "q38rocm": ["q38rocm/Qwen3.8-27B-Q3_K_M"]},
+            {}, network_label="Tailscale"))
+        expected_timeout = {
+            "headers": help_data._LOCAL_HEADER_TIMEOUT_MS,
+            "chunk": help_data._LOCAL_HEADER_TIMEOUT_MS,
+        }
+        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu", "q38rocm"):
             with self.subTest(backend=be):
-                self.assertEqual(cfg["provider"][be]["options"]["timeout"],
-                                 {"headers": help_data._LOCAL_HEADER_TIMEOUT_MS})
+                self.assertEqual(cfg["provider"][be]["options"]["timeout"], expected_timeout)
+                self.assertTrue(cfg["provider"][be]["options"]["baseURL"].startswith("https://100.64.0.10:"))
+        self.assertIn("Qwen3.8-27B-Q3_K_M", cfg["provider"]["q38rocm"]["models"])
+        self.assertEqual(cfg["provider"]["q38rocm"]["options"]["baseURL"], "https://100.64.0.10:8451/v1")
 
     @patch.object(help_data.settings_store, "get", return_value=None)
     @patch.object(help_data.zen, "list_models",

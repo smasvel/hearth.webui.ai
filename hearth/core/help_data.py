@@ -33,6 +33,7 @@ from hearth.backends import kobold_client as kobold
 from hearth.backends import fastflowlm_client as fastflowlm
 from hearth.backends import hearth_npu_client as hearth_npu
 from hearth.backends import llamacpp_client as llamacpp
+from hearth.backends import q38rocm_client as q38rocm
 from hearth.backends import opencode_client as zen
 from hearth.storage import settings_store
 from hearth.storage import model_metadata_store
@@ -45,7 +46,7 @@ CADDY_ADMIN = "http://localhost:2019"
 CERT_FILENAME = "hearth-ca.crt"
 
 # Sensible fallbacks if a source is briefly unreachable, so the help still renders.
-_DEFAULT_PORTS = {"lmstudio": 8443, "lemonade": 8444, "vllm": 8445, "kobold": 8446, "fastflowlm": 8447, "llamacpp": 8448, "hearth_npu": 8450}
+_DEFAULT_PORTS = {"lmstudio": 8443, "lemonade": 8444, "vllm": 8445, "kobold": 8446, "fastflowlm": 8447, "llamacpp": 8448, "hearth_npu": 8450, "q38rocm": 8451}
 _UPSTREAM_BACKEND = {
     "1234": "lmstudio",
     "13307": "lmstudio",
@@ -60,18 +61,19 @@ _UPSTREAM_BACKEND = {
     # either upstream port means "this Caddy block is the fastflowlm one."
     "52625": "fastflowlm", "52626": "fastflowlm",
     "52630": "hearth_npu", "13310": "hearth_npu",
+    "8008": "q38rocm",
 }
-_LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", "kobold": "KoboldCPP", "fastflowlm": "FastFlowLM", "llamacpp": "llama.cpp", "hearth_npu": "Hearth-NPU"}
+_LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", "kobold": "KoboldCPP", "fastflowlm": "FastFlowLM", "llamacpp": "llama.cpp", "hearth_npu": "Hearth-NPU", "q38rocm": "Q38-ROCm"}
 # FastFlowLM matches flm.service and stays below the NPU kernel limit, including
 # runtime padding. Lemonade uses its own context configuration.
 _CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192, "llamacpp": 16384, "hearth_npu": 32768}
-_OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096, "llamacpp": 4096, "hearth_npu": 4096}
+_OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096, "llamacpp": 4096, "hearth_npu": 8192, "q38rocm": 8192}
 # OpenCode waits 5 minutes for response headers by default. A cold local load (evict +
 # load of a large model) can outlast that, surfacing as "Timed out waiting for response
 # headers" while the backend is still working. Match the shim's own 900s upstream budget
 # so a slow-but-progressing load is not cut off. Remote Console traffic keeps the default.
 _LOCAL_HEADER_TIMEOUT_MS = 900000
-_BACKENDS = ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu")
+_BACKENDS = ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu", "q38rocm")
 _NON_CHAT = ("embedding", "embeddings", "transcription", "tts", "image", "video")
 
 def compaction_for_window(window: int) -> dict:
@@ -468,7 +470,7 @@ def _all_models() -> list[dict]:
     # Broad excepts on purpose: this feeds a page render, so a backend being down (or a
     # client raising something unexpected) must degrade to "that backend's models are
     # absent", never a 500 on the whole page.
-    for client, name in ((lms, "lmstudio"), (lemonade, "lemonade"), (vllm, "vllm"), (kobold, "kobold"), (fastflowlm, "fastflowlm"), (hearth_npu, "hearth_npu"), (llamacpp, "llamacpp"), (zen, "opencode")):
+    for client, name in ((lms, "lmstudio"), (lemonade, "lemonade"), (vllm, "vllm"), (kobold, "kobold"), (fastflowlm, "fastflowlm"), (hearth_npu, "hearth_npu"), (llamacpp, "llamacpp"), (q38rocm, "q38rocm"), (zen, "opencode")):
         try:
             for m in client.list_models():
 
@@ -585,11 +587,16 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
     if not context_settings["advertise_loaded"]:
         ctx_by_model = {}
     provider = {}
-    for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu"):
+    opencode_backends = ["lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu"]
+    if chat_by_be.get("q38rocm") and "q38rocm" in ports:
+        opencode_backends.append("q38rocm")
+    for be in opencode_backends:
         models = {}
         seen_ids: set[str] = set()
         for raw_mid in chat_by_be.get(be, []):
             mid = _single_model_id(raw_mid)
+            if be == "q38rocm":
+                mid = mid.removeprefix("q38rocm/")
             if not mid or mid in seen_ids:
                 continue
             seen_ids.add(mid)
@@ -600,17 +607,17 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
                 "name": _opencode_model_display_name(be, mid, network_label),
                 "limit": {"context": ctx, "output": _advertised_output(be, ctx, mid)},
             }
-            if be == "kobold":
+            if be in ("kobold", "hearth_npu"):
                 # OpenCode can inherit a stale/negative tool capability from its
-                # model catalog. KoboldCPP's OpenAI endpoint supports tool calls,
-                # and Hearth's compatibility bridge handles its known quirks.
+                # model catalog (or omit tools for custom local model IDs). Both
+                # KoboldCPP and Hearth-NPU support OpenAI tool calls natively.
                 models[mid]["capabilities"] = {"tools": True}
         options = {
             "baseURL": f"https://{ip}:{ports[be]}/v1", "apiKey": token,
             "headers": {"X-Hearth-Client": "opencode"},
             # Read by OpenCode's request timeout layer (legacy provider format); the
-            # desktop sync maps it to settings.headerTimeout in the encoded format.
-            "timeout": {"headers": _LOCAL_HEADER_TIMEOUT_MS},
+            # desktop sync maps headers/chunk to settings.headerTimeout/chunkTimeout.
+            "timeout": {"headers": _LOCAL_HEADER_TIMEOUT_MS, "chunk": _LOCAL_HEADER_TIMEOUT_MS},
         }
         if be == "lemonade":
             # Admin-controlled via Settings ("lemonade_enable_thinking", default on) rather
@@ -785,6 +792,8 @@ def _build_uncached(app_port: int = 5443) -> dict:
     vscode_token = caddy["tokens"].get("vscode") or fallback
     lan_token = caddy["tokens"].get("lan") or fallback
     ports = {**_DEFAULT_PORTS, **caddy["ports"]}
+    if "q38rocm" not in caddy["ports"]:
+        ports.pop("q38rocm", None)
     cert = ca_certificate()
 
     models = _all_models()
@@ -792,7 +801,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
         be: [m["id"] for m in models
              if m.get("backend") == be and m.get("type") not in _NON_CHAT
              and m.get("loadable") is not False]
-        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu")
+        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu", "q38rocm")
     }
     # Which chat models are already loaded, per backend — used to default a LAN tool to a
     # warm model so its first request doesn't pay the cold-load (evict+load) cost.
@@ -800,7 +809,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
         be: [m["id"] for m in models
              if m.get("backend") == be and m.get("type") not in _NON_CHAT
              and m.get("loadable") is not False and m.get("state") == "loaded"]
-        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu")
+        for be in ("lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu", "q38rocm")
     }
     ctx_by_model = {}
     for m in models:
@@ -896,6 +905,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
                                              ctx_by_model=ctx_by_model),
         "opencode_config": build_opencode_config(
             ts_ip or ip, opencode_token, ports, chat_by_be, loaded_by_be, default_override,
+            network_label="Tailscale" if ts_ip else "LAN",
             ctx_by_model=ctx_by_model,
         ),
     }
