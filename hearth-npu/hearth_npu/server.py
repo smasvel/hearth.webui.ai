@@ -333,12 +333,16 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
             }), 400
 
         max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 4096)
-        temperature = float(body.get("temperature", 0.0))
+        enable_thinking = bool(body.get("enable_thinking", False))
+        raw_temp = body.get("temperature")
+        temperature = float(raw_temp) if raw_temp is not None else (0.6 if enable_thinking else 0.0)
         top_p = float(body.get("top_p", 0.95))
         top_k = int(body.get("top_k", 20))
+        repetition_penalty = float(body.get("repetition_penalty", 1.05))
+        frequency_penalty = float(body.get("frequency_penalty", 0.0))
+        presence_penalty = float(body.get("presence_penalty", 0.0))
         seed = body.get("seed")
         seed_int = int(seed) if seed is not None else None
-        enable_thinking = bool(body.get("enable_thinking", False))
         tools = body.get("tools") if isinstance(body.get("tools"), list) else None
         tool_choice = body.get("tool_choice")
         active_tools = tools if (tools and tool_choice != "none") else None
@@ -401,6 +405,9 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                         temperature=temperature,
                         top_p=top_p,
                         top_k=top_k,
+                        repetition_penalty=repetition_penalty,
+                        frequency_penalty=frequency_penalty,
+                        presence_penalty=presence_penalty,
                         enable_thinking=enable_thinking,
                         seed=seed_int,
                         tools=active_tools,
@@ -455,6 +462,9 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                repetition_penalty=repetition_penalty,
+                frequency_penalty=frequency_penalty,
+                presence_penalty=presence_penalty,
                 enable_thinking=enable_thinking,
                 seed=seed_int,
                 tools=active_tools,

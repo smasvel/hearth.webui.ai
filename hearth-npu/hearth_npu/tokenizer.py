@@ -328,8 +328,6 @@ class Qwen4Tokenizer:
                 ids.append(self.encoder["<think>"])
                 if not enable_thinking:
                     ids.append(self.encoder["</think>"])
-                else:
-                    ids.extend(self.encode("\n", allow_special=False))
             return ids
 
         if "<|start_header_id|>" in self.encoder and "<|eot_id|>" in self.encoder:

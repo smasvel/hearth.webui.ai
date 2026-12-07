@@ -755,6 +755,9 @@ class GenericNpuEngine:
         temperature: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 20,
+        repetition_penalty: float = 1.05,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
         enable_thinking: bool = False,
         seed: int | None = None,
         tools: list[dict[str, Any]] | None = None,
@@ -985,7 +988,17 @@ class GenericNpuEngine:
                         finish_reason = "cancelled"
                         break
                     assert logits is not None
-                    next_id = sample_next_token(logits, temperature=temperature, top_k=top_k, top_p=top_p, rng=rng)
+                    next_id = sample_next_token(
+                        logits,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        repetition_penalty=repetition_penalty,
+                        frequency_penalty=frequency_penalty,
+                        presence_penalty=presence_penalty,
+                        recent_tokens=generated_ids,
+                        rng=rng,
+                    )
                     if next_id in tok.stop_token_ids:
                         finish_reason = "stop"
                         break

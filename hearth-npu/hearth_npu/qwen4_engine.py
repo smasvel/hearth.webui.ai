@@ -301,9 +301,30 @@ def sample_next_token(
     temperature: float = 0.0,
     top_k: int = 20,
     top_p: float = 0.95,
+    repetition_penalty: float = 1.0,
+    frequency_penalty: float = 0.0,
+    presence_penalty: float = 0.0,
+    recent_tokens: list[int] | None = None,
     rng: np.random.Generator | None = None,
 ) -> int:
-    lf = logits.astype(np.float32)
+    lf = logits.astype(np.float32, copy=True)
+    if recent_tokens and (repetition_penalty > 1.0 or frequency_penalty != 0.0 or presence_penalty != 0.0):
+        window = recent_tokens[-128:]
+        counts: dict[int, int] = {}
+        vocab_n = lf.shape[0]
+        for tid in window:
+            if 0 <= tid < vocab_n:
+                counts[tid] = counts.get(tid, 0) + 1
+        if repetition_penalty > 1.0:
+            rp = float(repetition_penalty)
+            for tid in counts:
+                v = lf[tid]
+                lf[tid] = (v / rp) if v > 0.0 else (v * rp)
+        if frequency_penalty != 0.0 or presence_penalty != 0.0:
+            fp = float(frequency_penalty)
+            pp = float(presence_penalty)
+            for tid, cnt in counts.items():
+                lf[tid] -= fp * cnt + pp
     if temperature <= 1e-5:
         return int(np.argmax(lf))
     scaled = lf / float(temperature)
@@ -724,6 +745,9 @@ class Qwen4AutoregressiveEngine:
         temperature: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 20,
+        repetition_penalty: float = 1.05,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
         enable_thinking: bool = False,
         seed: int | None = None,
         tools: list[dict[str, Any]] | None = None,
@@ -1021,6 +1045,10 @@ class Qwen4AutoregressiveEngine:
                         temperature=temperature,
                         top_k=top_k,
                         top_p=top_p,
+                        repetition_penalty=repetition_penalty,
+                        frequency_penalty=frequency_penalty,
+                        presence_penalty=presence_penalty,
+                        recent_tokens=generated_ids,
                         rng=rng,
                     )
                     if next_id in tok.stop_token_ids:
