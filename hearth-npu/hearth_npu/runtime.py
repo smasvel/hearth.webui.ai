@@ -270,6 +270,20 @@ class NpuGemmEngine:
                 lib.hearth_qwen4_prefill_tokens.restype = ctypes.c_int
             lib.hearth_qwen4_close.argtypes = [ctypes.c_void_p]
             lib.hearth_qwen4_close.restype = None
+        if hasattr(lib, "hearth_q8nx_gemm_f32"):
+            lib.hearth_q8nx_gemm_f32.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int,
+            ]
+            lib.hearth_q8nx_gemm_f32.restype = ctypes.c_int
+        if hasattr(lib, "hearth_deltanet_batch_f32"):
+            lib.hearth_deltanet_batch_f32.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.hearth_deltanet_batch_f32.restype = ctypes.c_int
         self._lib = lib
 
     def _slot_specs(self) -> dict[str, tuple[Path, Path, int, int, int, int]]:

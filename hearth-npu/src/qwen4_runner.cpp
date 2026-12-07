@@ -516,9 +516,9 @@ inline void q8nx_rb_eval_cpu(const uint8_t *raw, int r, int kc, const float *x, 
 // Fast Zen 5 AVX-512 VNNI OpenMP CPU matvec directly over unmodified FLM Q8NX `(rb, kc, 8704)` blocks.
 void q8nx_matvec_cpu(const uint8_t *raw, int rb, int kc, const float *x, float *y_out) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__)
-    if (kc <= 16) {
-        alignas(64) int16_t xq[4096];
-        alignas(64) float xs[128];
+    if (kc <= 64) {
+        alignas(64) int16_t xq[16384];
+        alignas(64) float xs[512];
         quantize_x_i16_sum(x, kc, xq, xs, nullptr);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(12)
@@ -588,14 +588,97 @@ inline void q8nx_gemm_rb_cpu(const uint8_t *raw, int r, int kc, const float *X_f
 #endif
 }
 
+// Batched AVX-512 VNNI (`vpdpwssd`) row-block Q8NX evaluator (6 tokens per weight pass!).
+inline void q8nx_gemm_rb_vnni(const uint8_t *raw, int r, int kc,
+                              const int16_t *XQ_flat, int xq_stride,
+                              const float *XS_flat, int xs_stride,
+                              int M, float *Y_flat, int out_dim) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const __m512i perm_lo_sc = _mm512_set_epi32(27,26,25,24, 19,18,17,16, 11,10,9,8, 3,2,1,0);
+    const __m512i perm_hi_sc = _mm512_set_epi32(31,30,29,28, 23,22,21,20, 15,14,13,12, 7,6,5,4);
+    const __m512i out_perm0 = _mm512_set_epi32(23,22,21,20, 7,6,5,4, 19,18,17,16, 3,2,1,0);
+    const __m512i out_perm1 = _mm512_set_epi32(31,30,29,28, 15,14,13,12, 27,26,25,24, 11,10,9,8);
+
+    for (int m0 = 0; m0 < M; m0 += 6) {
+        const int cnt = std::min(6, M - m0);
+        __m512 acc_lo[6], acc_hi[6];
+        for (int j = 0; j < cnt; ++j) { acc_lo[j] = _mm512_setzero_ps(); acc_hi[j] = _mm512_setzero_ps(); }
+        for (int k = 0; k < kc; ++k) {
+            const uint8_t *blk = raw + static_cast<size_t>(r * kc + k) * kQ8nxChunkBytes;
+            if (k + 1 < kc) _mm_prefetch(reinterpret_cast<const char *>(blk + kQ8nxChunkBytes), _MM_HINT_T0);
+            const auto *scales = reinterpret_cast<const uint16_t *>(blk);
+            const auto *quants = reinterpret_cast<const int8_t *>(blk + 512);
+            for (int g = 0; g < 8; ++g) {
+                const int gidx = k * 8 + g;
+                const int8_t *qbase = quants + g * 32 * 32;
+                __m512i a0[6], a1[6];
+                for (int j = 0; j < cnt; ++j) { a0[j] = _mm512_setzero_si512(); a1[j] = _mm512_setzero_si512(); }
+                for (int c = 0; c < 32; c += 2) {
+                    const __m512i w0 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(qbase + (c + 0) * 32)));
+                    const __m512i w1 = _mm512_cvtepi8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(qbase + (c + 1) * 32)));
+                    const __m512i wlo = _mm512_unpacklo_epi16(w0, w1);
+                    const __m512i whi = _mm512_unpackhi_epi16(w0, w1);
+                    for (int j = 0; j < cnt; ++j) {
+                        const int16_t *xg = XQ_flat + static_cast<size_t>(m0 + j) * xq_stride + gidx * 32 + c;
+                        const uint32_t x01 = static_cast<uint16_t>(xg[0]) | (static_cast<uint32_t>(static_cast<uint16_t>(xg[1])) << 16);
+                        const __m512i vx01 = _mm512_set1_epi32(static_cast<int>(x01));
+                        a0[j] = _mm512_dpwssd_epi32(a0[j], wlo, vx01);
+                        a1[j] = _mm512_dpwssd_epi32(a1[j], whi, vx01);
+                    }
+                }
+                const uint16_t *sg = scales + g * 32;
+                const __m512 s0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(sg))), 16));
+                const __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(sg + 16))), 16));
+                const __m512 s_lo = _mm512_permutex2var_ps(s0, perm_lo_sc, s1);
+                const __m512 s_hi = _mm512_permutex2var_ps(s0, perm_hi_sc, s1);
+                for (int j = 0; j < cnt; ++j) {
+                    const __m512 vxs = _mm512_set1_ps(XS_flat[static_cast<size_t>(m0 + j) * xs_stride + gidx]);
+                    acc_lo[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0[j]), _mm512_mul_ps(s_lo, vxs), acc_lo[j]);
+                    acc_hi[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a1[j]), _mm512_mul_ps(s_hi, vxs), acc_hi[j]);
+                }
+            }
+        }
+        for (int j = 0; j < cnt; ++j) {
+            float *dst = Y_flat + static_cast<size_t>(m0 + j) * out_dim + r * 32;
+            _mm512_storeu_ps(dst,      _mm512_permutex2var_ps(acc_lo[j], out_perm0, acc_hi[j]));
+            _mm512_storeu_ps(dst + 16, _mm512_permutex2var_ps(acc_lo[j], out_perm1, acc_hi[j]));
+        }
+    }
+#else
+    (void)raw; (void)r; (void)kc; (void)XQ_flat; (void)xq_stride; (void)XS_flat; (void)xs_stride;
+    (void)M; (void)Y_flat; (void)out_dim;
+#endif
+}
+
 void q8nx_gemm_cpu_batch(const uint8_t *raw, int rb, int kc, const float *X_flat, int in_dim,
                          int M, float *Y_flat, int out_dim) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const int xs_stride = kc * 8;
+    std::vector<int16_t> XQ(static_cast<size_t>(M) * in_dim);
+    std::vector<float> XS(static_cast<size_t>(M) * xs_stride);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (M >= 8)
+#endif
+    for (int m = 0; m < M; ++m) {
+        quantize_x_i16_sum(X_flat + static_cast<size_t>(m) * in_dim, kc,
+                           XQ.data() + static_cast<size_t>(m) * in_dim,
+                           XS.data() + static_cast<size_t>(m) * xs_stride,
+                           nullptr);
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
+    for (int r = 0; r < rb; ++r) {
+        q8nx_gemm_rb_vnni(raw, r, kc, XQ.data(), in_dim, XS.data(), xs_stride, M, Y_flat, out_dim);
+    }
+#else
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) num_threads(12)
 #endif
     for (int r = 0; r < rb; ++r) {
         q8nx_gemm_rb_cpu(raw, r, kc, X_flat, in_dim, M, Y_flat, out_dim);
     }
+#endif
 }
 
 // Zero-stack-deinterleave Zen 5 AVX-512 FLM Q4_K row-block evaluator (1 token).
@@ -1036,57 +1119,161 @@ inline void deltanet_update_head_128(float *S,
 #endif
 }
 
-// Milestone 7: Expert-grouped batched MoE FFN across M <= 16 prefill tokens!
+// Batched AVX-512 VNNI (`vpdpwssd`) multi-token Q4_K evaluator (6 tokens per weight pass!).
+inline void q4k_eval_rb_multi_vnni(const uint8_t *w_base, int r, int kc,
+                                   const int16_t *const *xq_ptrs,
+                                   const float *const *xs_ptrs,
+                                   const float *const *xsum_ptrs,
+                                   int count, float *dst32_flat) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m512i mask_ff = _mm512_set1_epi32(0xFF);
+    const __m512i mask_hi16 = _mm512_set1_epi32(static_cast<int>(0xFFFF0000u));
+    const __m512i perm_sc_a = _mm512_set_epi32(27,26,25,24, 19,18,17,16, 11,10,9,8, 3,2,1,0);
+    const __m512i perm_sc_b = _mm512_set_epi32(31,30,29,28, 23,22,21,20, 15,14,13,12, 7,6,5,4);
+    const __m512i p_ev = _mm512_set_epi32(23,22,21,20, 7,6,5,4, 19,18,17,16, 3,2,1,0);
+    const __m512i p_od = _mm512_set_epi32(31,30,29,28, 15,14,13,12, 27,26,25,24, 11,10,9,8);
+
+    for (int t0 = 0; t0 < count; t0 += 6) {
+        const int cnt = std::min(6, count - t0);
+        __m512 acc_a[6], acc_b[6];
+        for (int j = 0; j < cnt; ++j) { acc_a[j] = _mm512_setzero_ps(); acc_b[j] = _mm512_setzero_ps(); }
+        for (int k = 0; k < kc; ++k) {
+            const uint8_t *blk = w_base + static_cast<size_t>(r * kc + k) * kQ4kChunkBytes;
+            if (k + 1 < kc) _mm_prefetch(reinterpret_cast<const char *>(blk + kQ4kChunkBytes), _MM_HINT_T0);
+            const uint8_t *scales = blk, *mins = blk + 256, *qs = blk + 512;
+            const __m512i S_all = _mm512_loadu_si512(blk + 4608);
+            const __m512i M_all = _mm512_loadu_si512(blk + 4672);
+            const __m512 vSe = _mm512_castsi512_ps(_mm512_slli_epi32(S_all, 16));
+            const __m512 vSo = _mm512_castsi512_ps(_mm512_and_epi32(S_all, mask_hi16));
+            const __m512 vMe = _mm512_castsi512_ps(_mm512_slli_epi32(M_all, 16));
+            const __m512 vMo = _mm512_castsi512_ps(_mm512_and_epi32(M_all, mask_hi16));
+            const __m512 vSa = _mm512_permutex2var_ps(vSe, perm_sc_a, vSo);
+            const __m512 vSb = _mm512_permutex2var_ps(vSe, perm_sc_b, vSo);
+            const __m512 vMa = _mm512_permutex2var_ps(vMe, perm_sc_a, vMo);
+            const __m512 vMb = _mm512_permutex2var_ps(vMe, perm_sc_b, vMo);
+            for (int g = 0; g < 8; ++g) {
+                const uint8_t *qbase = qs + g * 32 * 16;
+                const int gidx = k * 8 + g;
+                __m512i qa[6], qb[6];
+                for (int j = 0; j < cnt; ++j) { qa[j] = _mm512_setzero_si512(); qb[j] = _mm512_setzero_si512(); }
+                for (int c = 0; c < 32; c += 2) {
+                    const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qbase + (c + 0) * 16));
+                    const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qbase + (c + 1) * 16));
+                    const __m256i p0_eh = _mm256_inserti128_si256(_mm256_castsi128_si256(p0), _mm_srli_epi16(p0, 4), 1);
+                    const __m256i p1_eh = _mm256_inserti128_si256(_mm256_castsi128_si256(p1), _mm_srli_epi16(p1, 4), 1);
+                    const __m512i w0 = _mm512_cvtepu8_epi16(_mm256_and_si256(p0_eh, mask0f));
+                    const __m512i w1 = _mm512_cvtepu8_epi16(_mm256_and_si256(p1_eh, mask0f));
+                    const __m512i wlo = _mm512_unpacklo_epi16(w0, w1);
+                    const __m512i whi = _mm512_unpackhi_epi16(w0, w1);
+                    for (int j = 0; j < cnt; ++j) {
+                        const int16_t *xg = xq_ptrs[t0 + j] + gidx * 32 + c;
+                        const uint32_t x01 = static_cast<uint16_t>(xg[0]) | (static_cast<uint32_t>(static_cast<uint16_t>(xg[1])) << 16);
+                        const __m512i vx01 = _mm512_set1_epi32(static_cast<int>(x01));
+                        qa[j] = _mm512_dpwssd_epi32(qa[j], wlo, vx01);
+                        qb[j] = _mm512_dpwssd_epi32(qb[j], whi, vx01);
+                    }
+                }
+                const __m512i sw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(scales + g * 32)));
+                const __m512i mw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(mins + g * 32)));
+                const __m512 se = _mm512_cvtepi32_ps(_mm512_and_epi32(sw, mask_ff));
+                const __m512 so = _mm512_cvtepi32_ps(_mm512_srli_epi32(sw, 8));
+                const __m512 me = _mm512_cvtepi32_ps(_mm512_and_epi32(mw, mask_ff));
+                const __m512 mo = _mm512_cvtepi32_ps(_mm512_srli_epi32(mw, 8));
+                const __m512 sa_base = _mm512_mul_ps(vSa, _mm512_permutex2var_ps(se, perm_sc_a, so));
+                const __m512 sb_base = _mm512_mul_ps(vSb, _mm512_permutex2var_ps(se, perm_sc_b, so));
+                const __m512 ma = _mm512_mul_ps(vMa, _mm512_permutex2var_ps(me, perm_sc_a, mo));
+                const __m512 mb = _mm512_mul_ps(vMb, _mm512_permutex2var_ps(me, perm_sc_b, mo));
+                for (int j = 0; j < cnt; ++j) {
+                    const __m512 vxs = _mm512_set1_ps(xs_ptrs[t0 + j][gidx]);
+                    const __m512 vsx = _mm512_set1_ps(xsum_ptrs[t0 + j][gidx]);
+                    acc_a[j] = _mm512_fmadd_ps(_mm512_mul_ps(sa_base, vxs), _mm512_cvtepi32_ps(qa[j]), _mm512_fmadd_ps(ma, vsx, acc_a[j]));
+                    acc_b[j] = _mm512_fmadd_ps(_mm512_mul_ps(sb_base, vxs), _mm512_cvtepi32_ps(qb[j]), _mm512_fmadd_ps(mb, vsx, acc_b[j]));
+                }
+            }
+        }
+        for (int j = 0; j < cnt; ++j) {
+            const __m512 ev = _mm512_permutex2var_ps(acc_a[j], p_ev, acc_b[j]);
+            const __m512 od = _mm512_permutex2var_ps(acc_a[j], p_od, acc_b[j]);
+            alignas(64) float eo[16], oo[16];
+            _mm512_store_ps(eo, ev);
+            _mm512_store_ps(oo, od);
+            float *dst = dst32_flat + static_cast<size_t>(t0 + j) * 32;
+            for (int b = 0; b < 16; ++b) { dst[2 * b] = eo[b]; dst[2 * b + 1] = oo[b]; }
+        }
+    }
+#else
+    (void)w_base; (void)r; (void)kc; (void)xq_ptrs; (void)xs_ptrs; (void)xsum_ptrs; (void)count; (void)dst32_flat;
+#endif
+}
+
+// Milestone 8+: Expert-grouped batched MoE FFN across arbitrary M (up to 256!) prefill tokens!
 // Deduplicates active experts across all tokens in the batch so each unique expert's
-// Q4_K gate/up/down weights are loaded from DDR5 ONCE for all tokens routed to it!
+// Q4_K gate/up/down weights are loaded from DDR5 ONCE for all tokens routed to it,
+// using Zen 5 AVX-512 VNNI (`vpdpwssd`) for ~10x higher prefill throughput!
 void q4k_moe_batch_grouped_cpu(const uint8_t *gate_exps_ptr,
                                const uint8_t *up_exps_ptr,
                                const uint8_t *down_exps_ptr,
                                const float *X_flat,
                                int M,
-                               const int top_ids[][kTopKExperts],
-                               const float top_ws[][kTopKExperts],
+                               const int *top_ids_flat,
+                               const float *top_ws_flat,
                                float *Y_flat) {
     constexpr size_t kQ4ExpBytes = 16 * 8 * kQ4kChunkBytes;
     constexpr size_t kQ4DownBytes = 64 * 2 * kQ4kChunkBytes;
 
     struct ActiveExp {
         int exp_id;
-        int count;
-        int tok[16];
-        float w[16];
+        std::vector<int> tok;
+        std::vector<float> w;
     };
     std::array<int, kNumExperts> exp_to_u;
     exp_to_u.fill(-1);
     std::vector<ActiveExp> active;
-    active.reserve(static_cast<size_t>(M) * kTopKExperts);
+    active.reserve(static_cast<size_t>(std::min(M * kTopKExperts, kNumExperts)));
 
     for (int m = 0; m < M; ++m) {
+        const int *ids_m = top_ids_flat + static_cast<size_t>(m) * kTopKExperts;
+        const float *ws_m = top_ws_flat + static_cast<size_t>(m) * kTopKExperts;
         for (int e = 0; e < kTopKExperts; ++e) {
-            const int eid = top_ids[m][e];
+            const int eid = ids_m[e];
             int u = exp_to_u[eid];
             if (u < 0) {
                 u = static_cast<int>(active.size());
                 exp_to_u[eid] = u;
-                ActiveExp ae{};
+                ActiveExp ae;
                 ae.exp_id = eid;
-                ae.count = 0;
-                active.push_back(ae);
+                ae.tok.reserve(16);
+                ae.w.reserve(16);
+                active.push_back(std::move(ae));
             }
             auto &ae = active[static_cast<size_t>(u)];
-            ae.tok[ae.count] = m;
-            ae.w[ae.count] = top_ws[m][e];
-            ae.count++;
+            ae.tok.push_back(m);
+            ae.w.push_back(ws_m[e]);
         }
     }
 
     const int n_unique = static_cast<int>(active.size());
-    // Flat intermediate buffer: h_buf[u_off + t * 512]
     std::vector<int> u_offsets(static_cast<size_t>(n_unique) + 1, 0);
-    for (int u = 0; u < n_unique; ++u) u_offsets[u + 1] = u_offsets[u] + active[u].count;
-    std::vector<float> h_buf(static_cast<size_t>(u_offsets[n_unique]) * kMoeInter);
+    for (int u = 0; u < n_unique; ++u) u_offsets[u + 1] = u_offsets[u] + static_cast<int>(active[u].tok.size());
+    const int total_pairs = u_offsets[n_unique];
+    std::vector<float> h_buf(static_cast<size_t>(total_pairs) * kMoeInter);
 
-    // Step A: Gate + Up + SiLU across all (unique_expert, row_block) in ONE OpenMP region!
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    std::vector<int16_t> XQ(static_cast<size_t>(M) * kHidden);
+    std::vector<float> XS(static_cast<size_t>(M) * 64);
+    std::vector<float> XSUM(static_cast<size_t>(M) * 64);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (M >= 8)
+#endif
+    for (int m = 0; m < M; ++m) {
+        quantize_x_i16_sum(X_flat + static_cast<size_t>(m) * kHidden, 8,
+                           XQ.data() + static_cast<size_t>(m) * kHidden,
+                           XS.data() + static_cast<size_t>(m) * 64,
+                           XSUM.data() + static_cast<size_t>(m) * 64);
+    }
+
+    // Step A: Gate + Up + SiLU across all (unique_expert, row_block) using VNNI!
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 4) num_threads(12)
 #endif
@@ -1094,15 +1281,40 @@ void q4k_moe_batch_grouped_cpu(const uint8_t *gate_exps_ptr,
         const int u = ur / 16;
         const int r = ur % 16;
         const auto &ae = active[static_cast<size_t>(u)];
-        const float *x_ptrs[16];
-        for (int j = 0; j < ae.count; ++j) x_ptrs[j] = X_flat + static_cast<size_t>(ae.tok[j]) * kHidden;
-        alignas(64) float g_out[16][32], u_out[16][32];
-        q4k_eval_rb_multi(gate_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4ExpBytes, r, 8, x_ptrs, ae.count, g_out);
-        q4k_eval_rb_multi(up_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4ExpBytes, r, 8, x_ptrs, ae.count, u_out);
-        for (int j = 0; j < ae.count; ++j) {
-            float *dst = h_buf.data() + static_cast<size_t>(u_offsets[u] + j) * kMoeInter + r * 32;
-            for (int i = 0; i < 32; ++i) dst[i] = silu_f(g_out[j][i]) * u_out[j][i];
+        const int cnt = static_cast<int>(ae.tok.size());
+        std::vector<const int16_t *> xq_ptrs(cnt);
+        std::vector<const float *> xs_ptrs(cnt), xsum_ptrs(cnt);
+        for (int j = 0; j < cnt; ++j) {
+            const int tm = ae.tok[j];
+            xq_ptrs[j] = XQ.data() + static_cast<size_t>(tm) * kHidden;
+            xs_ptrs[j] = XS.data() + static_cast<size_t>(tm) * 64;
+            xsum_ptrs[j] = XSUM.data() + static_cast<size_t>(tm) * 64;
         }
+        std::vector<float> g_out(static_cast<size_t>(cnt) * 32), u_out(static_cast<size_t>(cnt) * 32);
+        q4k_eval_rb_multi_vnni(gate_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4ExpBytes, r, 8,
+                               xq_ptrs.data(), xs_ptrs.data(), xsum_ptrs.data(), cnt, g_out.data());
+        q4k_eval_rb_multi_vnni(up_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4ExpBytes, r, 8,
+                               xq_ptrs.data(), xs_ptrs.data(), xsum_ptrs.data(), cnt, u_out.data());
+        for (int j = 0; j < cnt; ++j) {
+            float *dst = h_buf.data() + static_cast<size_t>(u_offsets[u] + j) * kMoeInter + r * 32;
+            const float *gp = g_out.data() + static_cast<size_t>(j) * 32;
+            const float *up = u_out.data() + static_cast<size_t>(j) * 32;
+            for (int i = 0; i < 32; ++i) dst[i] = silu_f(gp[i]) * up[i];
+        }
+    }
+
+    // Quantize h_buf once for Step B VNNI down projection (kc = 2 -> 16 groups/pair)
+    std::vector<int16_t> HQ(static_cast<size_t>(total_pairs) * kMoeInter);
+    std::vector<float> HS(static_cast<size_t>(total_pairs) * 16);
+    std::vector<float> HSUM(static_cast<size_t>(total_pairs) * 16);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
+    for (int p = 0; p < total_pairs; ++p) {
+        quantize_x_i16_sum(h_buf.data() + static_cast<size_t>(p) * kMoeInter, 2,
+                           HQ.data() + static_cast<size_t>(p) * kMoeInter,
+                           HS.data() + static_cast<size_t>(p) * 16,
+                           HSUM.data() + static_cast<size_t>(p) * 16);
     }
 
     // Step B: Down projection + weighted scatter-add across all 64 row-blocks (zero atomics!)
@@ -1110,24 +1322,80 @@ void q4k_moe_batch_grouped_cpu(const uint8_t *gate_exps_ptr,
 #pragma omp parallel for schedule(static) num_threads(12)
 #endif
     for (int r = 0; r < 64; ++r) {
-        alignas(64) float acc_tok[16][32];
-        for (int m = 0; m < M; ++m) std::memset(acc_tok[m], 0, 32 * sizeof(float));
-        alignas(64) float d_out[16][32];
+        std::vector<float> acc_tok(static_cast<size_t>(M) * 32, 0.0f);
+        std::vector<const int16_t *> hq_ptrs;
+        std::vector<const float *> hs_ptrs, hsum_ptrs;
+        std::vector<float> d_out;
         for (int u = 0; u < n_unique; ++u) {
             const auto &ae = active[static_cast<size_t>(u)];
-            const float *h_ptrs[16];
-            for (int j = 0; j < ae.count; ++j) h_ptrs[j] = h_buf.data() + static_cast<size_t>(u_offsets[u] + j) * kMoeInter;
-            q4k_eval_rb_multi(down_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4DownBytes, r, 2, h_ptrs, ae.count, d_out);
-            for (int j = 0; j < ae.count; ++j) {
-                float *dst = acc_tok[ae.tok[j]];
+            const int cnt = static_cast<int>(ae.tok.size());
+            hq_ptrs.resize(cnt);
+            hs_ptrs.resize(cnt);
+            hsum_ptrs.resize(cnt);
+            d_out.resize(static_cast<size_t>(cnt) * 32);
+            const int base_p = u_offsets[u];
+            for (int j = 0; j < cnt; ++j) {
+                hq_ptrs[j] = HQ.data() + static_cast<size_t>(base_p + j) * kMoeInter;
+                hs_ptrs[j] = HS.data() + static_cast<size_t>(base_p + j) * 16;
+                hsum_ptrs[j] = HSUM.data() + static_cast<size_t>(base_p + j) * 16;
+            }
+            q4k_eval_rb_multi_vnni(down_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4DownBytes, r, 2,
+                                   hq_ptrs.data(), hs_ptrs.data(), hsum_ptrs.data(), cnt, d_out.data());
+            for (int j = 0; j < cnt; ++j) {
+                float *dst = acc_tok.data() + static_cast<size_t>(ae.tok[j]) * 32;
+                const float *dp = d_out.data() + static_cast<size_t>(j) * 32;
                 const float w = ae.w[j];
-                for (int i = 0; i < 32; ++i) dst[i] += w * d_out[j][i];
+                for (int i = 0; i < 32; ++i) dst[i] += w * dp[i];
             }
         }
         for (int m = 0; m < M; ++m) {
-            std::memcpy(Y_flat + static_cast<size_t>(m) * kHidden + r * 32, acc_tok[m], 32 * sizeof(float));
+            std::memcpy(Y_flat + static_cast<size_t>(m) * kHidden + r * 32,
+                        acc_tok.data() + static_cast<size_t>(m) * 32, 32 * sizeof(float));
         }
     }
+#else
+    // Fallback FP32 path for non-VNNI CPUs
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) num_threads(12)
+#endif
+    for (int ur = 0; ur < n_unique * 16; ++ur) {
+        const int u = ur / 16;
+        const int r = ur % 16;
+        const auto &ae = active[static_cast<size_t>(u)];
+        const int cnt = static_cast<int>(ae.tok.size());
+        std::vector<const float *> x_ptrs(cnt);
+        for (int j = 0; j < cnt; ++j) x_ptrs[j] = X_flat + static_cast<size_t>(ae.tok[j]) * kHidden;
+        std::vector<float> g_out(static_cast<size_t>(cnt) * 32), u_out(static_cast<size_t>(cnt) * 32);
+        for (int j = 0; j < cnt; ++j) {
+            q4k_eval_rb_1(gate_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4ExpBytes, r, 8, x_ptrs[j], g_out.data() + static_cast<size_t>(j) * 32);
+            q4k_eval_rb_1(up_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4ExpBytes, r, 8, x_ptrs[j], u_out.data() + static_cast<size_t>(j) * 32);
+            float *dst = h_buf.data() + static_cast<size_t>(u_offsets[u] + j) * kMoeInter + r * 32;
+            for (int i = 0; i < 32; ++i) dst[i] = silu_f(g_out[static_cast<size_t>(j) * 32 + i]) * u_out[static_cast<size_t>(j) * 32 + i];
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
+    for (int r = 0; r < 64; ++r) {
+        std::vector<float> acc_tok(static_cast<size_t>(M) * 32, 0.0f);
+        float d32[32];
+        for (int u = 0; u < n_unique; ++u) {
+            const auto &ae = active[static_cast<size_t>(u)];
+            const int cnt = static_cast<int>(ae.tok.size());
+            for (int j = 0; j < cnt; ++j) {
+                q4k_eval_rb_1(down_exps_ptr + static_cast<size_t>(ae.exp_id) * kQ4DownBytes, r, 2,
+                              h_buf.data() + static_cast<size_t>(u_offsets[u] + j) * kMoeInter, d32);
+                float *dst = acc_tok.data() + static_cast<size_t>(ae.tok[j]) * 32;
+                const float w = ae.w[j];
+                for (int i = 0; i < 32; ++i) dst[i] += w * d32[i];
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            std::memcpy(Y_flat + static_cast<size_t>(m) * kHidden + r * 32,
+                        acc_tok.data() + static_cast<size_t>(m) * 32, 32 * sizeof(float));
+        }
+    }
+#endif
 }
 
 // Minimal safetensors header parser (handles standard flat JSON header of safetensors).
@@ -1448,13 +1716,17 @@ public:
     bool enabled() const { return enabled_; }
 
     void gather_2048(const std::vector<int32_t> &history, float *out_2048) const {
+        gather_2048_span(history.data(), history.size(), out_2048);
+    }
+
+    void gather_2048_span(const int32_t *hist_data, size_t hist_len, float *out_2048) const {
         int64_t ctx[3] = {eos_token_id_, eos_token_id_, eos_token_id_};
-        if (!history.empty()) {
-            ctx[0] = history.back();
+        if (hist_len > 0) {
+            ctx[0] = hist_data[hist_len - 1];
             bool cut = false;
             for (int s = 1; s < ngram_size_; ++s) {
-                const int idx = static_cast<int>(history.size()) - 1 - s;
-                int64_t t = (cut || idx < 0) ? -1 : history[static_cast<size_t>(idx)];
+                const int idx = static_cast<int>(hist_len) - 1 - s;
+                int64_t t = (cut || idx < 0) ? -1 : hist_data[static_cast<size_t>(idx)];
                 cut = cut || (t < 0) || (t == eos_token_id_);
                 ctx[s] = cut ? eos_token_id_ : t;
             }
@@ -1789,38 +2061,54 @@ struct hearth_qwen4_ctx {
         for (int i = 0; i < kHidden; ++i) out_cur_2048[i] *= 0.25f;
     }
 
-    // Milestone 7: Batched Hyper-Connection mix across M <= 16 tokens (loads BF16 HC weights ONCE!)
-    void hc_mix_batch(const float res_hc[][kHcDim],
+    // Milestone 8+: Batched Hyper-Connection mix across arbitrary M (up to 256!) tokens!
+    void hc_mix_batch(const float *res_hc_flat,
                       int M,
                       const float *norm_w,
                       const uint16_t *down_inject_w,
                       const uint16_t *up_w,
-                      float out_cur[][kHidden],
-                      float out_inject[][kHcMult]) const {
-        alignas(64) float xn[16][kHcDim];
+                      float *out_cur_flat,
+                      float *out_inject_flat) const {
+        std::vector<float> xn(static_cast<size_t>(M) * kHcDim);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (M >= 8)
+#endif
         for (int m = 0; m < M; ++m) {
+            const float *rm = res_hc_flat + static_cast<size_t>(m) * kHcDim;
+            float *xm = xn.data() + static_cast<size_t>(m) * kHcDim;
             for (int s = 0; s < kHcMult; ++s) {
-                rms_norm_vec(res_hc[m] + s * kHidden, norm_w + s * kHidden, xn[m] + s * kHidden, kHidden);
+                rms_norm_vec(rm + s * kHidden, norm_w + s * kHidden, xm + s * kHidden, kHidden);
             }
         }
-        alignas(64) float lo_inj[16][kHcLowRank + kHcMult];
-        gemm_bf16_batch(down_inject_w, &xn[0][0], &lo_inj[0][0], M, kHcLowRank + kHcMult, kHcDim);
-        alignas(64) float lo[16][kHcLowRank];
+        std::vector<float> lo_inj(static_cast<size_t>(M) * (kHcLowRank + kHcMult));
+        gemm_bf16_batch(down_inject_w, xn.data(), lo_inj.data(), M, kHcLowRank + kHcMult, kHcDim);
+        std::vector<float> lo(static_cast<size_t>(M) * kHcLowRank);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (M >= 16)
+#endif
         for (int m = 0; m < M; ++m) {
-            for (int i = 0; i < kHcLowRank; ++i) lo[m][i] = silu_f(lo_inj[m][i] * 0.25f);
-            for (int i = 0; i < kHcMult; ++i) out_inject[m][i] = lo_inj[m][kHcLowRank + i] * 0.25f;
+            const float *src = lo_inj.data() + static_cast<size_t>(m) * (kHcLowRank + kHcMult);
+            float *lo_m = lo.data() + static_cast<size_t>(m) * kHcLowRank;
+            float *inj_m = out_inject_flat + static_cast<size_t>(m) * kHcMult;
+            for (int i = 0; i < kHcLowRank; ++i) lo_m[i] = silu_f(src[i] * 0.25f);
+            for (int i = 0; i < kHcMult; ++i) inj_m[i] = src[kHcLowRank + i] * 0.25f;
         }
-        alignas(64) float gate[16][kHcDim];
-        gemm_bf16_batch(up_w, &lo[0][0], &gate[0][0], M, kHcDim, kHcLowRank);
+        std::vector<float> gate(static_cast<size_t>(M) * kHcDim);
+        gemm_bf16_batch(up_w, lo.data(), gate.data(), M, kHcDim, kHcLowRank);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (M >= 8)
+#endif
         for (int m = 0; m < M; ++m) {
-            std::memset(out_cur[m], 0, kHidden * sizeof(float));
+            float *cm = out_cur_flat + static_cast<size_t>(m) * kHidden;
+            const float *xm = xn.data() + static_cast<size_t>(m) * kHcDim;
+            const float *gm = gate.data() + static_cast<size_t>(m) * kHcDim;
+            std::memset(cm, 0, kHidden * sizeof(float));
             for (int s = 0; s < kHcMult; ++s) {
-                for (int i = 0; i < kHidden; ++i) {
-                    const int idx = s * kHidden + i;
-                    out_cur[m][i] += xn[m][idx] * sigmoid_f(gate[m][idx]);
-                }
+                const float *xms = xm + s * kHidden;
+                const float *gms = gm + s * kHidden;
+                for (int i = 0; i < kHidden; ++i) cm[i] += xms[i] * sigmoid_f(gms[i]);
             }
-            for (int i = 0; i < kHidden; ++i) out_cur[m][i] *= 0.25f;
+            for (int i = 0; i < kHidden; ++i) cm[i] *= 0.25f;
         }
     }
 
@@ -2317,6 +2605,16 @@ struct hearth_qwen4_ctx {
         int worker_rc = 0;
         char worker_err[256] = {0};
 
+        // Pre-quantize X once for CPU AVX-512 VNNI workers
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+        std::vector<int16_t> XQ(static_cast<size_t>(cur_m) * kHidden);
+        std::vector<float> XS(static_cast<size_t>(cur_m) * 64);
+        for (int m = 0; m < cur_m; ++m) {
+            quantize_x_i16_sum(X_flat + static_cast<size_t>(m) * kHidden, 8,
+                               XQ.data() + static_cast<size_t>(m) * kHidden,
+                               XS.data() + static_cast<size_t>(m) * 64, nullptr);
+        }
+#endif
         npu_worker.start([&]() {
             worker_rc = hearth_npu_pool_exec_steal_front(
                 pool, "q8nx_gemm_m16_m7", x_packed_36864, w_ptr, kQ8Tile1024Bytes,
@@ -2331,7 +2629,12 @@ struct hearth_qwen4_ctx {
             uint32_t r0 = 0, r1 = 0;
             while (claim_back_rb(*range_atom, 4, r0, r1)) {
                 for (uint32_t r = r0; r < r1; ++r) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    q8nx_gemm_rb_vnni(w_ptr, static_cast<int>(r), 8, XQ.data(), kHidden, XS.data(), 64,
+                                      cur_m, y_tokens_flat, out_dim);
+#else
                     q8nx_gemm_rb_cpu(w_ptr, static_cast<int>(r), 8, X_flat, kHidden, cur_m, y_tokens_flat, out_dim);
+#endif
                 }
             }
         }
@@ -2357,6 +2660,29 @@ struct hearth_qwen4_ctx {
             npu_t_us += npu_st.total_us;
             dispatches += tiles_claimed;
         }
+        return 0;
+    }
+
+    // Large-batch (M up to 256) Q8NX projection: uses weight-stationary AVX-512 VNNI GEMM
+    // for M > 16 (reads every weight matrix ONCE per 256 tokens -> 5.6x faster than M=16 FP32!),
+    // and heterogeneous NPU+CPU work-stealing for M <= 16.
+    int q8nx_prefill_proj(const float *X_flat,
+                          const uint8_t *x_packed_36864,
+                          int cur_m,
+                          const uint8_t *w_ptr,
+                          uint32_t total_rb,
+                          float *y_tokens_flat,
+                          int out_dim,
+                          double &npu_k_us,
+                          double &npu_t_us,
+                          uint32_t &dispatches,
+                          char *err_buf,
+                          size_t err_buf_len) {
+        if (cur_m <= 16 && x_packed_36864 != nullptr) {
+            return q8nx_hetero_m16(X_flat, x_packed_36864, cur_m, w_ptr, total_rb,
+                                   y_tokens_flat, out_dim, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len);
+        }
+        q8nx_gemm_cpu_batch(w_ptr, static_cast<int>(total_rb), 8, X_flat, kHidden, cur_m, y_tokens_flat, out_dim);
         return 0;
     }
 };
@@ -3075,66 +3401,76 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
         double lm_head_ms = 0.0;
         const uint32_t evicts_before = hearth_npu_pool_evict_count(ctx->pool);
 
+        constexpr int kMaxPrefillBatch = 256;
         int32_t offset = 0;
         while (offset + 4 <= num_tokens) {
             if (ctx->cancel_flag.load(std::memory_order_relaxed)) {
                 return 2;
             }
-            // Milestone 7: Process up to 16 prompt tokens in parallel using:
-            //   - Batched BF16 HC GEMM (`_mm512_dpbf16_ps`, 16x weight reuse)
-            //   - Heterogeneous 32-core `mmul<8,8,8>` NPU + 11-core Zen 5 AVX-512 work-stealing
-            //   - Expert-grouped batched MoE FFN + batched shared expert / router / KV projections
-            const int cur_m = std::min(16, num_tokens - offset);
+            // Milestone 8+: Process up to 256 prompt tokens in parallel using:
+            //   - Batched BF16 HC GEMM (`_mm512_dpbf16_ps`, up to 256x weight reuse)
+            //   - Weight-stationary AVX-512 VNNI (`vpdpwssd`) Q8NX + expert-grouped Q4_K MoE
+            //   - Head-outer L1/L2-resident DeltaNet SSM recurrence (1 barrier/layer)
+            //   - Token-parallel causal Sparse Indexer + Full GQA attention
+            const int cur_m = std::min(kMaxPrefillBatch, num_tokens - offset);
             const bool is_final_chunk = (offset + cur_m == num_tokens);
+            const size_t hist_base = ctx->token_history.size();
 
-            alignas(64) float res_hc[16][kHcDim];
-            std::vector<int32_t> hist_snap[16];
+            std::vector<float> res_hc(static_cast<size_t>(cur_m) * kHcDim);
             for (int m = 0; m < cur_m; ++m) {
                 const int32_t tid = static_cast<int32_t>(
                     ((static_cast<int64_t>(token_ids[offset + m]) % ctx->vocab_rows) + ctx->vocab_rows) % ctx->vocab_rows);
                 ctx->token_history.push_back(tid);
-                hist_snap[m] = ctx->token_history;
                 const uint16_t *emb_row = ctx->embed_tokens_bf16 + static_cast<size_t>(tid) * kHidden;
+                float *rm = res_hc.data() + static_cast<size_t>(m) * kHcDim;
                 for (int i = 0; i < kHidden; ++i) {
-                    float v = bf16_to_f32(emb_row[i]);
-                    res_hc[m][i] = v;
-                    res_hc[m][kHidden + i] = v;
-                    res_hc[m][2 * kHidden + i] = v;
-                    res_hc[m][3 * kHidden + i] = v;
+                    const float v = bf16_to_f32(emb_row[i]);
+                    rm[i] = v;
+                    rm[kHidden + i] = v;
+                    rm[2 * kHidden + i] = v;
+                    rm[3 * kHidden + i] = v;
                 }
             }
 
-            alignas(64) float cur[16][kHidden];
-            alignas(64) float inject[16][kHcMult];
+            std::vector<float> cur(static_cast<size_t>(cur_m) * kHidden);
+            std::vector<float> inject(static_cast<size_t>(cur_m) * kHcMult);
             alignas(64) uint8_t x_packed_m16[36864];
+            std::vector<float> y_attn(static_cast<size_t>(cur_m) * kHidden);
+            std::vector<float> y_ffn(static_cast<size_t>(cur_m) * kHidden);
 
             for (int l = 0; l < kNumLayers; ++l) {
                 const auto &lw = ctx->layers[l];
 
-                // Layer 1 PLE (heterogeneous batched M<=16 key/value!)
+                // Layer 1 PLE (zero-copy history span + batched key/value!)
                 if (lw.is_ple) {
-                    alignas(64) float emb_f32[16][kHidden];
+                    std::vector<float> emb_f32(static_cast<size_t>(cur_m) * kHidden);
                     for (int m = 0; m < cur_m; ++m) {
-                        ctx->ple.gather_2048(hist_snap[m], emb_f32[m]);
+                        ctx->ple.gather_2048_span(ctx->token_history.data(), hist_base + static_cast<size_t>(m) + 1,
+                                                  emb_f32.data() + static_cast<size_t>(m) * kHidden);
                     }
-                    pack_x_q8nx_m16_i8(&emb_f32[0][0], cur_m, x_packed_m16);
+                    const uint8_t *ple_xp = nullptr;
+                    if (cur_m <= 16) {
+                        pack_x_q8nx_m16_i8(emb_f32.data(), cur_m, x_packed_m16);
+                        ple_xp = x_packed_m16;
+                    }
                     std::vector<float> key_all(static_cast<size_t>(cur_m) * 8192);
                     std::vector<float> val_all(static_cast<size_t>(cur_m) * 2048);
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &emb_f32[0][0], x_packed_m16, cur_m, lw.ple_key_ptr, 256,
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            emb_f32.data(), ple_xp, cur_m, lw.ple_key_ptr, 256,
                             key_all.data(), 8192, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &emb_f32[0][0], x_packed_m16, cur_m, lw.ple_val_ptr, 64,
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            emb_f32.data(), ple_xp, cur_m, lw.ple_val_ptr, 64,
                             val_all.data(), 2048, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
 
                     for (int m = 0; m < cur_m; ++m) {
+                        float *rm = res_hc.data() + static_cast<size_t>(m) * kHcDim;
                         const float *key_f32 = key_all.data() + static_cast<size_t>(m) * 8192;
                         const float *val_f32 = val_all.data() + static_cast<size_t>(m) * 2048;
                         float gated[8192], normed[8192];
                         for (int s = 0; s < kHcMult; ++s) {
                             float kn[kHidden], qn[kHidden];
                             rms_norm_vec(key_f32 + s * kHidden, lw.ple_norm_key.data() + s * kHidden, kn, kHidden);
-                            rms_norm_vec(res_hc[m] + s * kHidden, lw.ple_norm_query.data() + s * kHidden, qn, kHidden);
+                            rms_norm_vec(rm + s * kHidden, lw.ple_norm_query.data() + s * kHidden, qn, kHidden);
                             float dot = 0.0f;
                             for (int i = 0; i < kHidden; ++i) dot += kn[i] * qn[i];
                             float sv = dot / std::sqrt(static_cast<float>(kHidden));
@@ -3148,138 +3484,182 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                         for (int i = 0; i < 8192; ++i) {
                             float acc = 0.0f;
                             for (int k = 0; k < 4; ++k) acc += ctx->ple_conv_hist[tap_idx[k] * 8192 + i] * lw.ple_conv1d_t[k * 8192 + i];
-                            res_hc[m][i] += gated[i] + silu_f(acc);
+                            rm[i] += gated[i] + silu_f(acc);
                         }
                     }
                 }
 
                 // 1) Batched HC Attn Mix (loads BF16 HC weights ONCE for all cur_m tokens!)
-                ctx->hc_mix_batch(res_hc, cur_m, lw.hc_attn_norm.data(), lw.hc_attn_down_inject,
-                                  lw.hc_attn_up.data(), cur, inject);
-                pack_x_q8nx_m16_i8(&cur[0][0], cur_m, x_packed_m16);
+                ctx->hc_mix_batch(res_hc.data(), cur_m, lw.hc_attn_norm.data(), lw.hc_attn_down_inject,
+                                  lw.hc_attn_up.data(), cur.data(), inject.data());
+                const uint8_t *cur_xp = nullptr;
+                if (cur_m <= 16) {
+                    pack_x_q8nx_m16_i8(cur.data(), cur_m, x_packed_m16);
+                    cur_xp = x_packed_m16;
+                }
 
-                alignas(64) float y_attn[16][kHidden];
                 if (!lw.is_full_attn) {
-                    // Heterogeneous M<=16 qkv_proj & gate_proj (32-core NPU mmul + 11-core Zen 5!)
                     std::vector<float> qkv_all(static_cast<size_t>(cur_m) * 8192);
                     std::vector<float> z_all(static_cast<size_t>(cur_m) * 4096);
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &cur[0][0], x_packed_m16, cur_m, lw.qkv_proj_ptr, 256,
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            cur.data(), cur_xp, cur_m, lw.qkv_proj_ptr, 256,
                             qkv_all.data(), 8192, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &cur[0][0], x_packed_m16, cur_m, lw.gate_proj_ptr, 128,
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            cur.data(), cur_xp, cur_m, lw.gate_proj_ptr, 128,
                             z_all.data(), 4096, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
 
-                    alignas(64) float alpha_all[16][32], beta_all[16][32];
-                    matvec_f32_batch(lw.ssm_alpha_t.data(), &cur[0][0], &alpha_all[0][0], cur_m, 32, kHidden);
-                    matvec_f32_batch(lw.ssm_beta_t.data(), &cur[0][0], &beta_all[0][0], cur_m, 32, kHidden);
+                    std::vector<float> alpha_all(static_cast<size_t>(cur_m) * 32);
+                    std::vector<float> beta_all(static_cast<size_t>(cur_m) * 32);
+                    matvec_f32_batch(lw.ssm_alpha_t.data(), cur.data(), alpha_all.data(), cur_m, 32, kHidden);
+                    matvec_f32_batch(lw.ssm_beta_t.data(), cur.data(), beta_all.data(), cur_m, 32, kHidden);
 
                     auto &dn = ctx->dn_states[l];
-                    alignas(64) float o_k0[16][kHidden], o_k1[16][kHidden];
+                    // Stage 1: Depthwise causal conv1d + Q/K L2 normalization across cur_m tokens
+                    std::vector<float> q_n_all(static_cast<size_t>(cur_m) * 16 * 128);
+                    std::vector<float> k_n_all(static_cast<size_t>(cur_m) * 16 * 128);
+                    std::vector<float> v_all(static_cast<size_t>(cur_m) * 32 * 128);
+                    constexpr float kInvSqrt128 = 0.08838834764831845f;
                     for (int m = 0; m < cur_m; ++m) {
                         std::memmove(dn.conv_state.data(), dn.conv_state.data() + 8192, 3 * 8192 * sizeof(float));
                         std::memcpy(dn.conv_state.data() + 3 * 8192, qkv_all.data() + static_cast<size_t>(m) * 8192, 8192 * sizeof(float));
                         alignas(64) float conv_out[8192];
                         for (int i = 0; i < 8192; ++i) {
-                            float s = dn.conv_state[i] * lw.ssm_conv1d[i]
-                                    + dn.conv_state[8192 + i] * lw.ssm_conv1d[8192 + i]
-                                    + dn.conv_state[16384 + i] * lw.ssm_conv1d[16384 + i]
-                                    + dn.conv_state[24576 + i] * lw.ssm_conv1d[24576 + i];
+                            const float s = dn.conv_state[i] * lw.ssm_conv1d[i]
+                                          + dn.conv_state[8192 + i] * lw.ssm_conv1d[8192 + i]
+                                          + dn.conv_state[16384 + i] * lw.ssm_conv1d[16384 + i]
+                                          + dn.conv_state[24576 + i] * lw.ssm_conv1d[24576 + i];
                             conv_out[i] = silu_f(s);
                         }
-
-                        alignas(64) float q_n[16 * 128], k_n[16 * 128];
-                        constexpr float kInvSqrt128 = 0.08838834764831845f;
+                        float *qn_m = q_n_all.data() + static_cast<size_t>(m) * 2048;
+                        float *kn_m = k_n_all.data() + static_cast<size_t>(m) * 2048;
                         for (int h = 0; h < 16; ++h) {
                             const float *qr = conv_out + h * 128, *kr = conv_out + 2048 + h * 128;
-                            float qss = 0.0f, kss = 0.0f;
-                            for (int d = 0; d < 128; ++d) { qss += qr[d] * qr[d]; kss += kr[d] * kr[d]; }
-                            float qi = kInvSqrt128 / std::sqrt(qss + kRmsEps), ki = 1.0f / std::sqrt(kss + kRmsEps);
-                            for (int d = 0; d < 128; ++d) { q_n[h * 128 + d] = qr[d] * qi; k_n[h * 128 + d] = kr[d] * ki; }
+                            const float qss = dot128_f32(qr, qr), kss = dot128_f32(kr, kr);
+                            const float qi = kInvSqrt128 / std::sqrt(qss + kRmsEps);
+                            const float ki = 1.0f / std::sqrt(kss + kRmsEps);
+                            for (int d = 0; d < 128; ++d) {
+                                qn_m[h * 128 + d] = qr[d] * qi;
+                                kn_m[h * 128 + d] = kr[d] * ki;
+                            }
                         }
-                        alignas(64) float o_gated[4096];
-                        const float *zm = z_all.data() + static_cast<size_t>(m) * 4096;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 2) num_threads(12)
-#endif
-                        for (int h = 0; h < 32; ++h) {
-                            const int g_idx = h / 2;
-                            const float *qh = q_n + g_idx * 128, *kh = k_n + g_idx * 128, *vh = conv_out + 4096 + h * 128;
-                            float g_log = std::max(-50.0f, std::min(0.0f, softplus_f(alpha_all[m][h] + lw.ssm_dt_bias[h]) * lw.ssm_a[h]));
-                            const float decay = std::exp(g_log), beta = sigmoid_f(beta_all[m][h]);
-                            float *S = dn.ssm_state.data() + static_cast<size_t>(h) * 128 * 128;
-                            alignas(64) float o_h[128];
-                            deltanet_update_head_128(S, qh, kh, vh, decay, beta, o_h);
-                            float o_norm[128];
-                            rms_norm_vec(o_h, lw.ssm_norm.data(), o_norm, 128);
-                            for (int d = 0; d < 128; ++d) o_gated[h * 128 + d] = o_norm[d] * sigmoid_f(zm[h * 128 + d]);
-                        }
-                        std::memcpy(o_k0[m], o_gated, kHidden * sizeof(float));
-                        std::memcpy(o_k1[m], o_gated + kHidden, kHidden * sizeof(float));
+                        std::memcpy(v_all.data() + static_cast<size_t>(m) * 4096, conv_out + 4096, 4096 * sizeof(float));
                     }
 
-                    // Heterogeneous M<=16 ssm_out_proj (2 halves!)
+                    // Stage 2: Head-outer L1/L2-resident DeltaNet recurrence (1 barrier/layer, S stays hot in L2!)
+                    std::vector<float> o_k0(static_cast<size_t>(cur_m) * kHidden);
+                    std::vector<float> o_k1(static_cast<size_t>(cur_m) * kHidden);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
+                    for (int h = 0; h < 32; ++h) {
+                        const int g_idx = h / 2;
+                        float *S = dn.ssm_state.data() + static_cast<size_t>(h) * 128 * 128;
+                        const float dt_bias_h = lw.ssm_dt_bias[h];
+                        const float a_h = lw.ssm_a[h];
+                        alignas(64) float o_h[128], o_norm[128];
+                        for (int m = 0; m < cur_m; ++m) {
+                            const float *qh = q_n_all.data() + static_cast<size_t>(m) * 2048 + g_idx * 128;
+                            const float *kh = k_n_all.data() + static_cast<size_t>(m) * 2048 + g_idx * 128;
+                            const float *vh = v_all.data() + static_cast<size_t>(m) * 4096 + h * 128;
+                            const float g_log = std::max(-50.0f, std::min(0.0f, softplus_f(alpha_all[static_cast<size_t>(m) * 32 + h] + dt_bias_h) * a_h));
+                            const float decay = std::exp(g_log);
+                            const float beta = sigmoid_f(beta_all[static_cast<size_t>(m) * 32 + h]);
+                            deltanet_update_head_128(S, qh, kh, vh, decay, beta, o_h);
+                            rms_norm_vec(o_h, lw.ssm_norm.data(), o_norm, 128);
+                            const float *zm = z_all.data() + static_cast<size_t>(m) * 4096 + h * 128;
+                            float *dst_o = (h < 16)
+                                ? (o_k0.data() + static_cast<size_t>(m) * kHidden + h * 128)
+                                : (o_k1.data() + static_cast<size_t>(m) * kHidden + (h - 16) * 128);
+                            for (int d = 0; d < 128; ++d) dst_o[d] = o_norm[d] * sigmoid_f(zm[d]);
+                        }
+                    }
+
                     std::vector<float> y0_all(static_cast<size_t>(cur_m) * 2048);
                     std::vector<float> y1_all(static_cast<size_t>(cur_m) * 2048);
-                    pack_x_q8nx_m16_i8(&o_k0[0][0], cur_m, x_packed_m16);
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &o_k0[0][0], x_packed_m16, cur_m, lw.ssm_out_k0.data(), 64,
+                    const uint8_t *o0_xp = nullptr, *o1_xp = nullptr;
+                    if (cur_m <= 16) {
+                        pack_x_q8nx_m16_i8(o_k0.data(), cur_m, x_packed_m16);
+                        o0_xp = x_packed_m16;
+                    }
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            o_k0.data(), o0_xp, cur_m, lw.ssm_out_k0.data(), 64,
                             y0_all.data(), 2048, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
-                    pack_x_q8nx_m16_i8(&o_k1[0][0], cur_m, x_packed_m16);
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &o_k1[0][0], x_packed_m16, cur_m, lw.ssm_out_k1.data(), 64,
+                    if (cur_m <= 16) {
+                        pack_x_q8nx_m16_i8(o_k1.data(), cur_m, x_packed_m16);
+                        o1_xp = x_packed_m16;
+                    }
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            o_k1.data(), o1_xp, cur_m, lw.ssm_out_k1.data(), 64,
                             y1_all.data(), 2048, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
-                    for (int m = 0; m < cur_m; ++m) {
-                        for (int i = 0; i < kHidden; ++i) {
-                            y_attn[m][i] = y0_all[static_cast<size_t>(m) * 2048 + i] + y1_all[static_cast<size_t>(m) * 2048 + i];
-                        }
+                    for (size_t i = 0; i < static_cast<size_t>(cur_m) * kHidden; ++i) {
+                        y_attn[i] = y0_all[i] + y1_all[i];
                     }
                 } else {
-                    // Heterogeneous M<=16 Full GQA q_proj + batched k/v/idx_k + o_proj!
                     std::vector<float> q_all(static_cast<size_t>(cur_m) * 8192);
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &cur[0][0], x_packed_m16, cur_m, lw.q_proj_ptr, 256,
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            cur.data(), cur_xp, cur_m, lw.q_proj_ptr, 256,
                             q_all.data(), 8192, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
 
-                    alignas(64) float k_batch[16][512], v_batch[16][512], idx_k_batch[16][128];
-                    q8nx_gemm_cpu_batch(lw.k_proj_ptr, 16, 8, &cur[0][0], kHidden, cur_m, &k_batch[0][0], 512);
-                    q8nx_gemm_cpu_batch(lw.v_proj_ptr, 16, 8, &cur[0][0], kHidden, cur_m, &v_batch[0][0], 512);
-                    matvec_f32_batch(lw.idx_k_proj.data(), &cur[0][0], &idx_k_batch[0][0], cur_m, 128, kHidden);
+                    std::vector<float> k_batch(static_cast<size_t>(cur_m) * 512);
+                    std::vector<float> v_batch(static_cast<size_t>(cur_m) * 512);
+                    std::vector<float> idx_k_batch(static_cast<size_t>(cur_m) * 128);
+                    q8nx_gemm_cpu_batch(lw.k_proj_ptr, 16, 8, cur.data(), kHidden, cur_m, k_batch.data(), 512);
+                    q8nx_gemm_cpu_batch(lw.v_proj_ptr, 16, 8, cur.data(), kHidden, cur_m, v_batch.data(), 512);
+                    matvec_f32_batch(lw.idx_k_proj.data(), cur.data(), idx_k_batch.data(), cur_m, 128, kHidden);
 
-                    alignas(64) float a_k0[16][kHidden], a_k1[16][kHidden];
                     auto &kv = ctx->kv_caches[l];
+                    const size_t kv_base = kv.k.size();
+                    kv.k.resize(kv_base + static_cast<size_t>(cur_m));
+                    kv.v.resize(kv_base + static_cast<size_t>(cur_m));
+                    kv.idx_k.resize(kv_base + static_cast<size_t>(cur_m));
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (cur_m >= 8)
+#endif
                     for (int m = 0; m < cur_m; ++m) {
                         const int pos_m = start_pos + offset + m;
-                        std::array<float, 512> k_arr{}, v_arr{};
-                        std::array<float, 128> idx_k_arr{};
-                        std::memcpy(k_arr.data(), k_batch[m], 512 * sizeof(float));
-                        std::memcpy(v_arr.data(), v_batch[m], 512 * sizeof(float));
-                        std::memcpy(idx_k_arr.data(), idx_k_batch[m], 128 * sizeof(float));
-                        // Pre-normalize idx_k once at push time so Sparse Indexer avoids O(T^2) RMSNorms.
+                        auto &k_arr = kv.k[kv_base + static_cast<size_t>(m)];
+                        auto &v_arr = kv.v[kv_base + static_cast<size_t>(m)];
+                        auto &idx_k_arr = kv.idx_k[kv_base + static_cast<size_t>(m)];
+                        std::memcpy(k_arr.data(), k_batch.data() + static_cast<size_t>(m) * 512, 512 * sizeof(float));
+                        std::memcpy(v_arr.data(), v_batch.data() + static_cast<size_t>(m) * 512, 512 * sizeof(float));
+                        std::memcpy(idx_k_arr.data(), idx_k_batch.data() + static_cast<size_t>(m) * 128, 128 * sizeof(float));
                         rms_norm_vec(idx_k_arr.data(), lw.idx_k_norm.data(), idx_k_arr.data(), 128);
-
                         float *q_f = q_all.data() + static_cast<size_t>(m) * 8192;
-                        const float *q_gate = q_f + 4096;
                         for (int h = 0; h < 16; ++h) rms_norm_vec(q_f + h * 256, lw.q_norm.data(), q_f + h * 256, 256);
                         apply_partial_rope_inplace(q_f, 16, 256, pos_m);
                         rms_norm_vec(k_arr.data(), lw.k_norm.data(), k_arr.data(), 256);
                         rms_norm_vec(k_arr.data() + 256, lw.k_norm.data(), k_arr.data() + 256, 256);
                         apply_partial_rope_inplace(k_arr.data(), 2, 256, pos_m);
-                        kv.k.push_back(k_arr);
-                        kv.v.push_back(v_arr);
-                        kv.idx_k.push_back(idx_k_arr);
+                    }
 
-                        const size_t T = kv.k.size();
+                    // Batch idx_q once if any token in this chunk needs Sparse Indexer (T > 2048)
+                    const size_t T_end = kv_base + static_cast<size_t>(cur_m);
+                    std::vector<float> idx_q_all;
+                    if (T_end > 2048) {
+                        idx_q_all.resize(static_cast<size_t>(cur_m) * 512);
+                        matvec_f32_batch(lw.idx_q_proj.data(), cur.data(), idx_q_all.data(), cur_m, 512, kHidden);
+                    }
+
+                    std::vector<float> a_k0(static_cast<size_t>(cur_m) * kHidden);
+                    std::vector<float> a_k1(static_cast<size_t>(cur_m) * kHidden);
+                    constexpr float kKqScale = 1.0f / 16.0f;
+
+                    auto eval_gqa_token = [&](int m, bool inner_omp) {
+                        const int pos_m = start_pos + offset + m;
+                        const size_t T = kv_base + static_cast<size_t>(m) + 1;
+                        const float *q_f = q_all.data() + static_cast<size_t>(m) * 8192;
+                        const float *q_gate = q_f + 4096;
                         std::vector<size_t> active_pos(T);
                         std::iota(active_pos.begin(), active_pos.end(), 0);
                         if (T > 2048) {
                             float idx_q[512];
-                            matvec_f32(lw.idx_q_proj.data(), cur[m], idx_q, 512, kHidden);
+                            std::memcpy(idx_q, idx_q_all.data() + static_cast<size_t>(m) * 512, 512 * sizeof(float));
                             for (int h = 0; h < 4; ++h) rms_norm_vec(idx_q + h * 128, lw.idx_q_norm.data(), idx_q + h * 128, 128);
                             apply_partial_rope_inplace(idx_q, 4, 128, pos_m);
                             std::vector<std::pair<float, size_t>> scored(T);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(12)
+#pragma omp parallel for schedule(static) num_threads(12) if (inner_omp)
 #endif
                             for (size_t t = 0; t < T; ++t) {
                                 const float *kn = kv.idx_k[t].data();
@@ -3296,10 +3676,9 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                             for (size_t i = 0; i < 2048; ++i) active_pos[i] = scored[i].second;
                         }
                         alignas(64) float ag[4096];
-                        constexpr float kKqScale = 1.0f / 16.0f;
                         const size_t n_act = active_pos.size();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(12)
+#pragma omp parallel for schedule(static) num_threads(12) if (inner_omp)
 #endif
                         for (int h = 0; h < 16; ++h) {
                             const int kv_h = h / 8;
@@ -3323,71 +3702,99 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                             }
                             for (int d = 0; d < 256; ++d) ag[h * 256 + d] = ctx_h[d] * sigmoid_f(q_gate[h * 256 + d]);
                         }
-                        std::memcpy(a_k0[m], ag, kHidden * sizeof(float));
-                        std::memcpy(a_k1[m], ag + kHidden, kHidden * sizeof(float));
+                        std::memcpy(a_k0.data() + static_cast<size_t>(m) * kHidden, ag, kHidden * sizeof(float));
+                        std::memcpy(a_k1.data() + static_cast<size_t>(m) * kHidden, ag + kHidden, kHidden * sizeof(float));
+                    };
+
+                    if (cur_m >= 12) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 2) num_threads(12)
+#endif
+                        for (int m = 0; m < cur_m; ++m) eval_gqa_token(m, false);
+                    } else {
+                        for (int m = 0; m < cur_m; ++m) eval_gqa_token(m, true);
                     }
+
                     std::vector<float> y0_all(static_cast<size_t>(cur_m) * 2048);
                     std::vector<float> y1_all(static_cast<size_t>(cur_m) * 2048);
-                    pack_x_q8nx_m16_i8(&a_k0[0][0], cur_m, x_packed_m16);
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &a_k0[0][0], x_packed_m16, cur_m, lw.o_proj_k0.data(), 64,
+                    const uint8_t *a0_xp = nullptr, *a1_xp = nullptr;
+                    if (cur_m <= 16) {
+                        pack_x_q8nx_m16_i8(a_k0.data(), cur_m, x_packed_m16);
+                        a0_xp = x_packed_m16;
+                    }
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            a_k0.data(), a0_xp, cur_m, lw.o_proj_k0.data(), 64,
                             y0_all.data(), 2048, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
-                    pack_x_q8nx_m16_i8(&a_k1[0][0], cur_m, x_packed_m16);
-                    if (int rc = ctx->q8nx_hetero_m16(
-                            &a_k1[0][0], x_packed_m16, cur_m, lw.o_proj_k1.data(), 64,
+                    if (cur_m <= 16) {
+                        pack_x_q8nx_m16_i8(a_k1.data(), cur_m, x_packed_m16);
+                        a1_xp = x_packed_m16;
+                    }
+                    if (int rc = ctx->q8nx_prefill_proj(
+                            a_k1.data(), a1_xp, cur_m, lw.o_proj_k1.data(), 64,
                             y1_all.data(), 2048, npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len)) return rc;
-                    for (int m = 0; m < cur_m; ++m) {
-                        for (int i = 0; i < kHidden; ++i) {
-                            y_attn[m][i] = y0_all[static_cast<size_t>(m) * 2048 + i] + y1_all[static_cast<size_t>(m) * 2048 + i];
-                        }
+                    for (size_t i = 0; i < static_cast<size_t>(cur_m) * kHidden; ++i) {
+                        y_attn[i] = y0_all[i] + y1_all[i];
                     }
                 }
 
-                for (int m = 0; m < cur_m; ++m) ctx->hc_combine_run(res_hc[m], y_attn[m], inject[m]);
-
-                // 2) Batched HC FFN Mix + Batched Router + Expert-Grouped MoE + Batched Shared Expert!
-                ctx->hc_mix_batch(res_hc, cur_m, lw.hc_ffn_norm.data(), lw.hc_ffn_down_inject,
-                                  lw.hc_ffn_up, cur, inject);
-
-                alignas(64) float r_logits[16][kNumExperts];
-                matvec_f32_batch(lw.moe_router_t.data(), &cur[0][0], &r_logits[0][0], cur_m, kNumExperts, kHidden);
-
-                int top_ids[16][kTopKExperts];
-                float top_ws[16][kTopKExperts];
                 for (int m = 0; m < cur_m; ++m) {
+                    ctx->hc_combine_run(res_hc.data() + static_cast<size_t>(m) * kHcDim,
+                                        y_attn.data() + static_cast<size_t>(m) * kHidden,
+                                        inject.data() + static_cast<size_t>(m) * kHcMult);
+                }
+
+                // 2) Batched HC FFN Mix + Batched Router + Expert-Grouped VNNI MoE + Batched Shared Expert!
+                ctx->hc_mix_batch(res_hc.data(), cur_m, lw.hc_ffn_norm.data(), lw.hc_ffn_down_inject,
+                                  lw.hc_ffn_up, cur.data(), inject.data());
+
+                std::vector<float> r_logits(static_cast<size_t>(cur_m) * kNumExperts);
+                matvec_f32_batch(lw.moe_router_t.data(), cur.data(), r_logits.data(), cur_m, kNumExperts, kHidden);
+
+                std::vector<int> top_ids(static_cast<size_t>(cur_m) * kTopKExperts);
+                std::vector<float> top_ws(static_cast<size_t>(cur_m) * kTopKExperts);
+                for (int m = 0; m < cur_m; ++m) {
+                    const float *rl = r_logits.data() + static_cast<size_t>(m) * kNumExperts;
                     std::array<int, kNumExperts> order{};
                     std::iota(order.begin(), order.end(), 0);
                     std::partial_sort(order.begin(), order.begin() + kTopKExperts, order.end(),
-                                      [&](int a, int b) { return r_logits[m][a] > r_logits[m][b]; });
-                    const float max_l = r_logits[m][order[0]];
+                                      [&](int a, int b) { return rl[a] > rl[b]; });
+                    const float max_l = rl[order[0]];
                     float sum_l = 0.0f;
+                    int *tid_m = top_ids.data() + static_cast<size_t>(m) * kTopKExperts;
+                    float *tw_m = top_ws.data() + static_cast<size_t>(m) * kTopKExperts;
                     for (int e = 0; e < kTopKExperts; ++e) {
-                        top_ids[m][e] = order[e];
-                        top_ws[m][e] = std::exp(r_logits[m][order[e]] - max_l);
-                        sum_l += top_ws[m][e];
+                        tid_m[e] = order[e];
+                        tw_m[e] = std::exp(rl[order[e]] - max_l);
+                        sum_l += tw_m[e];
                     }
-                    for (int e = 0; e < kTopKExperts; ++e) top_ws[m][e] /= sum_l;
+                    for (int e = 0; e < kTopKExperts; ++e) tw_m[e] /= sum_l;
                 }
 
-                alignas(64) float y_ffn[16][kHidden];
                 q4k_moe_batch_grouped_cpu(lw.gate_exps_ptr, lw.up_exps_ptr, lw.down_exps_ptr,
-                                          &cur[0][0], cur_m, top_ids, top_ws, &y_ffn[0][0]);
+                                          cur.data(), cur_m, top_ids.data(), top_ws.data(), y_ffn.data());
 
-                // Batched Shared Expert (loads Q8NX weights ONCE for all cur_m tokens!)
-                alignas(64) float sg_all[16][kMoeInter], su_all[16][kMoeInter], sh_all[16][kMoeInter], sd_all[16][kHidden];
-                q8nx_gemm_cpu_batch(lw.share_gate_ptr, 16, 8, &cur[0][0], kHidden, cur_m, &sg_all[0][0], kMoeInter);
-                q8nx_gemm_cpu_batch(lw.share_up_ptr, 16, 8, &cur[0][0], kHidden, cur_m, &su_all[0][0], kMoeInter);
-                for (int m = 0; m < cur_m; ++m) {
-                    for (int i = 0; i < kMoeInter; ++i) sh_all[m][i] = silu_f(sg_all[m][i]) * su_all[m][i];
+                // Batched Shared Expert (loads Q8NX weights ONCE for all cur_m tokens via VNNI!)
+                std::vector<float> sg_all(static_cast<size_t>(cur_m) * kMoeInter);
+                std::vector<float> su_all(static_cast<size_t>(cur_m) * kMoeInter);
+                std::vector<float> sh_all(static_cast<size_t>(cur_m) * kMoeInter);
+                std::vector<float> sd_all(static_cast<size_t>(cur_m) * kHidden);
+                q8nx_gemm_cpu_batch(lw.share_gate_ptr, 16, 8, cur.data(), kHidden, cur_m, sg_all.data(), kMoeInter);
+                q8nx_gemm_cpu_batch(lw.share_up_ptr, 16, 8, cur.data(), kHidden, cur_m, su_all.data(), kMoeInter);
+                for (size_t i = 0; i < static_cast<size_t>(cur_m) * kMoeInter; ++i) {
+                    sh_all[i] = silu_f(sg_all[i]) * su_all[i];
                 }
-                q8nx_gemm_cpu_batch(lw.share_down_ptr, 64, 2, &sh_all[0][0], kMoeInter, cur_m, &sd_all[0][0], kHidden);
+                q8nx_gemm_cpu_batch(lw.share_down_ptr, 64, 2, sh_all.data(), kMoeInter, cur_m, sd_all.data(), kHidden);
 
                 for (int m = 0; m < cur_m; ++m) {
+                    const float *cm = cur.data() + static_cast<size_t>(m) * kHidden;
+                    float *yf = y_ffn.data() + static_cast<size_t>(m) * kHidden;
+                    const float *sd = sd_all.data() + static_cast<size_t>(m) * kHidden;
                     float sg_dot = 0.0f;
-                    for (int i = 0; i < kHidden; ++i) sg_dot += lw.shared_expert_gate[i] * cur[m][i];
+                    for (int i = 0; i < kHidden; ++i) sg_dot += lw.shared_expert_gate[i] * cm[i];
                     const float g_share = sigmoid_f(sg_dot);
-                    for (int i = 0; i < kHidden; ++i) y_ffn[m][i] += g_share * sd_all[m][i];
-                    ctx->hc_combine_run(res_hc[m], y_ffn[m], inject[m]);
+                    for (int i = 0; i < kHidden; ++i) yf[i] += g_share * sd[i];
+                    ctx->hc_combine_run(res_hc.data() + static_cast<size_t>(m) * kHcDim,
+                                        yf, inject.data() + static_cast<size_t>(m) * kHcMult);
                 }
             }
 
@@ -3395,7 +3802,8 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                 const auto t_lm0 = clock::now();
                 alignas(64) float head_cur[kHidden];
                 alignas(64) uint8_t head_q16[4352];
-                ctx->hc_mix_run(res_hc[cur_m - 1], ctx->output_hc_norm.data(), nullptr,
+                ctx->hc_mix_run(res_hc.data() + static_cast<size_t>(cur_m - 1) * kHcDim,
+                                ctx->output_hc_norm.data(), nullptr,
                                 ctx->output_hc_up, ctx->output_hc_down, head_cur, nullptr);
                 pack_x_q8nx_m7_i16(head_cur, head_q16);
                 if (int rc = ctx->q8nx_hetero_m1(
@@ -3442,6 +3850,102 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
 
 void hearth_qwen4_close(hearth_qwen4_ctx *ctx) {
     delete ctx;
+}
+
+int hearth_q8nx_gemm_f32(const uint8_t *w_q8nx,
+                         int rb,
+                         int kc,
+                         const float *x_flat,
+                         int in_dim,
+                         int M,
+                         float *y_flat,
+                         int out_dim) {
+    if (!w_q8nx || !x_flat || !y_flat || rb <= 0 || kc <= 0 || M <= 0 || in_dim < kc * 256 || out_dim < rb * 32) {
+        return -1;
+    }
+    try {
+        if (M == 1 && kc <= 64 && out_dim == rb * 32) {
+            q8nx_matvec_cpu(w_q8nx, rb, kc, x_flat, y_flat);
+        } else {
+            q8nx_gemm_cpu_batch(w_q8nx, rb, kc, x_flat, in_dim, M, y_flat, out_dim);
+        }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+int hearth_deltanet_batch_f32(float *S_flat,
+                              const float *q_flat,
+                              const float *k_flat,
+                              const float *v_flat,
+                              const float *decay_flat,
+                              const float *beta_flat,
+                              float *y_out_flat,
+                              int M,
+                              int n_vh,
+                              int k_dim,
+                              int v_dim) {
+    if (!S_flat || !q_flat || !k_flat || !v_flat || !decay_flat || !beta_flat || !y_out_flat ||
+        M <= 0 || n_vh <= 0 || k_dim <= 0 || v_dim <= 0) {
+        return -1;
+    }
+    try {
+        const size_t s_head_stride = static_cast<size_t>(k_dim) * static_cast<size_t>(v_dim);
+        const size_t qk_m_stride = static_cast<size_t>(n_vh) * static_cast<size_t>(k_dim);
+        const size_t vy_m_stride = static_cast<size_t>(n_vh) * static_cast<size_t>(v_dim);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
+        for (int h = 0; h < n_vh; ++h) {
+            float *S = S_flat + static_cast<size_t>(h) * s_head_stride;
+            if (k_dim == 128 && v_dim == 128) {
+                for (int m = 0; m < M; ++m) {
+                    const float *qh = q_flat + static_cast<size_t>(m) * qk_m_stride + static_cast<size_t>(h) * 128;
+                    const float *kh = k_flat + static_cast<size_t>(m) * qk_m_stride + static_cast<size_t>(h) * 128;
+                    const float *vh = v_flat + static_cast<size_t>(m) * vy_m_stride + static_cast<size_t>(h) * 128;
+                    float *yh = y_out_flat + static_cast<size_t>(m) * vy_m_stride + static_cast<size_t>(h) * 128;
+                    const float decay = decay_flat[static_cast<size_t>(m) * n_vh + h];
+                    const float beta = beta_flat[static_cast<size_t>(m) * n_vh + h];
+                    deltanet_update_head_128(S, qh, kh, vh, decay, beta, yh);
+                }
+            } else {
+                std::vector<float> v_pred(static_cast<size_t>(v_dim));
+                for (int m = 0; m < M; ++m) {
+                    const float *qh = q_flat + static_cast<size_t>(m) * qk_m_stride + static_cast<size_t>(h) * k_dim;
+                    const float *kh = k_flat + static_cast<size_t>(m) * qk_m_stride + static_cast<size_t>(h) * k_dim;
+                    const float *vh = v_flat + static_cast<size_t>(m) * vy_m_stride + static_cast<size_t>(h) * v_dim;
+                    float *yh = y_out_flat + static_cast<size_t>(m) * vy_m_stride + static_cast<size_t>(h) * v_dim;
+                    const float decay = decay_flat[static_cast<size_t>(m) * n_vh + h];
+                    const float beta = beta_flat[static_cast<size_t>(m) * n_vh + h];
+                    std::fill(v_pred.begin(), v_pred.end(), 0.0f);
+                    for (int r = 0; r < k_dim; ++r) {
+                        float *sr = S + static_cast<size_t>(r) * v_dim;
+                        const float kr = kh[r];
+                        for (int c = 0; c < v_dim; ++c) {
+                            const float sv = sr[c] * decay;
+                            sr[c] = sv;
+                            v_pred[c] += sv * kr;
+                        }
+                    }
+                    std::fill(yh, yh + v_dim, 0.0f);
+                    for (int r = 0; r < k_dim; ++r) {
+                        float *sr = S + static_cast<size_t>(r) * v_dim;
+                        const float kr = kh[r];
+                        const float qr = qh[r];
+                        for (int c = 0; c < v_dim; ++c) {
+                            const float sv = sr[c] + kr * ((vh[c] - v_pred[c]) * beta);
+                            sr[c] = sv;
+                            yh[c] += sv * qr;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
 }
 
 }  // extern "C"

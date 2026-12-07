@@ -39,7 +39,7 @@ from hearth_npu.tokenizer import Qwen4Tokenizer
 
 _MAX_RAM_PREFIX_SLOTS = 8
 _PREFILL_PROGRESS_CHUNK = 256
-_DISK_CHECKPOINT_STRIDE = 4096
+_DISK_CHECKPOINT_STRIDE = 2048
 _MIN_DISK_CACHE_TOKENS = 256
 _MIN_DISK_SAVE_DELTA = 256
 _HEAD_HASH_TOKENS = 256
@@ -834,8 +834,10 @@ class Qwen4AutoregressiveEngine:
                     lib.hearth_qwen4_reset(self._cpp_ctx)
                 py_state = None
 
-                # Locate the static system+tools prefix boundary (just before the first user turn)
-                # so even a brand-new OpenCode Build session hits the cached system prefix (~6.8K tokens).
+                # Locate both the repo-independent `</tools>` boundary (~5.5K tokens) and the
+                # full static system+tools boundary (`sys_end`, ~6.9K tokens before first user turn)
+                # so even switching repos/directories in OpenCode hits the cached tools preamble.
+                tools_end = 0
                 sys_end = 0
                 if (has_prefix_api or has_disk_api) and tok.im_start_id is not None and len(prompt_ids) >= 256:
                     user_marker = [tok.im_start_id, *tok.encode("user\n", allow_special=False)]
@@ -844,6 +846,16 @@ class Qwen4AutoregressiveEngine:
                         if prompt_ids[i : i + mlen] == user_marker:
                             sys_end = i
                             break
+                    tools_marker = tok.encode("</tools>", allow_special=False)
+                    if tools_marker:
+                        tmlen = len(tools_marker)
+                        search_hi = (sys_end - tmlen) if sys_end > 256 else (len(prompt_ids) - tmlen)
+                        for i in range(256, max(256, search_hi)):
+                            if prompt_ids[i : i + tmlen] == tools_marker:
+                                cand = i + tmlen
+                                if sys_end == 0 or (sys_end - cand) >= 256:
+                                    tools_end = cand
+                                break
 
                 def _prefill_cpp_segment(seg_ids: list[int], seg_start: int, *, compute_logits: bool) -> bool:
                     nonlocal logits, prefill_npu_ms, prefill_cpu_ms, cancelled
@@ -913,7 +925,9 @@ class Qwen4AutoregressiveEngine:
                             cancelled = True
                             break
                         next_pos = min(target_pre, cur_pos + _PREFILL_PROGRESS_CHUNK)
-                        if 256 <= sys_end < target_pre and cur_pos < sys_end < next_pos:
+                        if 256 <= tools_end < target_pre and cur_pos < tools_end < next_pos:
+                            next_pos = tools_end
+                        elif 256 <= sys_end < target_pre and cur_pos < sys_end < next_pos:
                             next_pos = sys_end
                         if not _prefill_cpp_segment(prompt_ids[cur_pos:next_pos], cur_pos, compute_logits=False):
                             break
@@ -925,12 +939,14 @@ class Qwen4AutoregressiveEngine:
                                 "cache": cached_tokens,
                                 "total": total_prompt,
                             }
-                        if cur_pos == sys_end and 256 <= sys_end < target_pre:
+                        if (cur_pos == tools_end and 256 <= tools_end < target_pre) or (
+                            cur_pos == sys_end and 256 <= sys_end < target_pre
+                        ):
                             _, sys_dkey = self._save_prefix_checkpoint(
-                                prompt_ids[:sys_end], kind="system", save_disk=True
+                                prompt_ids[:cur_pos], kind="system", save_disk=True
                             )
                             if sys_dkey is not None:
-                                last_disk_pos = max(last_disk_pos, sys_end)
+                                last_disk_pos = max(last_disk_pos, cur_pos)
                         elif cur_pos < target_pre and (cur_pos - last_disk_pos) >= _DISK_CHECKPOINT_STRIDE:
                             active_session_ram_slot, active_session_disk_key = self._save_prefix_checkpoint(
                                 prompt_ids[:cur_pos],

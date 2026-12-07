@@ -238,6 +238,28 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
 
 void hearth_qwen4_close(hearth_qwen4_ctx *ctx);
 
+// Generic Q8NX AVX-512 VNNI GEMM & batched DeltaNet recurrence for `GenericNpuEngine` (`qwen35` / `dense_transformer`).
+int hearth_q8nx_gemm_f32(const uint8_t *w_q8nx,
+                         int rb,
+                         int kc,
+                         const float *x_flat,
+                         int in_dim,
+                         int M,
+                         float *y_flat,
+                         int out_dim);
+
+int hearth_deltanet_batch_f32(float *S_flat,
+                              const float *q_flat,
+                              const float *k_flat,
+                              const float *v_flat,
+                              const float *decay_flat,
+                              const float *beta_flat,
+                              float *y_out_flat,
+                              int M,
+                              int n_vh,
+                              int k_dim,
+                              int v_dim);
+
 #ifdef __cplusplus
 }
 #endif

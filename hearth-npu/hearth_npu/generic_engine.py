@@ -1,17 +1,18 @@
-"""Generic AMD XDNA2 (AIE2P) NPU autoregressive engine for converted GGUF models.
+"""Generic AMD XDNA2 (AIE2P) + Zen 5 AVX-512 VNNI engine for converted GGUF models.
 
 Supports:
   - `qwen35`: Hybrid 3:1 Gated DeltaNet + Full GQA dense transformers (e.g. Qwen3.8-2B, Ternary-Bonsai-2-27B)
   - `dense_transformer`: Standard RMSNorm + RoPE GQA + SwiGLU dense transformers (Llama, Qwen2/3, Mistral, Gemma, Phi, Granite, etc.)
 
-All 2D projection weights stored in `model.q4nx` (`Q8NX` 32x256 tiles) execute on
-`/dev/accel/accel0` via `NpuGemmEngine.npu_q8nx_matvec` whenever dimensions align with
-the AIE2P kernel tiles (e.g. K multiple of 2048, M multiple of 512), with transparent
-vectorized fallback for narrow/unaligned projections.
+Uses batched M=256 AVX-512 VNNI Q8NX GEMM (`hearth_q8nx_gemm_f32`) and head-outer OpenMP
+DeltaNet recurrence (`hearth_deltanet_batch_f32`) from `libhearth_npu.so`, paired with an
+8-slot LRU RAM + persistent disk prefix cache (`~/.cache/hearth-npu/prefix_cache/<model_id>/`)
+and live `prompt_progress` streaming into Hearth Live Logs.
 """
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -21,9 +22,21 @@ import numpy as np
 from ml_dtypes import bfloat16
 from safetensors import safe_open
 
-from hearth_npu.qwen4_engine import sample_next_token
+from hearth_npu.qwen4_engine import (
+    _MAX_RAM_PREFIX_SLOTS,
+    _MIN_DISK_CACHE_TOKENS,
+    _MIN_DISK_SAVE_DELTA,
+    _PREFILL_PROGRESS_CHUNK,
+    _PrefixDiskCache,
+    _default_prefix_cache_max_bytes,
+    _default_prefix_cache_root,
+    _tokens_hash,
+    sample_next_token,
+)
 from hearth_npu.runtime import NpuGemmEngine, dequant_flm_q8nx_matrix
 from hearth_npu.tokenizer import Qwen4Tokenizer
+
+_GENERIC_DISK_CHECKPOINT_STRIDE = 2048
 
 
 def _rms_norm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
@@ -50,27 +63,189 @@ def _l2_norm_rows(x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
     return x / nrm
 
 
-def _apply_rope(x: np.ndarray, pos: int, rope_dim: int, theta: float) -> np.ndarray:
-    """Apply rotary embeddings on the first `rope_dim` channels of `x` (`(n_heads, head_dim)`)."""
-    out = x.copy()
+def _apply_rope_batch(x: np.ndarray, start_pos: int, rope_dim: int, theta: float) -> np.ndarray:
+    """Apply rotary embeddings on the first `rope_dim` channels of `x` (`(M, n_heads, head_dim)`)."""
     half = rope_dim // 2
     if half <= 0:
-        return out
+        return x
+    out = x.copy()
+    m = x.shape[0]
     freqs = 1.0 / (theta ** (np.arange(0, rope_dim, 2, dtype=np.float32) / float(rope_dim)))
-    angles = float(pos) * freqs
-    c = np.cos(angles)[None, :]
-    s = np.sin(angles)[None, :]
-    x0 = out[:, :half]
-    x1 = out[:, half:rope_dim]
-    out[:, :half] = x0 * c - x1 * s
-    out[:, half:rope_dim] = x0 * s + x1 * c
+    positions = np.arange(start_pos, start_pos + m, dtype=np.float32)[:, None]
+    angles = positions * freqs[None, :]  # (M, half)
+    c = np.cos(angles)[:, None, :]
+    s = np.sin(angles)[:, None, :]
+    x0 = out[:, :, :half]
+    x1 = out[:, :, half:rope_dim]
+    out[:, :, :half] = x0 * c - x1 * s
+    out[:, :, half:rope_dim] = x0 * s + x1 * c
     return out
 
 
-class GenericNpuEngine:
-    """Autoregressive XDNA2 NPU inference engine for `qwen35` and `dense_transformer` Q4NX models."""
+def _kv_append(kv_entry: dict[str, Any], k_new: np.ndarray, v_new: np.ndarray) -> int:
+    """Append `(M, n_kv, head_dim)` keys/values into a growable pre-allocated KV buffer."""
+    m, n_kv, head_dim = k_new.shape
+    cur_len = int(kv_entry["len"])
+    new_len = cur_len + m
+    k_buf = kv_entry["k"]
+    v_buf = kv_entry["v"]
+    if k_buf is None or k_buf.shape[0] < new_len:
+        old_cap = 0 if k_buf is None else k_buf.shape[0]
+        new_cap = max(256, old_cap * 2, new_len)
+        new_k = np.empty((new_cap, n_kv, head_dim), dtype=np.float32)
+        new_v = np.empty((new_cap, n_kv, head_dim), dtype=np.float32)
+        if cur_len > 0 and k_buf is not None and v_buf is not None:
+            new_k[:cur_len] = k_buf[:cur_len]
+            new_v[:cur_len] = v_buf[:cur_len]
+        kv_entry["k"] = new_k
+        kv_entry["v"] = new_v
+        k_buf = new_k
+        v_buf = new_v
+    k_buf[cur_len:new_len] = k_new
+    v_buf[cur_len:new_len] = v_new
+    kv_entry["len"] = new_len
+    return new_len
 
-    def __init__(self, npu_engine: NpuGemmEngine, *, model_dir: Path | str):
+
+def _clone_state(state: dict[str, Any]) -> dict[str, Any]:
+    kv_copy: dict[int, dict[str, Any]] = {}
+    for l, entry in state["kv"].items():
+        n = int(entry["len"])
+        if n > 0 and entry["k"] is not None:
+            kv_copy[l] = {
+                "k": entry["k"][:n].copy(),
+                "v": entry["v"][:n].copy(),
+                "len": n,
+            }
+        else:
+            kv_copy[l] = {"k": None, "v": None, "len": 0}
+    conv_copy = {l: arr.copy() for l, arr in state["conv"].items()}
+    ssm_copy = {l: arr.copy() for l, arr in state["ssm"].items()}
+    return {"kv": kv_copy, "conv": conv_copy, "ssm": ssm_copy}
+
+
+def _save_state_file(state: dict[str, Any], path: Path) -> bool:
+    arrays: dict[str, np.ndarray] = {}
+    for l, entry in state["kv"].items():
+        n = int(entry["len"])
+        if n > 0 and entry["k"] is not None:
+            arrays[f"kv_k_{l}"] = entry["k"][:n]
+            arrays[f"kv_v_{l}"] = entry["v"][:n]
+    for l, arr in state["conv"].items():
+        arrays[f"conv_{l}"] = arr
+    for l, arr in state["ssm"].items():
+        arrays[f"ssm_{l}"] = arr
+    tmp = path.parent / f"{path.name}.tmp"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "wb") as fh:
+            np.savez(fh, **arrays)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _load_state_file(path: Path, template_state: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            keys = set(data.files)
+            kv_out: dict[int, dict[str, Any]] = {}
+            for l in template_state["kv"]:
+                kk = f"kv_k_{l}"
+                vk = f"kv_v_{l}"
+                if kk in keys and vk in keys:
+                    k_arr = np.ascontiguousarray(data[kk], dtype=np.float32)
+                    v_arr = np.ascontiguousarray(data[vk], dtype=np.float32)
+                    kv_out[l] = {"k": k_arr, "v": v_arr, "len": int(k_arr.shape[0])}
+                else:
+                    kv_out[l] = {"k": None, "v": None, "len": 0}
+            conv_out: dict[int, np.ndarray] = {}
+            for l, tmpl in template_state["conv"].items():
+                ck = f"conv_{l}"
+                if ck not in keys:
+                    return None
+                arr = np.ascontiguousarray(data[ck], dtype=np.float32)
+                if arr.shape != tmpl.shape:
+                    return None
+                conv_out[l] = arr
+            ssm_out: dict[int, np.ndarray] = {}
+            for l, tmpl in template_state["ssm"].items():
+                sk = f"ssm_{l}"
+                if sk not in keys:
+                    return None
+                arr = np.ascontiguousarray(data[sk], dtype=np.float32)
+                if arr.shape != tmpl.shape:
+                    return None
+                ssm_out[l] = arr
+            return {"kv": kv_out, "conv": conv_out, "ssm": ssm_out}
+    except Exception:
+        return None
+
+
+def _gqa_attention_batch(
+    q: np.ndarray,
+    k_new: np.ndarray,
+    v_new: np.ndarray,
+    kv_entry: dict[str, Any],
+    *,
+    q_gate: np.ndarray | None = None,
+) -> np.ndarray:
+    """Vectorized causal GQA attention across M tokens (`q`: `(M, n_heads, head_dim)`)."""
+    m, n_heads, head_dim = q.shape
+    n_kv = k_new.shape[1]
+    t_base = int(kv_entry["len"])
+    t_end = _kv_append(kv_entry, k_new, v_new)
+    K_all = kv_entry["k"][:t_end]  # (T, n_kv, head_dim)
+    V_all = kv_entry["v"][:t_end]  # (T, n_kv, head_dim)
+
+    rep = n_heads // max(1, n_kv)
+    scale = np.float32(1.0 / np.sqrt(float(head_dim)))
+    out_heads = np.empty((m, n_heads, head_dim), dtype=np.float32)
+
+    causal_mask = None
+    if m > 1:
+        q_pos = np.arange(t_base, t_base + m, dtype=np.int32)[:, None]
+        k_pos = np.arange(t_end, dtype=np.int32)[None, :]
+        causal_mask = k_pos > q_pos  # (M, T)
+
+    for kh in range(n_kv):
+        h0 = kh * rep
+        h1 = h0 + rep
+        q_grp = np.ascontiguousarray(q[:, h0:h1, :].transpose(1, 0, 2))  # (rep, M, head_dim)
+        K_kh = K_all[:, kh, :]  # (T, head_dim)
+        V_kh = V_all[:, kh, :]  # (T, head_dim)
+        # Single BLAS matmul per KV head group: (rep, M, head_dim) @ (head_dim, T) -> (rep, M, T)
+        scores = np.matmul(q_grp, K_kh.T) * scale
+        if causal_mask is not None:
+            scores[:, causal_mask] = -1e30
+        scores -= np.max(scores, axis=-1, keepdims=True)
+        probs = np.exp(scores)
+        probs /= np.sum(probs, axis=-1, keepdims=True) + 1e-12
+        ctx = np.matmul(probs, V_kh)  # (rep, M, head_dim)
+        out_heads[:, h0:h1, :] = ctx.transpose(1, 0, 2)
+
+    if q_gate is not None:
+        out_heads *= _sigmoid(q_gate)
+    return out_heads.reshape(m, n_heads * head_dim)
+
+
+class GenericNpuEngine:
+    """Autoregressive XDNA2 + AVX-512 VNNI engine for `qwen35` and `dense_transformer` Q4NX models."""
+
+    def __init__(
+        self,
+        npu_engine: NpuGemmEngine,
+        *,
+        model_dir: Path | str,
+        prefix_cache_dir: Path | str | None = None,
+        prefix_cache_max_bytes: int | None = None,
+    ):
         self.npu = npu_engine
         self.model_dir = Path(model_dir)
         self.q4nx_path = self.model_dir / "model.q4nx"
@@ -87,10 +262,25 @@ class GenericNpuEngine:
         self._sf: Any = None
         self._loaded_context_length: int | None = None
         self._weights_cache: dict[str, np.ndarray] = {}
+        self._f32_cache: dict[str, np.ndarray] = {}
         self._weights_cache_bytes: int = 0
         self._weights_cache_limit_bytes: int = 4 * 1024 * 1024 * 1024  # 4 GiB RAM cap; larger models stream from mmap
         self._true_shapes: dict[str, list[int]] = {}
         self._available_keys: set[str] = set()
+
+        # 8-slot LRU RAM + persistent binary disk prefix cache
+        self._prefix_tokens: dict[int, list[int]] = {}
+        self._prefix_states: dict[int, dict[str, Any]] = {}
+        self._prefix_atime: dict[int, float] = {}
+        self._prefix_kind: dict[int, str] = {}
+        disk_enabled = (os.environ.get("HEARTH_NPU_PREFIX_CACHE", "1").strip() != "0")
+        cache_dir = (
+            Path(prefix_cache_dir).expanduser()
+            if prefix_cache_dir is not None
+            else (_default_prefix_cache_root() / self.model_dir.name)
+        )
+        max_bytes = _default_prefix_cache_max_bytes() if prefix_cache_max_bytes is None else int(prefix_cache_max_bytes)
+        self._disk_cache = _PrefixDiskCache(cache_dir, max_bytes=max_bytes, enabled=disk_enabled)
 
     @property
     def is_ready(self) -> bool:
@@ -152,8 +342,8 @@ class GenericNpuEngine:
                 self._available_keys = set(self._sf.keys())
                 self._true_shapes = cfg.get("true_shapes") or {}
                 self._weights_cache.clear()
+                self._f32_cache.clear()
                 self._weights_cache_bytes = 0
-                # Warm the XRT NPU pool so first token runs immediately on AIE2P.
                 try:
                     self.npu.ensure_pool()
                 except Exception:
@@ -168,7 +358,7 @@ class GenericNpuEngine:
             }
 
     def request_cancel(self) -> None:
-        """Signal any active generation on this runner to stop cleanly at the next step."""
+        """Signal any active generation or prefill on this runner to stop cleanly."""
         self._cancel_event.set()
 
     def close(self) -> None:
@@ -176,8 +366,13 @@ class GenericNpuEngine:
         with self._lock:
             self._sf = None
             self._weights_cache.clear()
+            self._f32_cache.clear()
             self._weights_cache_bytes = 0
             self._available_keys.clear()
+            self._prefix_tokens.clear()
+            self._prefix_states.clear()
+            self._prefix_atime.clear()
+            self._prefix_kind.clear()
             self._loaded_context_length = None
 
     def _get_tensor(self, key: str) -> np.ndarray:
@@ -186,68 +381,72 @@ class GenericNpuEngine:
             return cached
         assert self._sf is not None
         arr = np.ascontiguousarray(self._sf.get_tensor(key))
-        # Cache small models / 1D norms in RAM up to 4 GiB; larger models stream cleanly from safetensors mmap.
         if (
-            key not in ("model.embed_tokens.weight", "lm_head.weight")
+            key != "model.embed_tokens.weight"
             and self._weights_cache_bytes + arr.nbytes <= self._weights_cache_limit_bytes
         ):
             self._weights_cache[key] = arr
             self._weights_cache_bytes += arr.nbytes
         return arr
 
-    def _linear(self, x_f32: np.ndarray, key: str, stats_acc: dict[str, float]) -> np.ndarray:
+    def _get_f32(self, key: str) -> np.ndarray:
+        cached = self._f32_cache.get(key)
+        if cached is not None:
+            return cached
+        arr = np.ascontiguousarray(self._get_tensor(key), dtype=np.float32)
+        if arr.nbytes <= 8 * 1024 * 1024:
+            self._f32_cache[key] = arr
+        return arr
+
+    def _linear_batch(self, x_f32: np.ndarray, key: str, stats_acc: dict[str, float]) -> np.ndarray:
+        """Batched linear projection `(M, in_dim) -> (M, out_dim)` using C++ AVX-512 VNNI Q8NX GEMM."""
         w = self._get_tensor(key)
         true_shape = self._true_shapes.get(key)
         out_dim = int(true_shape[0]) if true_shape else None
+        m = x_f32.shape[0]
+
         if w.ndim == 3 and w.shape[2] == 8704:
             rb, kc, _ = w.shape
             k_pad = kc * 256
-            if x_f32.shape[0] < k_pad:
-                x_pad = np.pad(x_f32, (0, k_pad - x_f32.shape[0]))
+            if x_f32.shape[1] < k_pad:
+                x_pad = np.ascontiguousarray(
+                    np.pad(x_f32, ((0, 0), (0, k_pad - x_f32.shape[1]))), dtype=np.float32
+                )
+            elif x_f32.shape[1] > k_pad:
+                x_pad = np.ascontiguousarray(x_f32[:, :k_pad], dtype=np.float32)
             else:
-                x_pad = x_f32[:k_pad]
-            # Dispatch onto AMD XDNA2 AIE2P NPU (`q8nx_gemv_8col`, 8 cols = K=2048 chunks)
-            if self.npu._pool is not None and kc >= 8:
-                rem_rb = rb % 16
-                rb_pad = rb + (16 - rem_rb if rem_rb else 0)
-                y_acc = np.zeros((rb_pad * 32,), dtype=np.float32)
-                full_kc = (kc // 8) * 8
-                for c0 in range(0, full_kc, 8):
-                    w_chunk = np.ascontiguousarray(w[:, c0 : c0 + 8, :])
-                    if rem_rb:
-                        w_chunk = np.pad(w_chunk, ((0, 16 - rem_rb), (0, 0), (0, 0)), mode="constant", constant_values=0)
-                    yc, st = self.npu.npu_q8nx_matvec(x_pad[c0 * 256 : (c0 + 8) * 256].astype(bfloat16), w_chunk)
-                    y_acc += yc.astype(np.float32)
-                    stats_acc["npu_kernel_us"] += float(st["kernel_us"])
-                    stats_acc["npu_total_us"] += float(st["total_us"])
-                    stats_acc["npu_dispatches"] += float(st["dispatches"])
-                if full_kc < kc:
-                    rem_kc = kc - full_kc
-                    w_tail = np.pad(
-                        w[:, full_kc:kc, :],
-                        ((0, 16 - rem_rb if rem_rb else 0), (0, 8 - rem_kc), (0, 0)),
-                        mode="constant",
-                        constant_values=0,
-                    )
-                    x_tail = np.pad(x_pad[full_kc * 256 : kc * 256], (0, (8 - rem_kc) * 256))
-                    yc, st = self.npu.npu_q8nx_matvec(x_tail.astype(bfloat16), np.ascontiguousarray(w_tail))
-                    y_acc += yc.astype(np.float32)
-                    stats_acc["npu_kernel_us"] += float(st["kernel_us"])
-                    stats_acc["npu_total_us"] += float(st["total_us"])
-                    stats_acc["npu_dispatches"] += float(st["dispatches"])
-                y = y_acc
-            else:
-                w_f32 = dequant_flm_q8nx_matrix(w)
-                y = w_f32 @ x_pad
-            return y[:out_dim] if out_dim is not None else y
-        # Plain F32 weight
-        return w.astype(np.float32) @ x_f32
+                x_pad = np.ascontiguousarray(x_f32, dtype=np.float32)
 
-    def _step_qwen35_layer(
+            lib = self.npu._lib
+            if lib is not None and hasattr(lib, "hearth_q8nx_gemm_f32"):
+                y_pad = np.empty((m, rb * 32), dtype=np.float32)
+                rc = lib.hearth_q8nx_gemm_f32(
+                    w.ctypes.data,
+                    int(rb),
+                    int(kc),
+                    x_pad.ctypes.data,
+                    int(k_pad),
+                    int(m),
+                    y_pad.ctypes.data,
+                    int(rb * 32),
+                )
+                if rc == 0:
+                    return y_pad[:, :out_dim] if (out_dim is not None and out_dim < rb * 32) else y_pad
+
+            # Fallback if C++ VNNI GEMM symbol is unavailable
+            w_f32 = dequant_flm_q8nx_matrix(w)
+            y = x_pad @ w_f32.T
+            return y[:, :out_dim] if (out_dim is not None and out_dim < y.shape[1]) else y
+
+        # Plain 2D F32 weight (e.g. tiny ssm_alpha / ssm_beta projections)
+        w_f32 = self._get_f32(key)
+        return np.ascontiguousarray(x_f32, dtype=np.float32) @ w_f32.T
+
+    def _step_qwen35_layer_batch(
         self,
         layer: int,
         x: np.ndarray,
-        pos: int,
+        start_pos: int,
         state: dict[str, Any],
         stats_acc: dict[str, float],
     ) -> np.ndarray:
@@ -256,121 +455,138 @@ class GenericNpuEngine:
         p = f"model.layers.{layer}"
         interval = int(cfg.get("full_attention_interval", 4))
         is_full_attn = ((layer + 1) % interval) == 0
+        m = x.shape[0]
 
-        xn = _rms_norm(x, self._get_tensor(f"{p}.attn_norm.weight").astype(np.float32), eps)
+        xn = _rms_norm(x, self._get_f32(f"{p}.attn_norm.weight"), eps)
 
         if not is_full_attn:
-            # Gated DeltaNet linear attention layer
-            qkv = self._linear(xn, f"{p}.attn_qkv.weight", stats_acc)
-            z = self._linear(xn, f"{p}.attn_gate.weight", stats_acc)
-            conv_w = self._get_tensor(f"{p}.ssm_conv1d.weight").astype(np.float32)  # (K, D) or (D, K)
+            qkv = self._linear_batch(xn, f"{p}.attn_qkv.weight", stats_acc)  # (M, qkv_dim)
+            z = self._linear_batch(xn, f"{p}.attn_gate.weight", stats_acc)  # (M, n_vh * v_dim)
+            conv_w = self._get_f32(f"{p}.ssm_conv1d.weight")
             conv_k = int(cfg.get("linear_conv_kernel_dim", 4))
             if conv_w.shape[0] != conv_k and conv_w.shape[1] == conv_k:
-                conv_w = conv_w.T  # -> (conv_k, qkv_dim)
-            buf = state["conv"][layer]
-            buf[:-1] = buf[1:]
-            buf[-1] = qkv
-            qkv_conv = _silu(np.sum(buf * conv_w, axis=0))
+                conv_w = conv_w.T  # (conv_k, qkv_dim)
+
+            buf = state["conv"][layer]  # (conv_k, qkv_dim)
+            padded = np.concatenate([buf[1:], qkv], axis=0)  # (conv_k - 1 + M, qkv_dim)
+            conv_acc = np.zeros_like(qkv)
+            for k_idx in range(conv_k):
+                conv_acc += padded[k_idx : k_idx + m] * conv_w[k_idx]
+            if m >= conv_k:
+                buf[:] = qkv[-conv_k:]
+            else:
+                buf[:-m] = buf[m:]
+                buf[-m:] = qkv
+            qkv_conv = _silu(conv_acc)
 
             n_kh = int(cfg.get("linear_num_key_heads", 16))
             k_dim = int(cfg.get("linear_key_head_dim", 128))
             n_vh = int(cfg.get("linear_num_value_heads", 16))
             v_dim = int(cfg.get("linear_value_head_dim", 128))
             qk_size = n_kh * k_dim
-            q = qkv_conv[0:qk_size].reshape(n_kh, k_dim)
-            k = qkv_conv[qk_size : 2 * qk_size].reshape(n_kh, k_dim)
-            v = qkv_conv[2 * qk_size : 2 * qk_size + n_vh * v_dim].reshape(n_vh, v_dim)
+            q = qkv_conv[:, 0:qk_size].reshape(m, n_kh, k_dim)
+            k = qkv_conv[:, qk_size : 2 * qk_size].reshape(m, n_kh, k_dim)
+            v = np.ascontiguousarray(
+                qkv_conv[:, 2 * qk_size : 2 * qk_size + n_vh * v_dim].reshape(m, n_vh, v_dim),
+                dtype=np.float32,
+            )
 
-            q = _l2_norm_rows(q) * (1.0 / np.sqrt(float(k_dim)))
+            q = _l2_norm_rows(q) * np.float32(1.0 / np.sqrt(float(k_dim)))
             k = _l2_norm_rows(k)
             if n_vh > n_kh and (n_vh % n_kh) == 0:
                 rep = n_vh // n_kh
-                q = np.repeat(q, rep, axis=0)
-                k = np.repeat(k, rep, axis=0)
+                q = np.repeat(q, rep, axis=1)
+                k = np.repeat(k, rep, axis=1)
+            q = np.ascontiguousarray(q, dtype=np.float32)
+            k = np.ascontiguousarray(k, dtype=np.float32)
 
-            alpha_raw = self._linear(xn, f"{p}.ssm_alpha.weight", stats_acc)
-            beta_raw = self._linear(xn, f"{p}.ssm_beta.weight", stats_acc)
-            ssm_a = self._get_tensor(f"{p}.ssm_a").astype(np.float32)
-            dt_bias = self._get_tensor(f"{p}.ssm_dt.bias").astype(np.float32)
-            decay = np.exp(ssm_a * _softplus(alpha_raw + dt_bias))  # (n_vh,)
-            beta = _sigmoid(beta_raw)  # (n_vh,)
+            alpha_raw = self._linear_batch(xn, f"{p}.ssm_alpha.weight", stats_acc)  # (M, n_vh)
+            beta_raw = self._linear_batch(xn, f"{p}.ssm_beta.weight", stats_acc)  # (M, n_vh)
+            ssm_a = self._get_f32(f"{p}.ssm_a")
+            dt_bias = self._get_f32(f"{p}.ssm_dt.bias")
+            decay = np.ascontiguousarray(
+                np.exp(np.clip(ssm_a[None, :] * _softplus(alpha_raw + dt_bias[None, :]), -50.0, 0.0)),
+                dtype=np.float32,
+            )
+            beta = np.ascontiguousarray(_sigmoid(beta_raw), dtype=np.float32)
 
             S = state["ssm"][layer]  # (n_vh, k_dim, v_dim)
-            S *= decay[:, None, None]
-            v_pred = np.einsum("hkv,hk->hv", S, k)
-            delta = (v - v_pred) * beta[:, None]
-            S += k[:, :, None] * delta[:, None, :]
-            y_heads = np.einsum("hkv,hk->hv", S, q)
+            y_heads = np.empty((m, n_vh, v_dim), dtype=np.float32)
+            lib = self.npu._lib
+            if lib is not None and hasattr(lib, "hearth_deltanet_batch_f32"):
+                rc = lib.hearth_deltanet_batch_f32(
+                    S.ctypes.data,
+                    q.ctypes.data,
+                    k.ctypes.data,
+                    v.ctypes.data,
+                    decay.ctypes.data,
+                    beta.ctypes.data,
+                    y_heads.ctypes.data,
+                    int(m),
+                    int(n_vh),
+                    int(k_dim),
+                    int(v_dim),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"hearth_deltanet_batch_f32 failed rc={rc}")
+            else:
+                for t in range(m):
+                    S *= decay[t][:, None, None]
+                    v_pred = np.einsum("hkv,hk->hv", S, k[t])
+                    delta = (v[t] - v_pred) * beta[t][:, None]
+                    S += k[t][:, :, None] * delta[:, None, :]
+                    y_heads[t] = np.einsum("hkv,hk->hv", S, q[t])
 
-            ssm_norm_w = self._get_tensor(f"{p}.ssm_norm.weight").astype(np.float32)
-            y_heads = _rms_norm(y_heads, ssm_norm_w, eps)
-            z_heads = z.reshape(n_vh, v_dim)
-            y_gated = (y_heads * _silu(z_heads)).reshape(-1)
-            attn_out = self._linear(y_gated, f"{p}.ssm_out.weight", stats_acc)
+            y_heads = _rms_norm(y_heads, self._get_f32(f"{p}.ssm_norm.weight"), eps)
+            z_heads = z.reshape(m, n_vh, v_dim)
+            y_gated = (y_heads * _silu(z_heads)).reshape(m, -1)
+            attn_out = self._linear_batch(y_gated, f"{p}.ssm_out.weight", stats_acc)
         else:
-            # Full GQA attention layer with Q/K RMSNorm + partial RoPE + Q-gate
             n_heads = int(cfg["num_attention_heads"])
             n_kv = int(cfg["num_key_value_heads"])
             head_dim = int(cfg["head_dim"])
             rope_dim = int(cfg.get("rope_dim", 64))
             rope_theta = float(cfg.get("rope_theta", 10000000.0))
 
-            q_proj = self._linear(xn, f"{p}.attn_q.weight", stats_acc)
-            k_proj = self._linear(xn, f"{p}.attn_k.weight", stats_acc)
-            v_proj = self._linear(xn, f"{p}.attn_v.weight", stats_acc)
+            q_proj = self._linear_batch(xn, f"{p}.attn_q.weight", stats_acc)
+            k_proj = self._linear_batch(xn, f"{p}.attn_k.weight", stats_acc)
+            v_proj = self._linear_batch(xn, f"{p}.attn_v.weight", stats_acc)
 
-            has_q_gate = q_proj.shape[0] == (2 * n_heads * head_dim)
+            has_q_gate = q_proj.shape[1] == (2 * n_heads * head_dim)
             if has_q_gate:
-                qg = q_proj.reshape(n_heads, 2, head_dim)
-                q = qg[:, 0, :]
-                q_gate = qg[:, 1, :]
+                qg = q_proj.reshape(m, n_heads, 2, head_dim)
+                q = qg[:, :, 0, :]
+                q_gate = qg[:, :, 1, :]
             else:
-                q = q_proj.reshape(n_heads, head_dim)
+                q = q_proj.reshape(m, n_heads, head_dim)
                 q_gate = None
-            k = k_proj.reshape(n_kv, head_dim)
-            v = v_proj.reshape(n_kv, head_dim)
+            k = k_proj.reshape(m, n_kv, head_dim)
+            v = v_proj.reshape(m, n_kv, head_dim)
 
             if f"{p}.attn_q_norm.weight" in self._available_keys:
-                q = _rms_norm(q, self._get_tensor(f"{p}.attn_q_norm.weight").astype(np.float32), eps)
+                q = _rms_norm(q, self._get_f32(f"{p}.attn_q_norm.weight"), eps)
             if f"{p}.attn_k_norm.weight" in self._available_keys:
-                k = _rms_norm(k, self._get_tensor(f"{p}.attn_k_norm.weight").astype(np.float32), eps)
+                k = _rms_norm(k, self._get_f32(f"{p}.attn_k_norm.weight"), eps)
 
-            q = _apply_rope(q, pos, rope_dim, rope_theta)
-            k = _apply_rope(k, pos, rope_dim, rope_theta)
+            q = _apply_rope_batch(q, start_pos, rope_dim, rope_theta)
+            k = _apply_rope_batch(k, start_pos, rope_dim, rope_theta)
 
-            kv = state["kv"][layer]
-            kv["k"].append(k)
-            kv["v"].append(v)
-            K = np.stack(kv["k"], axis=0)  # (T, n_kv, head_dim)
-            V = np.stack(kv["v"], axis=0)
-
-            rep = n_heads // max(1, n_kv)
-            scale = 1.0 / np.sqrt(float(head_dim))
-            out_heads = np.empty((n_heads, head_dim), dtype=np.float32)
-            for h in range(n_heads):
-                kh = h // rep
-                scores = (K[:, kh, :] @ q[h]) * scale
-                scores -= np.max(scores)
-                probs = np.exp(scores)
-                probs /= np.sum(probs) + 1e-12
-                out_heads[h] = probs @ V[:, kh, :]
-            if q_gate is not None:
-                out_heads = out_heads * _sigmoid(q_gate)
-            attn_out = self._linear(out_heads.reshape(-1), f"{p}.attn_output.weight", stats_acc)
+            attn_flat = _gqa_attention_batch(q, k, v, state["kv"][layer], q_gate=q_gate)
+            attn_out = self._linear_batch(attn_flat, f"{p}.attn_output.weight", stats_acc)
 
         x = x + attn_out
         norm_key = f"{p}.post_attention_norm.weight" if f"{p}.post_attention_norm.weight" in self._available_keys else f"{p}.ffn_norm.weight"
-        xf = _rms_norm(x, self._get_tensor(norm_key).astype(np.float32), eps)
-        gate = self._linear(xf, f"{p}.ffn_gate.weight", stats_acc)
-        up = self._linear(xf, f"{p}.ffn_up.weight", stats_acc)
-        down = self._linear(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
+        xf = _rms_norm(x, self._get_f32(norm_key), eps)
+        gate = self._linear_batch(xf, f"{p}.ffn_gate.weight", stats_acc)
+        up = self._linear_batch(xf, f"{p}.ffn_up.weight", stats_acc)
+        down = self._linear_batch(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
         return x + down
 
-    def _step_dense_layer(
+    def _step_dense_layer_batch(
         self,
         layer: int,
         x: np.ndarray,
-        pos: int,
+        start_pos: int,
         state: dict[str, Any],
         stats_acc: dict[str, float],
     ) -> np.ndarray:
@@ -382,59 +598,46 @@ class GenericNpuEngine:
         head_dim = int(cfg["head_dim"])
         rope_dim = int(cfg.get("rope_dim", head_dim))
         rope_theta = float(cfg.get("rope_theta", 10000.0))
+        m = x.shape[0]
 
-        xn = _rms_norm(x, self._get_tensor(f"{p}.attn_norm.weight").astype(np.float32), eps)
-        q = self._linear(xn, f"{p}.attn_q.weight", stats_acc)
-        k = self._linear(xn, f"{p}.attn_k.weight", stats_acc)
-        v = self._linear(xn, f"{p}.attn_v.weight", stats_acc)
+        xn = _rms_norm(x, self._get_f32(f"{p}.attn_norm.weight"), eps)
+        q = self._linear_batch(xn, f"{p}.attn_q.weight", stats_acc)
+        k = self._linear_batch(xn, f"{p}.attn_k.weight", stats_acc)
+        v = self._linear_batch(xn, f"{p}.attn_v.weight", stats_acc)
         if f"{p}.attn_q.bias" in self._available_keys:
-            q = q + self._get_tensor(f"{p}.attn_q.bias").astype(np.float32)
+            q = q + self._get_f32(f"{p}.attn_q.bias")[None, :]
         if f"{p}.attn_k.bias" in self._available_keys:
-            k = k + self._get_tensor(f"{p}.attn_k.bias").astype(np.float32)
+            k = k + self._get_f32(f"{p}.attn_k.bias")[None, :]
         if f"{p}.attn_v.bias" in self._available_keys:
-            v = v + self._get_tensor(f"{p}.attn_v.bias").astype(np.float32)
+            v = v + self._get_f32(f"{p}.attn_v.bias")[None, :]
 
-        q = q.reshape(n_heads, head_dim)
-        k = k.reshape(n_kv, head_dim)
-        v = v.reshape(n_kv, head_dim)
+        q = q.reshape(m, n_heads, head_dim)
+        k = k.reshape(m, n_kv, head_dim)
+        v = v.reshape(m, n_kv, head_dim)
         if f"{p}.attn_q_norm.weight" in self._available_keys:
-            q = _rms_norm(q, self._get_tensor(f"{p}.attn_q_norm.weight").astype(np.float32), eps)
+            q = _rms_norm(q, self._get_f32(f"{p}.attn_q_norm.weight"), eps)
         if f"{p}.attn_k_norm.weight" in self._available_keys:
-            k = _rms_norm(k, self._get_tensor(f"{p}.attn_k_norm.weight").astype(np.float32), eps)
+            k = _rms_norm(k, self._get_f32(f"{p}.attn_k_norm.weight"), eps)
 
-        q = _apply_rope(q, pos, rope_dim, rope_theta)
-        k = _apply_rope(k, pos, rope_dim, rope_theta)
+        q = _apply_rope_batch(q, start_pos, rope_dim, rope_theta)
+        k = _apply_rope_batch(k, start_pos, rope_dim, rope_theta)
 
-        kv = state["kv"][layer]
-        kv["k"].append(k)
-        kv["v"].append(v)
-        K = np.stack(kv["k"], axis=0)
-        V = np.stack(kv["v"], axis=0)
-        rep = n_heads // max(1, n_kv)
-        scale = 1.0 / np.sqrt(float(head_dim))
-        out_heads = np.empty((n_heads, head_dim), dtype=np.float32)
-        for h in range(n_heads):
-            kh = h // rep
-            scores = (K[:, kh, :] @ q[h]) * scale
-            scores -= np.max(scores)
-            probs = np.exp(scores)
-            probs /= np.sum(probs) + 1e-12
-            out_heads[h] = probs @ V[:, kh, :]
-        attn_out = self._linear(out_heads.reshape(-1), f"{p}.attn_output.weight", stats_acc)
+        attn_flat = _gqa_attention_batch(q, k, v, state["kv"][layer], q_gate=None)
+        attn_out = self._linear_batch(attn_flat, f"{p}.attn_output.weight", stats_acc)
         x = x + attn_out
 
         norm_key = f"{p}.ffn_norm.weight" if f"{p}.ffn_norm.weight" in self._available_keys else f"{p}.post_attention_norm.weight"
-        xf = _rms_norm(x, self._get_tensor(norm_key).astype(np.float32), eps)
-        gate = self._linear(xf, f"{p}.ffn_gate.weight", stats_acc)
-        up = self._linear(xf, f"{p}.ffn_up.weight", stats_acc)
-        down = self._linear(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
+        xf = _rms_norm(x, self._get_f32(norm_key), eps)
+        gate = self._linear_batch(xf, f"{p}.ffn_gate.weight", stats_acc)
+        up = self._linear_batch(xf, f"{p}.ffn_up.weight", stats_acc)
+        down = self._linear_batch(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
         return x + down
 
     def _new_state(self) -> dict[str, Any]:
         cfg = self._config
         n_layers = int(cfg["num_hidden_layers"])
         model_type = cfg.get("model_type", "dense_transformer")
-        kv = {l: {"k": [], "v": []} for l in range(n_layers)}
+        kv = {l: {"k": None, "v": None, "len": 0} for l in range(n_layers)}
         conv = {}
         ssm = {}
         if model_type == "qwen35":
@@ -451,26 +654,98 @@ class GenericNpuEngine:
                     ssm[l] = np.zeros((n_vh, k_dim, v_dim), dtype=np.float32)
         return {"kv": kv, "conv": conv, "ssm": ssm}
 
-    def _forward_token(self, token_id: int, pos: int, state: dict[str, Any], *, compute_logits: bool) -> tuple[np.ndarray | None, dict[str, float]]:
+    def _forward_tokens_batch(
+        self,
+        token_ids: list[int],
+        start_pos: int,
+        state: dict[str, Any],
+        *,
+        compute_logits: bool,
+    ) -> tuple[np.ndarray | None, dict[str, float]]:
         assert self._sf is not None
         cfg = self._config
         emb_sl = self._sf.get_slice("model.embed_tokens.weight")
-        tid = int(token_id) % emb_sl.get_shape()[0]
-        x = emb_sl[tid, :].astype(np.float32)
+        vocab_n = emb_sl.get_shape()[0]
+        m = len(token_ids)
+        if m == 1:
+            tid = int(token_ids[0]) % vocab_n
+            x = np.ascontiguousarray(emb_sl[tid, :], dtype=np.float32)[None, :]
+        else:
+            x = np.empty((m, emb_sl.get_shape()[1]), dtype=np.float32)
+            for i, raw_tid in enumerate(token_ids):
+                x[i] = emb_sl[int(raw_tid) % vocab_n, :]
+
         stats_acc = {"npu_kernel_us": 0.0, "npu_total_us": 0.0, "npu_dispatches": 0.0}
         n_layers = int(cfg["num_hidden_layers"])
         is_qwen35 = cfg.get("model_type") == "qwen35"
         for l in range(n_layers):
             if is_qwen35:
-                x = self._step_qwen35_layer(l, x, pos, state, stats_acc)
+                x = self._step_qwen35_layer_batch(l, x, start_pos, state, stats_acc)
             else:
-                x = self._step_dense_layer(l, x, pos, state, stats_acc)
+                x = self._step_dense_layer_batch(l, x, start_pos, state, stats_acc)
         logits = None
         if compute_logits:
             eps = float(cfg.get("rms_norm_eps", 1e-6))
-            x = _rms_norm(x, self._get_tensor("model.norm.weight").astype(np.float32), eps)
-            logits = self._linear(x, "lm_head.weight", stats_acc)
+            x_last = _rms_norm(x[-1:, :], self._get_f32("model.norm.weight"), eps)
+            logits = self._linear_batch(x_last, "lm_head.weight", stats_acc)[0]
         return logits, stats_acc
+
+    def _choose_ram_prefix_slot(
+        self,
+        tokens: list[int],
+        *,
+        kind: str,
+        preferred_slot: int | None = None,
+    ) -> int:
+        for slot, existing in self._prefix_tokens.items():
+            if existing == tokens:
+                return slot
+        if (
+            kind == "session"
+            and preferred_slot is not None
+            and 0 <= preferred_slot < _MAX_RAM_PREFIX_SLOTS
+            and self._prefix_kind.get(preferred_slot) == "session"
+        ):
+            return preferred_slot
+        for slot in range(_MAX_RAM_PREFIX_SLOTS):
+            if slot not in self._prefix_tokens:
+                return slot
+        return min(
+            range(_MAX_RAM_PREFIX_SLOTS),
+            key=lambda s: (1 if self._prefix_kind.get(s) == "system" else 0, self._prefix_atime.get(s, 0.0)),
+        )
+
+    def _save_prefix_checkpoint(
+        self,
+        state: dict[str, Any],
+        tokens: list[int],
+        *,
+        kind: str,
+        preferred_ram_slot: int | None = None,
+        save_disk: bool = True,
+        supersede_disk_key: str | None = None,
+    ) -> tuple[int | None, str | None]:
+        tok_len = len(tokens)
+        if tok_len <= 0:
+            return preferred_ram_slot, supersede_disk_key
+        slot = self._choose_ram_prefix_slot(tokens, kind=kind, preferred_slot=preferred_ram_slot)
+        self._prefix_tokens[slot] = list(tokens)
+        self._prefix_states[slot] = _clone_state(state)
+        self._prefix_atime[slot] = time.time()
+        self._prefix_kind[slot] = "system" if kind == "system" else "session"
+        saved_disk_key = supersede_disk_key
+        if save_disk and tok_len >= _MIN_DISK_CACHE_TOKENS and self._disk_cache.enabled:
+            key = _tokens_hash(tokens)
+            if self._disk_cache.has_key(key):
+                self._disk_cache.touch(key)
+                saved_disk_key = key
+            else:
+                cfile = self._disk_cache.cache_file(key)
+                if _save_state_file(state, cfile) and self._disk_cache.record_saved(
+                    key, tokens, kind=kind, supersede_key=supersede_disk_key
+                ):
+                    saved_disk_key = key
+        return slot, saved_disk_key
 
     def stream_chat(
         self,
@@ -517,19 +792,184 @@ class GenericNpuEngine:
                     f"Prompt length ({len(prompt_ids):,} tokens) exceeds loaded context window ({ctx_limit:,} tokens)."
                 )
             effective_max_tokens = min(max(1, int(max_tokens)), max(1, ctx_limit - len(prompt_ids)))
-            state = self._new_state()
             rng = np.random.default_rng(seed)
 
             t_prefill0 = time.perf_counter()
             prefill_npu_ms = 0.0
             logits = None
             cancelled = False
-            for idx, tid in enumerate(prompt_ids):
-                if self._cancel_event.is_set():
-                    cancelled = True
-                    break
-                logits, st = self._forward_token(tid, idx, state, compute_logits=(idx == len(prompt_ids) - 1))
+            cached_tokens = 0
+            cache_source = "none"
+            start_pos = 0
+            active_session_ram_slot: int | None = None
+            active_session_disk_key: str | None = None
+            last_disk_pos = 0
+            state = self._new_state()
+
+            # 1) Lookup longest exact prefix across 8 RAM slots and persistent disk cache
+            if len(prompt_ids) > 1:
+                best_ram_slot: int | None = None
+                best_ram_len = 0
+                for slot, cached_ids in self._prefix_tokens.items():
+                    clen = len(cached_ids)
+                    if 0 < clen < len(prompt_ids) and clen > best_ram_len and prompt_ids[:clen] == cached_ids:
+                        best_ram_slot = slot
+                        best_ram_len = clen
+
+                restored_from_disk = False
+                if self._disk_cache.enabled:
+                    for dkey, dlen, dpath, dkind in self._disk_cache.find_candidates(prompt_ids, min_len=best_ram_len):
+                        loaded_state = _load_state_file(dpath, state)
+                        if loaded_state is not None:
+                            state = loaded_state
+                            start_pos = dlen
+                            cached_tokens = dlen
+                            cache_source = "disk"
+                            last_disk_pos = dlen
+                            self._disk_cache.touch(dkey)
+                            if dkind == "session":
+                                active_session_disk_key = dkey
+                            mirrored_slot, _ = self._save_prefix_checkpoint(
+                                state, prompt_ids[:dlen], kind=dkind, save_disk=False
+                            )
+                            if dkind == "session":
+                                active_session_ram_slot = mirrored_slot
+                            restored_from_disk = True
+                            break
+                        self._disk_cache.remove(dkey)
+
+                if not restored_from_disk and best_ram_slot is not None:
+                    state = _clone_state(self._prefix_states[best_ram_slot])
+                    start_pos = best_ram_len
+                    cached_tokens = best_ram_len
+                    cache_source = "ram"
+                    self._prefix_atime[best_ram_slot] = time.time()
+                    ram_kind = self._prefix_kind.get(best_ram_slot, "session")
+                    if ram_kind == "session":
+                        active_session_ram_slot = best_ram_slot
+                    if self._disk_cache.enabled:
+                        dkey = _tokens_hash(prompt_ids[:best_ram_len])
+                        if self._disk_cache.has_key(dkey):
+                            last_disk_pos = best_ram_len
+                            self._disk_cache.touch(dkey)
+                            if ram_kind == "session":
+                                active_session_disk_key = dkey
+
+            # 2) Locate static `</tools>` and `sys_end` boundaries for cross-session system caching
+            tools_end = 0
+            sys_end = 0
+            total_prompt = len(prompt_ids)
+            if tok.im_start_id is not None and total_prompt >= 256:
+                user_marker = [tok.im_start_id, *tok.encode("user\n", allow_special=False)]
+                mlen = len(user_marker)
+                for i in range(256, total_prompt - mlen):
+                    if prompt_ids[i : i + mlen] == user_marker:
+                        sys_end = i
+                        break
+                tools_marker = tok.encode("</tools>", allow_special=False)
+                if tools_marker:
+                    tmlen = len(tools_marker)
+                    search_hi = (sys_end - tmlen) if sys_end > 256 else (total_prompt - tmlen)
+                    for i in range(256, max(256, search_hi)):
+                        if prompt_ids[i : i + tmlen] == tools_marker:
+                            cand = i + tmlen
+                            if sys_end == 0 or (sys_end - cand) >= 256:
+                                tools_end = cand
+                            break
+
+            if total_prompt >= 64:
+                yield {
+                    "type": "progress",
+                    "processed": start_pos,
+                    "cache": cached_tokens,
+                    "total": total_prompt,
+                }
+
+            # 3) Batched M=256 prefill with live progress and incremental checkpoints
+            if total_prompt > 1:
+                target_pre = total_prompt - 1
+                cur_pos = start_pos
+                while not cancelled and cur_pos < target_pre:
+                    if self._cancel_event.is_set():
+                        if cur_pos >= _MIN_DISK_CACHE_TOKENS and (cur_pos - last_disk_pos) >= _MIN_DISK_SAVE_DELTA:
+                            active_session_ram_slot, active_session_disk_key = self._save_prefix_checkpoint(
+                                state,
+                                prompt_ids[:cur_pos],
+                                kind="session",
+                                preferred_ram_slot=active_session_ram_slot,
+                                save_disk=True,
+                                supersede_disk_key=active_session_disk_key,
+                            )
+                            last_disk_pos = cur_pos
+                        cancelled = True
+                        break
+                    next_pos = min(target_pre, cur_pos + _PREFILL_PROGRESS_CHUNK)
+                    if 256 <= tools_end < target_pre and cur_pos < tools_end < next_pos:
+                        next_pos = tools_end
+                    elif 256 <= sys_end < target_pre and cur_pos < sys_end < next_pos:
+                        next_pos = sys_end
+                    _, st = self._forward_tokens_batch(
+                        prompt_ids[cur_pos:next_pos], cur_pos, state, compute_logits=False
+                    )
+                    prefill_npu_ms += st["npu_kernel_us"] / 1000.0
+                    cur_pos = next_pos
+                    if total_prompt >= 64:
+                        yield {
+                            "type": "progress",
+                            "processed": cur_pos,
+                            "cache": cached_tokens,
+                            "total": total_prompt,
+                        }
+                    if (cur_pos == tools_end and 256 <= tools_end < target_pre) or (
+                        cur_pos == sys_end and 256 <= sys_end < target_pre
+                    ):
+                        _, sys_dkey = self._save_prefix_checkpoint(
+                            state, prompt_ids[:cur_pos], kind="system", save_disk=True
+                        )
+                        if sys_dkey is not None:
+                            last_disk_pos = max(last_disk_pos, cur_pos)
+                    elif cur_pos < target_pre and (cur_pos - last_disk_pos) >= _GENERIC_DISK_CHECKPOINT_STRIDE:
+                        active_session_ram_slot, active_session_disk_key = self._save_prefix_checkpoint(
+                            state,
+                            prompt_ids[:cur_pos],
+                            kind="session",
+                            preferred_ram_slot=active_session_ram_slot,
+                            save_disk=True,
+                            supersede_disk_key=active_session_disk_key,
+                        )
+                        last_disk_pos = cur_pos
+
+                if not cancelled and cur_pos == target_pre:
+                    should_save_disk = (
+                        target_pre >= _MIN_DISK_CACHE_TOKENS
+                        and (last_disk_pos == 0 or (target_pre - last_disk_pos) >= _MIN_DISK_SAVE_DELTA)
+                    )
+                    active_session_ram_slot, active_session_disk_key = self._save_prefix_checkpoint(
+                        state,
+                        prompt_ids[:target_pre],
+                        kind="session",
+                        preferred_ram_slot=active_session_ram_slot,
+                        save_disk=should_save_disk,
+                        supersede_disk_key=active_session_disk_key,
+                    )
+                    if not self._cancel_event.is_set():
+                        logits, st = self._forward_tokens_batch(
+                            [prompt_ids[-1]], target_pre, state, compute_logits=True
+                        )
+                        prefill_npu_ms += st["npu_kernel_us"] / 1000.0
+                        if total_prompt >= 64:
+                            yield {
+                                "type": "progress",
+                                "processed": total_prompt,
+                                "cache": cached_tokens,
+                                "total": total_prompt,
+                            }
+                    else:
+                        cancelled = True
+            else:
+                logits, st = self._forward_tokens_batch(prompt_ids, 0, state, compute_logits=True)
                 prefill_npu_ms += st["npu_kernel_us"] / 1000.0
+
             prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
 
             generated_ids: list[int] = []
@@ -537,7 +977,7 @@ class GenericNpuEngine:
             finish_reason = "cancelled" if cancelled else "length"
             t_decode0 = time.perf_counter()
             decode_npu_ms = 0.0
-            pos = len(prompt_ids)
+            pos = total_prompt
 
             if not cancelled:
                 for step in range(effective_max_tokens):
@@ -563,7 +1003,7 @@ class GenericNpuEngine:
                         break
                     if step + 1 >= effective_max_tokens:
                         break
-                    logits, st = self._forward_token(next_id, pos, state, compute_logits=True)
+                    logits, st = self._forward_tokens_batch([next_id], pos, state, compute_logits=True)
                     decode_npu_ms += st["npu_kernel_us"] / 1000.0
                     pos += 1
 
@@ -575,14 +1015,18 @@ class GenericNpuEngine:
                 "text": prev_text,
                 "generated_ids": generated_ids,
                 "usage": {
-                    "prompt_tokens": len(prompt_ids),
+                    "prompt_tokens": total_prompt,
                     "completion_tokens": gen_count,
-                    "total_tokens": len(prompt_ids) + gen_count,
+                    "total_tokens": total_prompt + gen_count,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
                 },
                 "timings": {
                     "backend": f"generic_npu_{self._config.get('model_type', 'dense')}",
                     "prefill_ms": round(prefill_ms, 2),
-                    "prefill_tok_per_s": round(len(prompt_ids) / max(prefill_ms / 1000.0, 1e-6), 3),
+                    "prefill_cached_tokens": cached_tokens,
+                    "prefill_cache_source": cache_source,
+                    "prefill_eval_tokens": max(0, total_prompt - cached_tokens),
+                    "prefill_tok_per_s": round(max(1, total_prompt - cached_tokens) / max(prefill_ms / 1000.0, 1e-6), 3),
                     "prefill_npu_kernel_ms": round(prefill_npu_ms, 2),
                     "decode_ms": round(decode_ms, 2),
                     "decode_tok_per_s": round(gen_count / max(decode_ms / 1000.0, 1e-6), 3),

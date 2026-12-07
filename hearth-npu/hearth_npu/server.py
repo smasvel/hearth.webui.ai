@@ -9,6 +9,13 @@ from pathlib import Path
 import time
 import uuid
 
+# Keep BLAS single-threaded so OpenBLAS/MKL worker pools never contend with our
+# C++20 OpenMP AVX-512 VNNI thread pool (prevents 3x-10x prefill thrashing).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("BLIS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
 from flask import Flask, Response, jsonify, request, stream_with_context
 
 from hearth_npu import __version__

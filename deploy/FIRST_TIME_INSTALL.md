@@ -267,16 +267,17 @@ Hearth-NPU also supports native OpenAI tool calling (`tools`, `tool_choice`, `ro
 results, and streaming/non-streaming `tool_calls` with Qwen4 XML & JSON `<tool_call>`
 parsing) and advertises `capabilities.tools = true` in generated OpenCode configs so
 OpenCode Desktop can run `read`, `edit`, `glob`, `grep`, and `bash` tools against
-Hearth-NPU models. The C++ Qwen4 runner maintains an 8-slot LRU RAM KV + DeltaNet + PLE
-prefix cache paired with a persistent binary disk prefix cache in
-`~/.cache/hearth-npu/prefix_cache/` (6 GiB default LRU cap, overrideable with
-`HEARTH_NPU_CACHE_DIR` and `HEARTH_NPU_PREFIX_CACHE_MAX_GB`). It saves both the static
-system+tools preamble and rolling per-session checkpoints (including incremental 4,096-token
-checkpoints during long cold prefills) so multi-turn and resumed OpenCode Build sessions
-restore in under a second even after switching projects, cancelling mid-prefill, or restarting
-`hearth-npu.service`. During prefill, Hearth-NPU streams live `prompt_progress` updates every
-256 tokens into **Live logs** while `hearth-npu-shim` keeps SSE connections warm with
-2-second keepalives.
+Hearth-NPU models. Both the C++ Qwen4 runner and `GenericNpuEngine` (`qwen35` and
+`dense_transformer` converted GGUF models) use `M=256` `AVX512_VNNI` batched prefill and
+maintain an 8-slot LRU RAM KV + DeltaNet (+ PLE) prefix cache paired with a persistent
+binary disk prefix cache in `~/.cache/hearth-npu/prefix_cache/` (6 GiB default LRU cap,
+overrideable with `HEARTH_NPU_CACHE_DIR` and `HEARTH_NPU_PREFIX_CACHE_MAX_GB`). They save
+the repo-independent `</tools>` preamble, full system+tools boundary, and rolling per-session
+checkpoints (including incremental 2,048-token checkpoints during long cold prefills) so
+multi-turn and resumed OpenCode Build sessions restore in under a second even after switching
+projects, cancelling mid-prefill, or restarting `hearth-npu.service`. During prefill,
+Hearth-NPU streams live `prompt_progress` updates every 256 tokens into **Live logs** while
+`hearth-npu-shim` keeps SSE connections warm with 2-second keepalives.
 Administrators start model downloads individually. Hearth rejects batch download
 requests and new downloads while another model download is active. Chat and
 agent prompts can suggest models for an administrator to download.
