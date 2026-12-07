@@ -261,8 +261,9 @@
                   </div>
                   <p class="hint settings-card-intro">
                     Custom AMD XDNA2 (AIE2P) 32-core NPU + Zen 5 AVX-512 heterogeneous inference server
-                    (<code class="inline-code">hearth-npu.service</code> on port 52630, proxied via
-                    <code class="inline-code">hearth-npu-shim.service</code> on port 13310).
+                    (<code class="inline-code">hearth-npu.service</code> on port 52630, user-level
+                    <code class="inline-code">systemctl --user</code> with no sudo needed for restarts,
+                    proxied via <code class="inline-code">hearth-npu-shim.service</code> on port 13310).
                   </p>
                   <div class="settings-field-grid">
                     <label class="settings-field">
@@ -904,6 +905,7 @@
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="vLLM" checked /><span>vLLM</span></label>
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="KoboldCPP" checked /><span>KoboldCPP</span></label>
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="q38rocm" checked /><span>q38rocm</span></label>
+                  <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="llama.cpp" checked /><span>llama.cpp</span></label>
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="FastFlowLM" checked /><span>FastFlowLM</span></label>
                   <label class="settings-check-chip"><input type="checkbox" class="restart-backend-cb" value="Hearth-NPU" checked /><span>Hearth-NPU</span></label>
                 </div>
@@ -930,6 +932,7 @@
                   <div id="backend-controls" class="hint settings-backend-controls"></div>
                 </div>
                 <div id="restart-history" class="hint settings-restart-history"></div>
+                <div id="restart-job-history" class="hint settings-restart-history" style="margin-top: 10px;"></div>
               </div>
             </div>
           </section>

@@ -75,9 +75,19 @@ PY
 caddy validate --config "${CADDYFILE}" --adapter caddyfile
 systemctl reload caddy
 
-if systemctl list-unit-files hearth-npu.service >/dev/null 2>&1; then
+if [[ -f /etc/systemd/system/hearth-npu.service ]]; then
   systemctl restart hearth-npu.service
-  echo "Restarted hearth-npu.service"
+  echo "Restarted system hearth-npu.service"
+elif [[ -n "${SUDO_USER:-}" ]]; then
+  target_uid=$(id -u "${SUDO_USER}")
+  target_home=$(getent passwd "${SUDO_USER}" | cut -d: -f6)
+  if [[ -f "${target_home}/.config/systemd/user/hearth-npu.service" ]]; then
+    sudo -u "${SUDO_USER}" \
+      XDG_RUNTIME_DIR="/run/user/${target_uid}" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${target_uid}/bus" \
+      systemctl --user restart hearth-npu.service || true
+    echo "Restarted user hearth-npu.service"
+  fi
 fi
 
 echo "Done. Next, run as your regular user (or let the agent run it):"

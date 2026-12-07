@@ -146,7 +146,16 @@
   const restartResults = document.getElementById("restart-results");
   const restartStatusEl = document.getElementById("restart-status");
   const restartHistoryEl = document.getElementById("restart-history");
+  const restartJobHistoryEl = document.getElementById("restart-job-history");
   const preserveMandatoryEl = document.getElementById("restart-preserve-mandatory");
+
+  function setRestartButtonsDisabled(disabled) {
+    if (restartBackendsBtn) restartBackendsBtn.disabled = disabled;
+    if (restartHearthBtn) restartHearthBtn.disabled = disabled;
+    if (restartQ38rocmBtn) restartQ38rocmBtn.disabled = disabled;
+    if (restartLlamacppBtn) restartLlamacppBtn.disabled = disabled;
+    if (restartHearthNpuBtn) restartHearthNpuBtn.disabled = disabled;
+  }
 
   async function loadRestartHistory() {
     try {
@@ -156,6 +165,17 @@
         restartHistoryEl.innerHTML = "<strong>Service status:</strong><br/>" + data.services.map(s =>
           `${escapeHtml(s.service)}: ${escapeHtml(s.status)}${s.detail ? " — " + escapeHtml(s.detail) : ""} (updated ${new Date(s.updated_at * 1000).toLocaleTimeString()})`
         ).join("<br/>");
+      }
+      if (restartJobHistoryEl && Array.isArray(data.restart_jobs)) {
+        if (data.restart_jobs.length === 0) {
+          restartJobHistoryEl.innerHTML = "";
+        } else {
+          restartJobHistoryEl.innerHTML = "<strong>Recent restarts:</strong><br/>" + data.restart_jobs.slice(0, 6).map(j => {
+            const when = j.started_at ? new Date(j.started_at * 1000).toLocaleTimeString() : "";
+            const detail = j.error ? `${j.detail || "error"} (${j.error})` : (j.detail || "");
+            return `${escapeHtml(j.scope)}: ${escapeHtml(j.status)} (${j.progress}/${j.total})${detail ? " — " + escapeHtml(detail) : ""}${when ? " (" + escapeHtml(when) + ")" : ""}`;
+          }).join("<br/>");
+        }
       }
       // Update dedicated Lemonade status display
       const lemonadeStatusEl = document.getElementById("lemonade-sudo-status");
@@ -179,13 +199,16 @@
       container.innerHTML = services.map(s => {
         const name = escapeHtml(s.service);
         const status = escapeHtml(s.status);
-        const canStart = s.status !== "started";
-        const canStop = s.status === "started";
-        const statusClass = (s.status === "started" || s.status === "active")
+        const isControllable = s.service !== "hearth";
+        const isRunning = ["started", "active", "ok"].includes(s.status);
+        const isBusy = ["restarting", "starting", "stopping"].includes(s.status);
+        const canStart = isControllable && !isRunning && !isBusy;
+        const canStop = isControllable && isRunning && !isBusy;
+        const statusClass = isRunning
           ? "is-started"
           : s.status === "error"
             ? "is-error"
-            : s.status === "inactive"
+            : ["inactive", "stopped"].includes(s.status)
               ? "is-inactive"
               : "";
         return `<div class="service-control-row">
@@ -244,13 +267,11 @@
         renderBackendControls();
         if (data.status === "done" || data.status === "error") {
           clearInterval(interval);
-          restartBackendsBtn.disabled = false;
-          restartHearthBtn.disabled = false;
-          if (restartQ38rocmBtn) restartQ38rocmBtn.disabled = false;
-          if (restartLlamacppBtn) restartLlamacppBtn.disabled = false;
+          setRestartButtonsDisabled(false);
         }
       } catch (e) {
         clearInterval(interval);
+        setRestartButtonsDisabled(false);
       }
     }, 1000);
   }
@@ -258,10 +279,7 @@
   async function adminAction(url, label) {
     if (!window.confirm(`${label}? This may interrupt active requests.`)) return;
     restartResults.textContent = `${label}…`;
-    restartBackendsBtn.disabled = true;
-    restartHearthBtn.disabled = true;
-    if (restartQ38rocmBtn) restartQ38rocmBtn.disabled = true;
-    if (restartLlamacppBtn) restartLlamacppBtn.disabled = true;
+    setRestartButtonsDisabled(true);
     try {
       let body = {};
       if (url === "/api/admin/restart-backends") {
@@ -273,16 +291,17 @@
       if (url.endsWith("restart-hearth")) {
         restartResults.textContent = data.message || "Hearth is restarting.";
         if (data.job_id) pollRestartJob(data.job_id);
+        else setRestartButtonsDisabled(false);
       } else {
-        restartResults.innerHTML = Object.entries(data).filter(([k]) => k !== "_job_id").map(([name, result]) => `<div>${escapeHtml(name)}: ${result.ok ? "Restart requested" : escapeHtml(result.message)}</div>`).join("");
+        restartResults.innerHTML = Object.entries(data).filter(([k]) => k !== "_job_id").map(([name, result]) => `<div>${escapeHtml(name)}: ${result.ok ? escapeHtml(result.message || "Restart requested") : escapeHtml(result.message)}</div>`).join("");
         if (data._job_id) pollRestartJob(data._job_id);
+        else setRestartButtonsDisabled(false);
+        loadRestartHistory();
+        renderBackendControls();
       }
     } catch (error) {
       restartResults.textContent = `Could not complete ${label}: ${error.message}`;
-      restartBackendsBtn.disabled = false;
-      restartHearthBtn.disabled = false;
-      if (restartQ38rocmBtn) restartQ38rocmBtn.disabled = false;
-      if (restartLlamacppBtn) restartLlamacppBtn.disabled = false;
+      setRestartButtonsDisabled(false);
     }
   }
   restartBackendsBtn?.addEventListener("click", () => adminAction("/api/admin/restart-backends", "Restart selected backends"));

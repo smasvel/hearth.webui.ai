@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -137,12 +138,31 @@ def load_context_for(model_id: str, *, max_context: int | None = None, default: 
     return ctx
 
 
+def _owned_models_dir() -> Path:
+    env_dir = os.environ.get("HEARTH_NPU_MODELS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".local/share/hearth-npu/models"
+
+
+def _is_owned_model_dir(raw_id: str) -> bool:
+    if not raw_id or "/" in raw_id or "\\" in raw_id or raw_id in (".", ".."):
+        return False
+    root = _owned_models_dir()
+    candidate = root / raw_id
+    try:
+        resolved_root = root.resolve()
+        resolved_candidate = candidate.resolve()
+    except OSError:
+        return False
+    return resolved_candidate.parent == resolved_root and (resolved_candidate / "model.q4nx").is_file()
+
+
 def _local_q4nx_entries() -> list[dict]:
     """Scan local Hearth-NPU home model folders so converted models are always visible."""
     dirs = []
-    env_dir = os.environ.get("HEARTH_NPU_MODELS_DIR")
-    if env_dir:
-        dirs.append(Path(env_dir).expanduser())
+    owned_root = _owned_models_dir()
+    dirs.append(owned_root)
     for d in (Path.home() / ".local/share/hearth-npu/models", Path.home() / ".config/flm/models"):
         if d not in dirs:
             dirs.append(d)
@@ -234,7 +254,7 @@ def list_models() -> list[dict]:
             "architecture": meta.get("architecture") or "qwen4exp",
             "npu_target": meta.get("npu_target") or "aie2p",
             "supports_tool_calling": True,
-            "deletable": False,
+            "deletable": _is_owned_model_dir(raw_id),
             "lan_compatible": True,
         })
 
@@ -261,7 +281,7 @@ def list_models() -> list[dict]:
             "architecture": local["architecture"],
             "npu_target": local["npu_target"],
             "supports_tool_calling": True,
-            "deletable": False,
+            "deletable": _is_owned_model_dir(raw_id),
             "lan_compatible": True,
             "loadable": False,
             "load_error": (
@@ -352,6 +372,38 @@ def unload_model(model_id: str | None = None, *, npu_lock_held: bool = False) ->
     if resp.status_code >= 400:
         detail = (resp.text or "").strip()
         raise HearthNpuError(f"Hearth-NPU failed to unload (HTTP {resp.status_code}): {detail[:400]}")
+
+
+def delete_model(model_id: str) -> None:
+    """Delete a converted Hearth-NPU model stored under ~/.local/share/hearth-npu/models.
+
+    Models stored in FastFlowLM's shared ~/.config/flm/models folder are protected from
+    deletion through Hearth-NPU so FastFlowLM inventory is never unexpectedly removed.
+    """
+    raw_id = resolve_model(model_id).strip()
+    if not raw_id or "/" in raw_id or "\\" in raw_id or raw_id in (".", ".."):
+        raise HearthNpuError(f"Invalid Hearth-NPU model identifier: {model_id!r}")
+    root = _owned_models_dir()
+    target = root / raw_id
+    try:
+        resolved_root = root.resolve()
+        resolved_target = target.resolve()
+    except OSError as exc:
+        raise HearthNpuError(f"Could not resolve model path for '{raw_id}': {exc}") from exc
+    if resolved_target.parent != resolved_root or not resolved_target.is_dir():
+        raise HearthNpuError(
+            f"'{raw_id}' is not in Hearth-NPU's managed model folder ({root}); "
+            "shared FastFlowLM models must be removed through FastFlowLM."
+        )
+    # Best-effort unload first so the running server releases mmap handles before unlink.
+    try:
+        unload_model(model_id)
+    except HearthNpuError:
+        pass
+    try:
+        shutil.rmtree(resolved_target)
+    except OSError as exc:
+        raise HearthNpuError(f"Could not delete '{raw_id}': {exc}") from exc
 
 
 def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_penalty=None,

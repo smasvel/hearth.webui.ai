@@ -54,17 +54,49 @@ if command -v caddy >/dev/null; then
     --owner "$target_user" \
     --system-file /etc/caddy/Caddyfile
 fi
-apt-get install -y "${target_home}/.local/share/hearth/downloads/fastflowlm.deb"
+if [[ -f "${target_home}/.local/share/hearth/downloads/fastflowlm.deb" ]]; then
+  apt-get install -y "${target_home}/.local/share/hearth/downloads/fastflowlm.deb"
+else
+  echo "Skipping optional FastFlowLM package: ${target_home}/.local/share/hearth/downloads/fastflowlm.deb not found."
+fi
 usermod -aG render,video,docker "$target_user"
+# Grant permanent user-level memlock so `systemd --user` services (such as hearth-npu.service)
+# can open /dev/accel/accel0 (64 MiB MAP_LOCKED buffer) without sudo on every restart.
+install -d -m 0755 /etc/security/limits.d /etc/systemd/system/user@.service.d
+cat > /etc/security/limits.d/99-hearth-npu.conf <<'EOF'
+# Allow AMD XDNA2 (amdxdna) render-group users to pin NPU DMA buffers without sudo.
+@render soft memlock unlimited
+@render hard memlock unlimited
+EOF
+chmod 0644 /etc/security/limits.d/99-hearth-npu.conf
+cat > /etc/systemd/system/user@.service.d/99-hearth-npu-memlock.conf <<'EOF'
+# Allow systemd --user services (such as hearth-npu.service) to request LimitMEMLOCK=infinity.
+[Service]
+LimitMEMLOCK=infinity
+EOF
+chmod 0644 /etc/systemd/system/user@.service.d/99-hearth-npu-memlock.conf
 render_template "${project_dir}/deploy/systemd/flm.service" /etc/systemd/system/flm.service
 chmod 0644 /etc/systemd/system/flm.service
 render_template "${project_dir}/deploy/polkit/50-flm.rules" /etc/polkit-1/rules.d/50-flm.rules
 chmod 0644 /etc/polkit-1/rules.d/50-flm.rules
 systemctl daemon-reload
+target_uid=$(id -u "$target_user")
+user_mgr_pid=$(pgrep -u "$target_uid" -f 'systemd --user' | head -n 1 || true)
+if [[ -n $user_mgr_pid ]] && command -v prlimit >/dev/null 2>&1; then
+  prlimit --pid "$user_mgr_pid" --memlock=unlimited || true
+fi
 # Ubuntu 26.04 includes Lemonade in its own package repository.
-"${project_dir}/.venv/bin/python" -m playwright install-deps chromium
+if [[ -x "${project_dir}/.venv/bin/python" ]]; then
+  "${project_dir}/.venv/bin/python" -m playwright install-deps chromium || true
+else
+  echo "Skipping Playwright system-dep check until .venv is created by deploy/install-first-time.sh."
+fi
 render_template "${project_dir}/deploy/hearth-lynis-sudoers" /etc/sudoers.d/hearth-lynis
 chmod 0440 /etc/sudoers.d/hearth-lynis
 visudo -cf /etc/sudoers.d/hearth-lynis
-loginctl enable-linger "$target_user"
-tailscale serve --bg --https=8443 https+insecure://127.0.0.1:5443
+loginctl enable-linger "$target_user" || true
+if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then
+  tailscale serve --bg --https=8443 https+insecure://127.0.0.1:5443 || true
+else
+  echo "Skipping optional Tailscale Serve route (tailscale not installed or not connected)."
+fi

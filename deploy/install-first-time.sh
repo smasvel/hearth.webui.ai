@@ -3,7 +3,7 @@
 set -euo pipefail
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ ${1:-} == --help ]]; then
-  echo 'Usage: bash deploy/install-first-time.sh [--skip-browser] [--no-service] [--rebuild-agent-image] [--skip-backend-broker] [--skip-lmstudio-server] [--skip-model-download]'
+  echo 'Usage: bash deploy/install-first-time.sh [--skip-browser] [--no-service] [--rebuild-agent-image] [--skip-backend-broker] [--skip-lmstudio-server] [--skip-hearth-npu] [--skip-model-download]'
   echo 'Lemonade and required media model downloads are mandatory; --skip-model-download skips only the optional initial chat model.'
   echo 'Additional options are passed to tools/first_time_setup.py (--help lists them).'
   exit 0
@@ -16,6 +16,7 @@ install_browser=1
 install_service=1
 install_backend_broker=1
 install_lmstudio_server=1
+install_hearth_npu=1
 setup_args=()
 for argument in "$@"; do
   if [[ $argument == --skip-browser ]]; then
@@ -24,6 +25,8 @@ for argument in "$@"; do
     install_backend_broker=0
   elif [[ $argument == --skip-lmstudio-server ]]; then
     install_lmstudio_server=0
+  elif [[ $argument == --skip-hearth-npu ]]; then
+    install_hearth_npu=0
   else
     if [[ $argument == --no-service ]]; then install_service=0; fi
     setup_args+=("$argument")
@@ -39,7 +42,7 @@ command -v docker >/dev/null || needs_host_dependencies=1
 command -v ffmpeg >/dev/null || needs_host_dependencies=1
 command -v setfacl >/dev/null || needs_host_dependencies=1
 # A usable .venv is enough; the apt python3-venv package is only needed to create one.
-if [[ ! -x .venv/bin/python ]] && ! dpkg-query -W -f='${Status}' python3-venv 2>/dev/null | grep -qx 'install ok installed'; then
+if [[ ! -x "$project_dir/.venv/bin/python" ]] && ! dpkg-query -W -f='${Status}' python3-venv 2>/dev/null | grep -qx 'install ok installed'; then
   needs_host_dependencies=1
 fi
 if command -v docker >/dev/null && ! docker compose version >/dev/null 2>&1; then
@@ -79,7 +82,12 @@ fi
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -c 'import pypdf' || { echo 'PDF attachment support is unavailable: pypdf did not install.' >&2; exit 1; }
 if [[ $install_browser -eq 1 ]]; then
-  .venv/bin/python -m playwright install --with-deps chromium
+  if sudo -n true 2>/dev/null; then
+    .venv/bin/python -m playwright install --with-deps chromium
+  else
+    .venv/bin/python -m playwright install chromium
+    echo 'Note: installed Chromium without sudo system-package checks. If Playwright reports missing OS libraries, run: sudo .venv/bin/python -m playwright install-deps chromium'
+  fi
 fi
 # The Python setup step applies the canonical SQL schema, migrates model metadata and
 # legacy backend settings into PostgreSQL, and saves the encrypted application session
@@ -115,6 +123,11 @@ if [[ $install_service -eq 1 && -d /run/systemd/system ]]; then
     cp "$project_dir/deploy/systemd/llamacpp.service" "$HOME/.config/systemd/user/llamacpp.service"
   fi
   escaped_project_dir="${project_dir//%/%%}"
+  if [[ -f "$project_dir/deploy/systemd/lmstudio-shim.service" ]]; then
+    sed "s|HEARTH_PROJECT_DIR|$escaped_project_dir|g; s|%h/ai-webui|$escaped_project_dir|g" \
+      "$project_dir/deploy/systemd/lmstudio-shim.service" \
+      > "$HOME/.config/systemd/user/lmstudio-shim.service"
+  fi
   if [[ -f "$project_dir/deploy/systemd/llamacpp-shim.service" ]]; then
     sed "s|HEARTH_PROJECT_DIR|$escaped_project_dir|g; s|%h/ai-webui|$escaped_project_dir|g" \
       "$project_dir/deploy/systemd/llamacpp-shim.service" \
@@ -126,14 +139,41 @@ if [[ $install_service -eq 1 && -d /run/systemd/system ]]; then
       > "$HOME/.config/systemd/user/hearth-npu-shim.service"
   fi
   systemctl --user daemon-reload
+  if [[ -f "$HOME/.config/systemd/user/lmstudio-shim.service" ]]; then
+    systemctl --user enable --now lmstudio-shim.service || true
+  fi
   if [[ -f "$HOME/.config/systemd/user/llamacpp-shim.service" ]]; then
     systemctl --user enable --now llamacpp-shim.service || true
   fi
   if [[ -f "$HOME/.config/systemd/user/hearth-npu-shim.service" ]]; then
     systemctl --user enable --now hearth-npu-shim.service || true
   fi
-  if [[ -c /dev/accel/accel0 ]] && ! systemctl list-unit-files hearth-npu.service 2>/dev/null | grep -q '^hearth-npu\.service'; then
-    echo 'AMD NPU (/dev/accel/accel0) detected. To enable the Hearth-NPU backend, build hearth-npu/ and install hearth-npu.service (see deploy/FIRST_TIME_INSTALL.md).'
+  if [[ $install_hearth_npu -eq 0 ]]; then
+    echo 'Skipping Hearth-NPU service check (--skip-hearth-npu).'
+  elif [[ -c /dev/accel/accel0 ]]; then
+    hearth_npu_installed=0
+    if [[ -f "$HOME/.config/systemd/user/hearth-npu.service" ]] || [[ -f /etc/systemd/system/hearth-npu.service ]]; then
+      hearth_npu_installed=1
+    fi
+    npu_installer=""
+    for candidate in "$project_dir/hearth-npu" "$project_dir/../hearth-npu"; do
+      if [[ -x "$candidate/.venv/bin/python" && -f "$candidate/deploy/install-user-service.sh" ]]; then
+        npu_installer="$candidate/deploy/install-user-service.sh"
+        break
+      fi
+    done
+    if [[ $hearth_npu_installed -eq 0 && -n "$npu_installer" ]]; then
+      hard_memlock=$(ulimit -Hl 2>/dev/null || echo 0)
+      if [[ "$hard_memlock" == "unlimited" ]] || (( hard_memlock >= 65536 )); then
+        bash "$npu_installer" || true
+      else
+        echo "AMD NPU (/dev/accel/accel0) detected with ${hard_memlock} KiB user memlock."
+        echo "Run once with sudo to enable passwordless user-service Hearth-NPU:"
+        echo "  sudo bash \"$npu_installer\""
+      fi
+    elif [[ $hearth_npu_installed -eq 0 ]]; then
+      echo 'AMD NPU (/dev/accel/accel0) detected. To enable Hearth-NPU, build hearth-npu/ and run deploy/install-user-service.sh (see deploy/FIRST_TIME_INSTALL.md).'
+    fi
   fi
   # Hearth no longer auto-updates the local OpenCode config. The generated config
   # is shown in Help for manual copy/save.

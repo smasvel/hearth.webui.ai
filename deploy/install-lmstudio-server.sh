@@ -87,8 +87,14 @@ systemctl --user enable --now lmstudio-server.timer
 systemctl --user restart lmstudio-server.service
 
 status=$(systemctl --user is-active lmstudio-server.timer 2>/dev/null || true)
+lms_present=0
+if command -v lms >/dev/null 2>&1 || [[ -x $lms_bin ]]; then
+  lms_present=1
+fi
 if [[ $status == active ]] && curl --silent --max-time 4 --output /dev/null --fail http://127.0.0.1:1234/api/v0/models; then
   echo 'lmstudio-server timer enabled; LM Studio API on port 1234 is healthy.'
+elif [[ $status == active && $lms_present -eq 0 ]]; then
+  echo 'lmstudio-server timer enabled (LM Studio CLI not installed yet; bootstrap is a no-op until installed).'
 else
   echo 'lmstudio-server could not be started; check:'
   echo '  systemctl --user status lmstudio-server.service'

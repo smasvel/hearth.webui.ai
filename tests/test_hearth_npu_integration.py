@@ -480,6 +480,103 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         self.assertIn('id="npu-candidates-table"', html)
         self.assertIn("Hearth-NPU Converter", html)
 
+    def test_client_delete_model_removes_owned_dir_and_protects_shared_flm(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            owned_root = Path(tmp) / "hearth-npu-models"
+            model_dir = owned_root / "Custom-Test-NPU2"
+            model_dir.mkdir(parents=True)
+            (model_dir / "model.q4nx").write_bytes(b"Q4NX")
+
+            with (
+                mock.patch.dict("os.environ", {"HEARTH_NPU_MODELS_DIR": str(owned_root)}, clear=False),
+                mock.patch("hearth.backends.hearth_npu_client.unload_model") as mock_unload,
+            ):
+                self.assertTrue(hearth_npu_client._is_owned_model_dir("Custom-Test-NPU2"))
+                self.assertFalse(hearth_npu_client._is_owned_model_dir("../escape"))
+                hearth_npu_client.delete_model("hearth-npu/Custom-Test-NPU2")
+                self.assertFalse(model_dir.exists())
+                mock_unload.assert_called_once_with("hearth-npu/Custom-Test-NPU2")
+
+                with self.assertRaises(hearth_npu_client.HearthNpuError):
+                    hearth_npu_client.delete_model("hearth-npu/Shared-FLM-Model")
+                with self.assertRaises(hearth_npu_client.HearthNpuError):
+                    hearth_npu_client.delete_model("hearth-npu/../escape")
+
+    def test_settings_store_encrypts_hearth_npu_api_key(self):
+        from hearth.storage import settings_store
+        self.assertEqual(settings_store._LEGACY_ENV_SETTINGS.get("HEARTH_NPU_BASE_URL"), "hearth_npu_base_url")
+        self.assertEqual(settings_store._LEGACY_ENV_SETTINGS.get("HEARTH_NPU_API_KEY"), "hearth_npu_api_key")
+        self.assertIn("hearth_npu_api_key", settings_store._SECRET_KEYS)
+
+    def test_downloads_template_and_broker_include_hearth_npu_and_llamacpp(self):
+        from deploy import backend_broker
+        from pathlib import Path
+        self.assertIn("hearth-npu.service", backend_broker._DEFAULT_SERVICES)
+        self.assertIn("llamacpp.service", backend_broker._DEFAULT_SERVICES)
+        downloads_html = Path("templates/downloads.html").read_text(encoding="utf-8")
+        self.assertIn("'hearth_npu'", downloads_html)
+        self.assertIn('id="section-hearth-npu"', downloads_html)
+
+    def test_restart_hearth_npu_and_service_status_track_jobs_and_live_scope(self):
+        import contextlib
+        import time as _time
+        from hearth.storage import database, model_metadata_store, settings_store
+        import app as hearth_app
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(database.temporary_schema())
+            settings_store.init_db()
+            model_metadata_store.init_db()
+            stack.enter_context(mock.patch.object(
+                hearth_app.users_store, "get_user_by_id",
+                side_effect=lambda uid: {"id": uid, "username": uid, "role": "admin"},
+            ))
+            client = hearth_app.app.test_client()
+            with client.session_transaction() as sess:
+                sess.update(
+                    logged_in=True,
+                    user_id="admin",
+                    username="admin",
+                    role="admin",
+                    login_csrf_token="tok",
+                    last_activity=_time.time(),
+                )
+            with (
+                mock.patch.object(hearth_app.hearth_npu, "_systemctl", return_value="active\n") as mock_ctl,
+                mock.patch.object(hearth_app.hearth_npu, "_service_scope", return_value="user"),
+                mock.patch.object(hearth_app.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="true\n", stderr="")),
+                mock.patch.object(hearth_app.requests, "get", return_value=mock.Mock(status_code=200)),
+            ):
+                res = client.post("/api/admin/restart-hearth-npu", headers={"X-CSRF-Token": "tok"})
+                self.assertEqual(res.status_code, 200)
+                payload = res.get_json()
+                self.assertTrue(payload["hearth_npu"]["ok"])
+                job_id = payload.get("_job_id")
+                self.assertTrue(job_id)
+                mock_ctl.assert_any_call("restart", timeout=120)
+
+                job_res = client.get(f"/api/admin/restart-status/{job_id}")
+                self.assertEqual(job_res.status_code, 200)
+                job = job_res.get_json()
+                self.assertEqual(job["scope"], "Hearth-NPU")
+                self.assertEqual(job["status"], "done")
+                self.assertEqual(job["progress"], 1)
+                self.assertEqual(job["total"], 1)
+
+                svc_res = client.get("/api/admin/service-status")
+                self.assertEqual(svc_res.status_code, 200)
+                svc_data = svc_res.get_json()
+                by_name = {s["service"]: s for s in svc_data["services"]}
+                self.assertIn("Hearth-NPU", by_name)
+                self.assertEqual(by_name["Hearth-NPU"]["status"], "started")
+                self.assertIn("user service active", by_name["Hearth-NPU"]["detail"])
+                self.assertIn("LM Studio", by_name)
+                self.assertEqual(by_name["LM Studio"]["status"], "started")
+                self.assertIn("llama.cpp", by_name)
+                self.assertTrue(any(j["id"] == job_id for j in svc_data["restart_jobs"]))
+
 
 if __name__ == "__main__":
     unittest.main()

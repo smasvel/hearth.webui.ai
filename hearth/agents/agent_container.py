@@ -260,6 +260,12 @@ class _ModelProxyHandler(BaseHTTPRequestHandler):
                             requests.post(f'http://127.0.0.1:13307/_hearth/cancel/{cancel_id}', timeout=2)
                         except requests.RequestException:
                             logging.warning('Could not signal LM Studio to stop agent stream %s.', live_id)
+                    elif proxy.get('provider_id') == 'hearth_npu':
+                        try:
+                            from hearth.backends import hearth_npu_client as hearth_npu
+                            hearth_npu.cancel_active(proxy.get('model_id'))
+                        except Exception:
+                            logging.warning('Could not signal Hearth-NPU to stop agent stream %s.', live_id)
                 live_requests.set_cancel_callback(live_id, cancel_upstream)
             if cancel_id:
                 with self.server.active_lock:
@@ -779,7 +785,7 @@ class ContainerOpenCode(OpenCode):
         # Lemonade's current llama.cpp path uses the top-level request control to
         # reach native reasoning settings; retain the template option for providers
         # that consume Qwen-style chat-template kwargs.
-        if provider_id in ('lemonade', 'lmstudio'):
+        if provider_id in ('lemonade', 'lmstudio', 'hearth_npu'):
             extra_body['enable_thinking'] = enable_thinking
         if provider_id == 'opencode':
             # OpenCode Go's OpenAI-compatible endpoint rejects this
@@ -1150,7 +1156,7 @@ class ContainerOpenCode(OpenCode):
         saved_extra = (saved_provider.get('options') or {}).get('extraBody') or {}
         saved_thinking = (saved_extra.get('chat_template_kwargs') or {}).get('enable_thinking', True)
         if (saved_thinking != job.get('enable_thinking', True)
-                or (provider_id == 'lmstudio' and saved_extra.get('enable_thinking') != job.get('enable_thinking', True))):
+                or (provider_id in ('lmstudio', 'hearth_npu') and saved_extra.get('enable_thinking') != job.get('enable_thinking', True))):
             self._report(job, 'Starting a fresh session with the assignment’s current thinking setting from the saved workspace.')
             return self.create(job)
         try:

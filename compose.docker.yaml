@@ -75,6 +75,10 @@ services:
       # shared state does not end up root-only.
       - ${HEARTH_HOST_HOME:?Run deploy/install-docker.sh first}/.config/fastflowlm:${HEARTH_HOST_HOME:?Run deploy/install-docker.sh first}/.config/fastflowlm
       - ${HEARTH_HOST_HOME:?Run deploy/install-docker.sh first}/.config/flm:${HEARTH_HOST_HOME:?Run deploy/install-docker.sh first}/.config/flm
+      # Share Hearth-NPU converted Q4NX models with the host runtime so Docker Hearth
+      # discovers, converts, and manages Hearth-NPU models identically to LM Studio.
+      - ${HEARTH_HOST_HOME:?Run deploy/install-docker.sh first}/.local/share/hearth-npu:/root/.local/share/hearth-npu
+      - ${HEARTH_HOST_HOME:?Run deploy/install-docker.sh first}/.local/share/hearth-npu:${HEARTH_HOST_HOME:?Run deploy/install-docker.sh first}/.local/share/hearth-npu
     healthcheck:
       test: ["CMD-SHELL", "curl --fail --silent --insecure https://127.0.0.1:$$PORT/login > /dev/null"]
       interval: 15s

@@ -31,10 +31,11 @@ DEFAULT_PORT = int(os.environ.get("HEARTH_BACKEND_BROKER_PORT", "8765"))
 DEFAULT_TOKEN_FILE = os.path.expanduser(
     os.environ.get("HEARTH_BACKEND_BROKER_TOKEN_FILE", "~/.config/hearth/backend-broker/token")
 )
-# Docker Hearth drives these three host units. Keeping the list explicit makes the blast
-# radius of a leaked token very small. FastFlowLM is a *system* unit (NPU memlock); vLLM
-# and KoboldCPP are user units, and the broker preserves that scope distinction.
-_DEFAULT_SERVICES = "vllm.service,kobold.service,q38rocm.service,flm.service,hearth-npu.service"
+# Docker Hearth drives these host units. Keeping the list explicit makes the blast
+# radius of a leaked token very small. FastFlowLM is a *system* unit (NPU memlock); vLLM,
+# KoboldCPP, q38rocm, llama.cpp, and Hearth-NPU can run as user units (or system for legacy
+# Hearth-NPU), and the broker preserves that scope distinction.
+_DEFAULT_SERVICES = "vllm.service,kobold.service,q38rocm.service,llamacpp.service,flm.service,hearth-npu.service"
 _ALLOWED_VERBS = frozenset({"start", "stop", "restart", "daemon-reload", "is-active", "is-enabled"})
 _ALLOWED_SCOPES = frozenset({"user", "system"})
 # The FLM CLI is only used from Docker Hearth to keep model *inventory*, download and

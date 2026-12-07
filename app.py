@@ -2047,12 +2047,50 @@ def _restart_lemonade_backend():
                 "restart manually with 'docker restart lemonade-server'. Original error: " + str(exc)[:200]) from exc
 
 
+def _restart_hearth_npu_backend():
+    """Restart hearth-npu.service (auto-detecting user vs system scope) and refresh its shim."""
+    hearth_npu._systemctl("restart", timeout=120)
+    subprocess.run(
+        ["systemctl", "--user", "restart", "hearth-npu-shim.service"],
+        check=False, capture_output=True, text=True, timeout=60,
+    )
+
+
+def _restart_lmstudio_backend():
+    """Restart LM Studio's API server and refresh its proxy shim."""
+    try:
+        lms._run_lms(["server", "stop"], timeout=60)
+    except Exception:
+        pass
+    lms._run_lms(["server", "start", "--port", "1234"], timeout=120)
+    subprocess.run(
+        ["systemctl", "--user", "restart", "lmstudio-shim.service"],
+        check=False, capture_output=True, text=True, timeout=60,
+    )
+
+
+def _start_lemonade_backend():
+    """Start Lemonade Docker container and its user-level guard shim."""
+    subprocess.run(["docker", "start", "lemonade-server"], check=True, capture_output=True, text=True, timeout=120)
+    subprocess.run(["systemctl", "--user", "start", "lemonade-guard-shim.service"],
+                   check=False, capture_output=True, text=True, timeout=60)
+
+
+def _stop_lemonade_backend():
+    """Stop Lemonade guard shim and Docker container."""
+    subprocess.run(["systemctl", "--user", "stop", "lemonade-guard-shim.service"],
+                   check=False, capture_output=True, text=True, timeout=60)
+    subprocess.run(["docker", "stop", "lemonade-server"], check=True, capture_output=True, text=True, timeout=120)
+
+
 @app.post("/api/admin/restart-backends")
 @admin_required
 def api_restart_backends():
     import uuid
     body = request.get_json(force=True, silent=True) or {}
-    selected = body.get("backends") or list({"LM Studio", "Lemonade", "vLLM", "KoboldCPP", "q38rocm", "FastFlowLM", "Hearth-NPU"})
+    selected = body.get("backends") or [
+        "LM Studio", "Lemonade", "vLLM", "KoboldCPP", "q38rocm", "llama.cpp", "FastFlowLM", "Hearth-NPU"
+    ]
     preserve_mandatory = body.get("preserve_mandatory", True)
 
     def restart_q38_if_running():
@@ -2060,14 +2098,25 @@ def api_restart_backends():
             return q38rocm._systemctl("restart", timeout=120)
         return "q38rocm is stopped; leaving it unloaded."
 
+    def restart_llamacpp_if_running():
+        if llamacpp._systemctl("is-active").strip() == "active":
+            llamacpp._systemctl("restart", timeout=120)
+            subprocess.run(
+                ["systemctl", "--user", "restart", "llamacpp-shim.service"],
+                check=False, capture_output=True, text=True, timeout=60,
+            )
+            return "llama.cpp restarted."
+        return "llama.cpp is stopped; leaving it unloaded."
+
     all_services = {
-        "LM Studio": lambda: lms._run_lms(["server", "stop"], timeout=120),
-        "Lemonade": lambda: _restart_lemonade_backend(),
+        "LM Studio": _restart_lmstudio_backend,
+        "Lemonade": _restart_lemonade_backend,
         "vLLM": lambda: vllm._systemctl("restart", timeout=120),
         "KoboldCPP": lambda: kobold._systemctl("restart", timeout=120),
         "q38rocm": restart_q38_if_running,
+        "llama.cpp": restart_llamacpp_if_running,
         "FastFlowLM": lambda: fastflowlm._systemctl("restart", timeout=120),
-        "Hearth-NPU": lambda: hearth_npu._systemctl("restart", timeout=120),
+        "Hearth-NPU": _restart_hearth_npu_backend,
     }
     services = {k: v for k, v in all_services.items() if k in selected}
 
@@ -2076,16 +2125,20 @@ def api_restart_backends():
         _SUPPORT_TYPES = {"embeddings", "embedding", "transcription", "tts"}
         try:
             models = []
-            try:
-                models = lms.list_models() + lemonade.list_models() + vllm.list_models() + kobold.list_models() + fastflowlm.list_models() + q38rocm.list_models()
-            except Exception:
-                pass
+            for fn in (
+                lms.list_models, lemonade.list_models, vllm.list_models, kobold.list_models,
+                fastflowlm.list_models, q38rocm.list_models, llamacpp.list_models, hearth_npu.list_models,
+            ):
+                try:
+                    models.extend(fn())
+                except Exception:
+                    pass
             for m in models:
                 if m.get("state") == "loaded" and m.get("type") not in _SUPPORT_TYPES:
                     try:
                         # Best-effort unload; don't block restart on failure
                         pass
-                    except Exception as exc:
+                    except Exception:
                         pass
         except Exception:
             pass
@@ -2100,10 +2153,12 @@ def api_restart_backends():
     progress = 0
     for name, restart in services.items():
         try:
-            model_metadata_store.record_service_status(name, "restarting")
-            restart()
-            results[name] = {"ok": True, "message": "Restart requested."}
-            model_metadata_store.record_service_status(name, "started")
+            model_metadata_store.record_service_status(name, "restarting", detail="Restart requested by admin")
+            outcome = restart()
+            msg = outcome if isinstance(outcome, str) and outcome.strip() else "Restart requested."
+            results[name] = {"ok": True, "message": msg}
+            final_state = "stopped" if isinstance(outcome, str) and "leaving it unloaded" in outcome else "started"
+            model_metadata_store.record_service_status(name, final_state, detail=msg)
         except Exception as exc:
             results[name] = {"ok": False, "message": str(exc)[:300]}
             model_metadata_store.record_service_status(name, "error", detail=str(exc)[:300])
@@ -2129,18 +2184,26 @@ def api_restart_backends():
 def api_start_backend():
     body = request.get_json(force=True, silent=True) or {}
     name = body.get("backend")
+    if isinstance(name, str) and name.startswith("Lemonade"):
+        name = "Lemonade"
     _BACKEND_START = {
+        "LM Studio": lambda: lms._run_lms(["server", "start", "--port", "1234"], timeout=120),
+        "Lemonade": _start_lemonade_backend,
         "vLLM": lambda: vllm._systemctl("start", timeout=120),
         "KoboldCPP": lambda: kobold._systemctl("start", timeout=120),
         "q38rocm": lambda: q38rocm._systemctl("start", timeout=120),
         "llama.cpp": lambda: llamacpp._systemctl("start", timeout=120),
         "FastFlowLM": lambda: fastflowlm._systemctl("start", timeout=120),
-        "Hearth-NPU": lambda: hearth_npu._systemctl("start", timeout=120),
+        "Hearth-NPU": lambda: (
+            hearth_npu._systemctl("start", timeout=120),
+            subprocess.run(["systemctl", "--user", "start", "hearth-npu-shim.service"],
+                           check=False, capture_output=True, text=True, timeout=60),
+        ),
     }
     if name not in _BACKEND_START:
         return jsonify({"error": f"Unknown or unsupported backend: {name}"}), 400
     try:
-        model_metadata_store.record_service_status(name, "starting")
+        model_metadata_store.record_service_status(name, "starting", detail="Starting by admin")
         _BACKEND_START[name]()
         model_metadata_store.record_service_status(name, "started", detail="Started by admin")
         return jsonify({"ok": True, "message": f"{name} started."})
@@ -2154,19 +2217,22 @@ def api_start_backend():
 def api_stop_backend():
     body = request.get_json(force=True, silent=True) or {}
     name = body.get("backend")
+    if isinstance(name, str) and name.startswith("Lemonade"):
+        name = "Lemonade"
     _BACKEND_STOP = {
+        "LM Studio": lambda: lms._run_lms(["server", "stop"], timeout=120),
+        "Lemonade": _stop_lemonade_backend,
         "vLLM": lambda: vllm._systemctl("stop", timeout=120),
         "KoboldCPP": lambda: kobold._systemctl("stop", timeout=120),
         "q38rocm": lambda: q38rocm._systemctl("stop", timeout=120),
         "llama.cpp": lambda: llamacpp._systemctl("stop", timeout=120),
         "FastFlowLM": lambda: fastflowlm._systemctl("stop", timeout=120),
         "Hearth-NPU": lambda: hearth_npu._systemctl("stop", timeout=120),
-        "Lemonade": lambda: subprocess.run(["systemctl", "--user", "stop", "lemonade-guard-shim.service"], check=True, capture_output=True, text=True, timeout=120),
     }
     if name not in _BACKEND_STOP:
         return jsonify({"error": f"Unknown or unsupported backend: {name}"}), 400
     try:
-        model_metadata_store.record_service_status(name, "stopping")
+        model_metadata_store.record_service_status(name, "stopping", detail="Stopping by admin")
         _BACKEND_STOP[name]()
         model_metadata_store.record_service_status(name, "stopped", detail="Stopped by admin")
         return jsonify({"ok": True, "message": f"{name} stopped."})
@@ -2175,38 +2241,75 @@ def api_stop_backend():
         return jsonify({"ok": False, "message": str(exc)[:300]}), 502
 
 
+def _tracked_single_backend_restart(service_label: str, response_key: str, restart_fn, *, require_active_fn=None, inactive_msg: str | None = None):
+    import uuid
+    if require_active_fn is not None:
+        try:
+            is_active = bool(require_active_fn())
+        except Exception as exc:
+            return jsonify({response_key: {"ok": False, "message": str(exc)[:300]}}), 502
+        if not is_active:
+            return jsonify({response_key: {"ok": False, "message": inactive_msg or f"{service_label} is stopped."}}), 409
+    job_id = f"restart-{response_key}-{uuid.uuid4().hex[:8]}"
+    try:
+        model_metadata_store.create_restart_job(job_id, service_label, 1)
+        model_metadata_store.record_service_status(service_label, "restarting", detail="Restart requested by admin")
+    except Exception as exc:
+        print(f"[restart] Could not create restart job for {service_label}: {exc}", flush=True)
+    try:
+        restart_fn()
+        try:
+            model_metadata_store.record_service_status(service_label, "started", detail="Restarted by admin")
+            model_metadata_store.update_restart_job(job_id, progress=1, status="done", detail=f"{service_label} restarted")
+        except Exception:
+            pass
+        return jsonify({response_key: {"ok": True, "message": "Restart requested."}, "_job_id": job_id})
+    except Exception as exc:
+        msg = str(exc)[:300]
+        try:
+            model_metadata_store.record_service_status(service_label, "error", detail=msg)
+            model_metadata_store.update_restart_job(job_id, progress=1, status="error", detail=f"{service_label} restart failed", error=msg)
+        except Exception:
+            pass
+        return jsonify({response_key: {"ok": False, "message": msg}, "_job_id": job_id}), 502
+
+
 @app.post("/api/admin/restart-q38rocm")
 @admin_required
 def api_restart_q38rocm():
-    try:
-        if q38rocm._systemctl("is-active").strip() != "active":
-            return jsonify({"q38rocm": {"ok": False, "message": "q38rocm is stopped; load it from Models before restarting."}}), 409
-        q38rocm._systemctl("restart", timeout=120)
-        return jsonify({"q38rocm": {"ok": True, "message": "Restart requested."}})
-    except Exception as exc:
-        return jsonify({"q38rocm": {"ok": False, "message": str(exc)[:300]}}), 502
+    return _tracked_single_backend_restart(
+        "q38rocm",
+        "q38rocm",
+        lambda: q38rocm._systemctl("restart", timeout=120),
+        require_active_fn=lambda: q38rocm._systemctl("is-active").strip() == "active",
+        inactive_msg="q38rocm is stopped; load it from Models before restarting.",
+    )
 
 
 @app.post("/api/admin/restart-llamacpp")
 @admin_required
 def api_restart_llamacpp():
-    try:
-        if llamacpp._systemctl("is-active").strip() != "active":
-            return jsonify({"llamacpp": {"ok": False, "message": "llama.cpp is stopped; load it from Models before restarting."}}), 409
-        llamacpp._systemctl("restart", timeout=120)
-        return jsonify({"llamacpp": {"ok": True, "message": "Restart requested."}})
-    except llamacpp.LlamaCppError as exc:
-        return jsonify({"llamacpp": {"ok": False, "message": str(exc)[:300]}}), 502
+    return _tracked_single_backend_restart(
+        "llama.cpp",
+        "llamacpp",
+        lambda: (
+            llamacpp._systemctl("restart", timeout=120),
+            subprocess.run(["systemctl", "--user", "restart", "llamacpp-shim.service"],
+                           check=False, capture_output=True, text=True, timeout=60),
+        ),
+        require_active_fn=lambda: llamacpp._systemctl("is-active").strip() == "active",
+        inactive_msg="llama.cpp is stopped; load it from Models before restarting.",
+    )
 
 
 @app.post("/api/admin/restart-hearth-npu")
 @admin_required
 def api_restart_hearth_npu():
-    try:
-        hearth_npu._systemctl("restart", timeout=120)
-        return jsonify({"hearth_npu": {"ok": True, "message": "Restart requested."}})
-    except hearth_npu.HearthNpuError as exc:
-        return jsonify({"hearth_npu": {"ok": False, "message": str(exc)[:300]}}), 502
+    return _tracked_single_backend_restart(
+        "Hearth-NPU",
+        "hearth_npu",
+        _restart_hearth_npu_backend,
+    )
 
 
 @app.get("/api/admin/restart-status/<job_id>")
@@ -2218,22 +2321,69 @@ def api_restart_status(job_id):
     return jsonify(job)
 
 
+def _live_systemd_service_probe(name: str, check_fn, detail_on_active: str = "systemd service active"):
+    try:
+        active = bool(check_fn())
+        return ("started" if active else "stopped", detail_on_active if active else "systemd service inactive")
+    except Exception as exc:
+        return ("unknown", f"status check failed: {str(exc)[:120]}")
+
+
 @app.get("/api/admin/service-status")
 @admin_required
 def api_service_status():
-    services = model_metadata_store.get_service_status()
-    # Verify LM Studio reachability instead of trusting a stale stored state.
+    stored_list = model_metadata_store.get_service_status()
+    by_name = {s.get("service"): dict(s) for s in stored_list if s.get("service")}
+    now = time.time()
+
+    _TRANSIENT = {"restarting", "starting", "stopping"}
+
+    def _upsert_live(name: str, status: str, detail: str):
+        existing = by_name.get(name)
+        # Preserve in-flight restarting/starting/stopping transitions for up to 3 minutes.
+        if existing and existing.get("status") in _TRANSIENT and (now - float(existing.get("updated_at") or 0)) < 180:
+            return
+        by_name[name] = {
+            "service": name,
+            "status": status,
+            "updated_at": existing.get("updated_at", now) if existing and existing.get("status") == status else now,
+            "detail": detail,
+        }
+
+    # Verify LM Studio reachability live (fix legacy "lmstudio" vs "LM Studio" key mismatch).
+    by_name.pop("lmstudio", None)
     try:
-        import requests
-        resp = requests.get("http://localhost:1234/api/v0/models", timeout=3)
+        resp = requests.get(f"{lms.base_url()}/api/v0/models", timeout=3)
         lm_ok = resp.status_code < 400
     except Exception:
         lm_ok = False
-    for svc in services:
-        if svc.get("service") == "lmstudio":
-            svc["status"] = "ok" if lm_ok else "error"
-            if not lm_ok:
-                svc["detail"] = "LM Studio API server is not reachable on port 1234."
+    _upsert_live(
+        "LM Studio",
+        "started" if lm_ok else "stopped",
+        f"API reachable at {lms.base_url()}" if lm_ok else f"LM Studio API server is not reachable at {lms.base_url()}.",
+    )
+
+    # Live-probe systemd-managed backends (including Hearth-NPU with user vs system scope).
+    npu_scope = hearth_npu._service_scope()
+    npu_status_val, npu_detail = _live_systemd_service_probe(
+        "Hearth-NPU",
+        lambda: hearth_npu._systemctl("is-active").strip() == "active",
+        detail_on_active=f"{npu_scope} service active ({hearth_npu.base_url()})",
+    )
+    if npu_status_val == "stopped":
+        npu_detail = f"{npu_scope} service stopped"
+    _upsert_live("Hearth-NPU", npu_status_val, npu_detail)
+
+    for label, check_fn in (
+        ("llama.cpp", lambda: llamacpp._systemctl("is-active").strip() == "active"),
+        ("vLLM", lambda: vllm._systemctl("is-active").strip() == "active" if hasattr(vllm, "_systemctl") else False),
+        ("KoboldCPP", lambda: kobold._systemctl("is-active").strip() == "active" if hasattr(kobold, "_systemctl") else False),
+        ("q38rocm", lambda: q38rocm._systemctl("is-active").strip() == "active" if hasattr(q38rocm, "_systemctl") else False),
+        ("FastFlowLM", lambda: fastflowlm._systemctl("is-active").strip() == "active" if hasattr(fastflowlm, "_systemctl") else False),
+    ):
+        st, dt = _live_systemd_service_probe(label, check_fn)
+        _upsert_live(label, st, dt)
+
     # Real-time Lemonade service status via Docker container inspection
     docker_active = None
     docker_detail = ""
@@ -2249,7 +2399,6 @@ def api_service_status():
             docker_detail = "docker container not found"
     except Exception as exc:
         docker_detail = f"docker check failed: {exc}"
-    # Determine final status and detail
     if docker_active is not None:
         service_name = "Lemonade (docker)"
         status = "active" if docker_active else "inactive"
@@ -2258,15 +2407,28 @@ def api_service_status():
         service_name = "Lemonade"
         status = "unknown"
         detail = docker_detail or "status unknown"
-    # Avoid duplicate Lemonade entries (stored state vs docker).
-    services = [s for s in services if s.get("service") not in ("Lemonade", "Lemonade (docker)")]
-    services.append({
+    by_name.pop("Lemonade", None)
+    by_name.pop("Lemonade (docker)", None)
+    by_name[service_name] = {
         "service": service_name,
         "status": status,
-        "updated_at": time.time(),
-        "detail": detail
-    })
-    return jsonify({"services": services})
+        "updated_at": now,
+        "detail": detail,
+    }
+
+    order = [
+        "hearth", "Hearth-NPU", "LM Studio", "Lemonade (docker)", "Lemonade",
+        "FastFlowLM", "llama.cpp", "q38rocm", "KoboldCPP", "vLLM",
+    ]
+    services = sorted(
+        by_name.values(),
+        key=lambda item: (order.index(item["service"]) if item["service"] in order else 999, item["service"].lower()),
+    )
+    try:
+        restart_jobs = model_metadata_store.list_restart_jobs(limit=10)
+    except Exception:
+        restart_jobs = []
+    return jsonify({"services": services, "restart_jobs": restart_jobs})
 
 
 @app.post("/api/admin/restart-hearth")
@@ -3022,7 +3184,11 @@ def api_quiz_generate():
     try:
         text = _collect_completion(messages, model, temperature=0.5, max_tokens=2400,
                                    session_id='quiz:' + conversation_id)
-    except (lemonade.LemonadeError, vllm.VLLMError, zen.OpenCodeError, lms.LMStudioError) as exc:
+    except (
+        lemonade.LemonadeError, vllm.VLLMError, zen.OpenCodeError,
+        lms.LMStudioError, hearth_npu.HearthNpuError, fastflowlm.FastFlowLMError,
+        kobold.KoboldError, llamacpp.LlamaCppError,
+    ) as exc:
         return jsonify({"error": f"Generation failed: {exc}"}), 502
     questions = quiz_store.parse_generated(text, count)
     if not questions:
@@ -5811,7 +5977,8 @@ def api_delete_model():
         return jsonify({"error": "'identifier' is required"}), 400
     backend = next((name for name, client in (
         ('opencode', zen), ('vllm', vllm), ('kobold', kobold),
-        ('fastflowlm', fastflowlm), ('lemonade', lemonade), ('q38rocm', q38rocm),
+        ('fastflowlm', fastflowlm), ('hearth_npu', hearth_npu),
+        ('lemonade', lemonade), ('q38rocm', q38rocm),
         ('llamacpp', llamacpp),
     ) if client.owns_model(identifier)), 'lmstudio')
     if not getattr(_model_test_context, 'active', False):
@@ -5861,6 +6028,12 @@ def api_delete_model():
             fastflowlm.delete_model(identifier)
         except fastflowlm.FastFlowLMError as exc:
             return jsonify({"error": str(exc)}), 502
+        return jsonify({"ok": True})
+    if backend == 'hearth_npu':
+        try:
+            hearth_npu.delete_model(identifier)
+        except hearth_npu.HearthNpuError as exc:
+            return jsonify({"error": str(exc)}), 409
         return jsonify({"ok": True})
     if backend == 'lemonade':
         # Frees memory first, disk second — a loaded-but-deleted model would be a
@@ -6798,7 +6971,7 @@ def api_test_settings():
         ok, message = _test_caddy(port, caddy["bearer_token"], path, host=ts_ip)
     else:
         return jsonify({
-        "error": "'target' must be lmstudio, lemonade, vllm, opencode, kobold, q38rocm, fastflowlm, huggingface, "
+        "error": "'target' must be lmstudio, lemonade, vllm, opencode, kobold, q38rocm, fastflowlm, hearth_npu, huggingface, "
                      "or a caddy_*/tailscale_* variant",
         }), 400
     return jsonify({"ok": ok, "message": message})
@@ -8888,6 +9061,7 @@ if __name__ == "__main__":
 
     print(f"LM Studio backend: {lms.base_url()}")
     print(f"Lemonade (Ryzen AI NPU) backend: {lemonade.base_url()}")
+    print(f"Hearth-NPU (AMD XDNA2) backend: {hearth_npu.base_url()}")
     print(f"Serving on https://{host}:{port}  (self-signed cert, browser will warn once)")
     for ip in _local_ipv4_addresses():
         print(f"LAN access: https://{ip}:{port}")

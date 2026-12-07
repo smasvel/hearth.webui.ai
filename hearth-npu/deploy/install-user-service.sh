@@ -19,6 +19,17 @@ if [[ ! -f "$template" ]]; then
   exit 1
 fi
 
+# If invoked from an embedded copy (e.g. ai-webui/hearth-npu) whose .venv lives in a
+# sibling hearth-npu checkout, resolve to the built checkout automatically.
+if [[ ! -x "$npu_dir/.venv/bin/python" && -x "$npu_dir/../../hearth-npu/.venv/bin/python" ]]; then
+  npu_dir=$(cd -- "$npu_dir/../../hearth-npu" && pwd)
+fi
+if [[ ! -x "$npu_dir/.venv/bin/python" ]]; then
+  echo "Hearth-NPU virtualenv not found at $npu_dir/.venv/bin/python." >&2
+  echo "Create it and build libhearth_npu.so first (see hearth-npu/README.md), then rerun this script." >&2
+  exit 1
+fi
+
 if [[ $EUID -eq 0 ]]; then
   target_user=${SUDO_USER:-}
   if [[ -z $target_user || $target_user == root ]]; then

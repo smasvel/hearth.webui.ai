@@ -111,7 +111,7 @@ ensure_env HEARTH_HOST_GID "$(id -g)"
 chmod 600 .env.docker
 # Compose resolves the persistent runtime path used by both the app and agent containers.
 state_dir=$("${compose[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["hearth"]["environment"]["HEARTH_AGENT_RUNTIME_DIR"])')
-mkdir -p "$state_dir" "$local_models_dir" "$HOME/.lmstudio" "$HOME/.cache/huggingface"
+mkdir -p "$state_dir" "$local_models_dir" "$HOME/.lmstudio" "$HOME/.cache/huggingface" "$HOME/.local/share/hearth-npu/models"
 chmod 700 "$state_dir"
 # Install the Docker backend-control broker on this host, so the containerized Hearth app can
 # start/stop the shared host backends (vLLM / KoboldCPP / FastFlowLM) and run `flm` on

@@ -421,8 +421,14 @@ CSV attachment extraction is built into Hearth.
   password is saved only as a salted, one-way hash in PostgreSQL.
 - Creates and enables `~/.config/systemd/user/ai-webui.service`, using this checkout's
   absolute path. Existing customized service files are preserved. Also creates
-  `~/.local/share/hearth-npu/models` and installs/enables the `llamacpp-shim.service`
-  (`:13309`) and `hearth-npu-shim.service` (`:13310`) user proxy units.
+  `~/.local/share/hearth-npu/models`, installs/enables the `lmstudio-shim.service`
+  (`:13307`), `llamacpp-shim.service` (`:13309`), and `hearth-npu-shim.service` (`:13310`)
+  user proxy units, and automatically installs/starts the passwordless user-level
+  `hearth-npu.service` (`:52630`) when `/dev/accel/accel0`, a built `hearth-npu/.venv`,
+  and sufficient user memlock (`>= 64 MiB`, granted once by `deploy/install-host-deps.sh`
+  or `sudo bash deploy/install-user-service.sh`) are present.
+- Installs Chromium for Playwright without prompting for `sudo` when passwordless `sudo`
+  is not active (and skips LM Studio API verification cleanly when `lms` is not installed).
 - Enables systemd lingering for the installing account, so Hearth starts after a
   machine restart even before that account logs in.
 - Starts Hearth's persistent agent worker with the service. The worker checks
@@ -455,7 +461,7 @@ Useful options:
 
 ```bash
 bash deploy/install-first-time.sh --skip-browser --no-service
-bash deploy/install-first-time.sh --skip-backend-broker --skip-lmstudio-server
+bash deploy/install-first-time.sh --skip-backend-broker --skip-lmstudio-server --skip-hearth-npu
 # Skip only the optional chat model; required media downloads still run:
 bash deploy/install-first-time.sh --skip-model-download
 .venv/bin/python tools/first_time_setup.py --help
@@ -1087,14 +1093,17 @@ resolve `HEARTH_NPU_DIR` relative to your checkout automatically and set
 `LimitMEMLOCK=infinity`, required because `amdxdna` allocates a 64 MiB `MAP_LOCKED` buffer
 when opening `/dev/accel/accel0`):
 
-- **Recommended (`systemd --user`, no `sudo` needed for future restarts)**: run once with
-  `sudo` on hosts whose default user `RLIMIT_MEMLOCK` is 8 MiB to add
+- **Recommended (`systemd --user`, no `sudo` needed for future restarts)**:
+  `sudo bash deploy/install-host-deps.sh` already installs the permanent
   `/etc/security/limits.d/99-hearth-npu.conf` and
-  `/etc/systemd/system/user@.service.d/99-hearth-npu-memlock.conf`, migrate away from any
-  legacy system unit, and install `~/.config/systemd/user/hearth-npu.service` (on hosts
-  that already allow `RLIMIT_MEMLOCK >= 64 MiB`, run `bash deploy/install-user-service.sh`
-  without `sudo`). Hearth automatically detects the user unit and manages it via
-  `systemctl --user` without `sudo`:
+  `/etc/systemd/system/user@.service.d/99-hearth-npu-memlock.conf` rules so
+  `deploy/install-first-time.sh` and `bash deploy/install-user-service.sh` can enable
+  `~/.config/systemd/user/hearth-npu.service` with zero `sudo`. On an existing host whose
+  default user `RLIMIT_MEMLOCK` is still 8 MiB, run `install-user-service.sh` once with
+  `sudo` to add those memlock rules, migrate away from any legacy system unit, and start
+  `~/.config/systemd/user/hearth-npu.service`. Hearth automatically detects the user unit
+  and tracks its restarts and live status in **Settings → Services** via `systemctl --user`
+  without `sudo`:
 
 ```bash
 sudo bash deploy/install-user-service.sh

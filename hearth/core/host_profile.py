@@ -236,7 +236,7 @@ class HostProfile:
                     if (npu_ok and self.os_name == "linux")
                     else "Requires Linux with an AMD XDNA2 NPU (/dev/accel/accel0)."
                 ),
-                "Linux (AMD XDNA2 NPU)", "section-fastflowlm",
+                "Linux (AMD XDNA2 NPU)", "section-hearth-npu",
             ),
             "q38rocm": _entry(
                 "q38rocm", "q38rocm", q38_ok, q38_mode, q38_reason,

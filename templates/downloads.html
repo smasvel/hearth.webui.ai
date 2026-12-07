@@ -116,7 +116,7 @@
               <span>{{ hp.summary }}</span>
             </div>
             <div class="host-compat-grid" role="list" aria-label="Backend and format support on this device">
-              {% for key in ['llamacpp', 'lmstudio', 'kobold', 'lemonade', 'vllm', 'fastflowlm', 'q38rocm', 'mlx', 'video'] %}
+              {% for key in ['llamacpp', 'lmstudio', 'kobold', 'lemonade', 'vllm', 'fastflowlm', 'hearth_npu', 'q38rocm', 'mlx', 'video'] %}
                 {% set item = hb.get(key) %}
                 {% if item %}
                 <a class="host-compat-item {{ 'supported' if item.supported else 'unsupported' }}"
@@ -359,6 +359,28 @@
             </form>
             <div id="q38-results" class="result-grid">
               <p class="hint">Loading q38rocm's supported model&hellip;</p>
+            </div>
+          </div>
+
+          <div id="section-hearth-npu" class="console-card span-all">
+            <div class="section-head-row">
+              <h2>Hearth-NPU — AMD XDNA2 (AIE2P) Q4NX models</h2>
+              {{ backend_badge(hb.get('hearth_npu')) }}
+            </div>
+            {% if hb.get('hearth_npu') and not hb.hearth_npu.supported %}
+            <div class="model-support-note unsupported">{{ hb.hearth_npu.reason }}</div>
+            {% endif %}
+            <p class="hint">
+              Runs locally converted <code class="inline-code">model.q4nx</code> weights on the AMD XDNA2
+              32-core NPU + Zen 5 AVX-512 engine (<code class="inline-code">hearth-npu.service</code> on
+              port 52630). Download any supported GGUF above (via Hugging Face, LM Studio, or llama.cpp),
+              then convert it into <code class="inline-code">~/.local/share/hearth-npu/models</code>
+              (existing FastFlowLM NPU2 models in <code class="inline-code">~/.config/flm/models</code>
+              are discovered automatically too).
+            </p>
+            <div class="settings-card-actions" style="margin-top: 10px;">
+              <a class="panel-btn" href="{{ url_for('tools_page') }}#hearth-npu-converter">Open Hearth-NPU Converter (Tools)</a>
+              <a class="panel-btn settings-btn-secondary" href="#section-hf">Search Hugging Face GGUFs</a>
             </div>
           </div>
 
