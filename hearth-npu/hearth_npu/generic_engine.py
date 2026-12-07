@@ -11,6 +11,7 @@ and live `prompt_progress` streaming into Hearth Live Logs.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,7 @@ from hearth_npu.qwen4_engine import (
     _tokens_hash,
     sample_next_token,
 )
-from hearth_npu.runtime import NpuGemmEngine, dequant_flm_q8nx_matrix
+from hearth_npu.runtime import NpuGemmEngine, _RunStats, dequant_flm_q8nx_matrix
 from hearth_npu.tokenizer import Qwen4Tokenizer
 
 _GENERIC_DISK_CHECKPOINT_STRIDE = 2048
@@ -346,6 +347,8 @@ class GenericNpuEngine:
                 self._weights_cache_bytes = 0
                 try:
                     self.npu.ensure_pool()
+                    self.npu.ensure_slot("q8nx_1024_m7")
+                    self.npu.ensure_slot("q8nx_gemm_m16_m7")
                 except Exception:
                     pass
             self._loaded_context_length = target_ctx
@@ -418,6 +421,27 @@ class GenericNpuEngine:
                 x_pad = np.ascontiguousarray(x_f32, dtype=np.float32)
 
             lib = self.npu._lib
+            if lib is not None and hasattr(lib, "hearth_q8nx_gemm_hetero_f32") and self.npu._pool is not None:
+                y_pad = np.empty((m, rb * 32), dtype=np.float32)
+                st = _RunStats()
+                rc = lib.hearth_q8nx_gemm_hetero_f32(
+                    self.npu._pool,
+                    w.ctypes.data,
+                    int(rb),
+                    int(kc),
+                    x_pad.ctypes.data,
+                    int(k_pad),
+                    int(m),
+                    y_pad.ctypes.data,
+                    int(rb * 32),
+                    ctypes.byref(st),
+                )
+                if rc == 0:
+                    if st.kernel_us > 0:
+                        stats_acc["npu_kernel_us"] += float(st.kernel_us)
+                        stats_acc["npu_total_us"] += float(st.total_us)
+                        stats_acc["npu_dispatches"] += float(st.tiles)
+                    return y_pad[:, :out_dim] if (out_dim is not None and out_dim < rb * 32) else y_pad
             if lib is not None and hasattr(lib, "hearth_q8nx_gemm_f32"):
                 y_pad = np.empty((m, rb * 32), dtype=np.float32)
                 rc = lib.hearth_q8nx_gemm_f32(
@@ -774,6 +798,8 @@ class GenericNpuEngine:
                     self._tokenizer = Qwen4Tokenizer(self.tok_path)
                 try:
                     self.npu.ensure_pool()
+                    self.npu.ensure_slot("q8nx_1024_m7")
+                    self.npu.ensure_slot("q8nx_gemm_m16_m7")
                 except Exception:
                     pass
                 self._loaded_context_length = self.recommended_context_length

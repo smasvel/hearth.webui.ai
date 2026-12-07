@@ -277,6 +277,13 @@ class NpuGemmEngine:
                 ctypes.c_void_p, ctypes.c_int,
             ]
             lib.hearth_q8nx_gemm_f32.restype = ctypes.c_int
+        if hasattr(lib, "hearth_q8nx_gemm_hetero_f32"):
+            lib.hearth_q8nx_gemm_hetero_f32.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_RunStats),
+            ]
+            lib.hearth_q8nx_gemm_hetero_f32.restype = ctypes.c_int
         if hasattr(lib, "hearth_deltanet_batch_f32"):
             lib.hearth_deltanet_batch_f32.argtypes = [
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -310,6 +317,10 @@ class NpuGemmEngine:
                 raise RuntimeError(self.last_error or "Failed to open XRT NPU pool")
             assert self._pool is not None
             return self._pool
+
+    def ensure_slot(self, slot: str) -> bool:
+        with self._lock:
+            return self._ensure_slot_unlocked(slot)
 
     def _ensure_pool_unlocked(self) -> bool:
         if self._pool is not None:

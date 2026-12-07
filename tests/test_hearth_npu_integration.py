@@ -438,6 +438,36 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         self.assertNotIn('"prompt_progress"', body)
         self.assertIn('"content":"Ready"', body)
 
+    def test_client_systemctl_auto_detects_user_vs_system_scope(self):
+        import tempfile
+        from pathlib import Path
+        fake_ok = mock.Mock(returncode=0, stdout="active\n", stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            # Without ~/.config/systemd/user/hearth-npu.service -> system scope
+            with (
+                mock.patch("hearth.backends.hearth_npu_client.Path.home", return_value=fake_home),
+                mock.patch.dict("os.environ", {}, clear=False),
+                mock.patch("hearth.backends.hearth_npu_client.backend_broker_client.systemctl_via_broker", return_value=None) as mock_broker,
+                mock.patch("hearth.backends.hearth_npu_client.subprocess.run", return_value=fake_ok) as mock_run,
+            ):
+                hearth_npu_client._systemctl("is-active")
+                self.assertEqual(mock_broker.call_args.kwargs["scope"], "system")
+                self.assertEqual(mock_run.call_args.args[0], ["systemctl", "is-active", "hearth-npu.service"])
+
+            # With ~/.config/systemd/user/hearth-npu.service -> user scope (no sudo!)
+            unit = fake_home / ".config" / "systemd" / "user" / "hearth-npu.service"
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.write_text("[Unit]\nDescription=test\n", encoding="utf-8")
+            with (
+                mock.patch("hearth.backends.hearth_npu_client.Path.home", return_value=fake_home),
+                mock.patch("hearth.backends.hearth_npu_client.backend_broker_client.systemctl_via_broker", return_value=None) as mock_broker,
+                mock.patch("hearth.backends.hearth_npu_client.subprocess.run", return_value=fake_ok) as mock_run,
+            ):
+                hearth_npu_client._systemctl("restart")
+                self.assertEqual(mock_broker.call_args.kwargs["scope"], "user")
+                self.assertEqual(mock_run.call_args.args[0], ["systemctl", "--user", "restart", "hearth-npu.service"])
+
     def test_tools_page_template_renders_hearth_npu_converter(self):
         import app as hearth_app
         from flask import session

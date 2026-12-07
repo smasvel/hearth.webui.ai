@@ -193,6 +193,25 @@ int hearth_npu_pool_exec_steal_front_wbo(hearth_npu_pool *pool,
                                          char *err_buf,
                                          size_t err_buf_len);
 
+// Lock-free work-stealing weight-stationary multi-batch NPU executor (`M = num_subs * 16` tokens!):
+// Each claimed weight tile is copied & synced ONCE into `bo_in1`, then all `num_subs` packed `in0`
+// sub-batches run back-to-back with double-buffered `bo_in0`/`bo_out0` (2 in-flight `xrt::run`s!).
+int hearth_npu_pool_exec_steal_front_multi_in0(hearth_npu_pool *pool,
+                                               const char *slot_name,
+                                               const void *in0_subs_base,
+                                               uint32_t num_subs,
+                                               const void *weights_base,
+                                               size_t weight_tile_stride_bytes,
+                                               void *out_base,
+                                               size_t out_sub_stride_bytes,
+                                               size_t out_tile_stride_bytes,
+                                               uint32_t tile_rb,
+                                               uint64_t *packed_range_u64,
+                                               uint32_t *out_tiles_claimed,
+                                               hearth_npu_run_stats *out_stats,
+                                               char *err_buf,
+                                               size_t err_buf_len);
+
 uint32_t hearth_npu_pool_evict_count(hearth_npu_pool *pool);
 
 int hearth_npu_pool_info(hearth_npu_pool *pool,
@@ -238,7 +257,8 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
 
 void hearth_qwen4_close(hearth_qwen4_ctx *ctx);
 
-// Generic Q8NX AVX-512 VNNI GEMM & batched DeltaNet recurrence for `GenericNpuEngine` (`qwen35` / `dense_transformer`).
+// Generic Q8NX AVX-512 VNNI GEMM, heterogeneous NPU+CPU Q8NX GEMM, & batched DeltaNet recurrence
+// for `GenericNpuEngine` (`qwen35` / `dense_transformer`).
 int hearth_q8nx_gemm_f32(const uint8_t *w_q8nx,
                          int rb,
                          int kc,
@@ -247,6 +267,17 @@ int hearth_q8nx_gemm_f32(const uint8_t *w_q8nx,
                          int M,
                          float *y_flat,
                          int out_dim);
+
+int hearth_q8nx_gemm_hetero_f32(hearth_npu_pool *pool,
+                                const uint8_t *w_q8nx,
+                                int rb,
+                                int kc,
+                                const float *x_flat,
+                                int in_dim,
+                                int M,
+                                float *y_flat,
+                                int out_dim,
+                                hearth_npu_run_stats *out_npu_stats);
 
 int hearth_deltanet_batch_f32(float *S_flat,
                               const float *q_flat,

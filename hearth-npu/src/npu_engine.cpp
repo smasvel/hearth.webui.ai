@@ -255,20 +255,24 @@ struct pool_slot {
     xrt::kernel kernel;
     xrt::bo bo_instr;
     xrt::bo bo_in0;
+    xrt::bo bo_in0_alt;
     xrt::bo bo_in1[2];
     xrt::bo bo_out0[2];
     void *ptr_in0 = nullptr;
+    void *ptr_in0_alt = nullptr;
     void *ptr_in1[2] = {nullptr, nullptr};
     void *ptr_out0[2] = {nullptr, nullptr};
 
     void evict() {
         ptr_in0 = nullptr;
+        ptr_in0_alt = nullptr;
         for (int b = 0; b < 2; ++b) {
             ptr_in1[b] = nullptr;
             ptr_out0[b] = nullptr;
             bo_out0[b] = xrt::bo();
             bo_in1[b] = xrt::bo();
         }
+        bo_in0_alt = xrt::bo();
         bo_in0 = xrt::bo();
         bo_instr = xrt::bo();
         kernel = xrt::kernel();
@@ -289,6 +293,8 @@ struct pool_slot {
 
         bo_in0 = xrt::bo(dev, bytes_in0, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
         ptr_in0 = bo_in0.map<void *>();
+        bo_in0_alt = xrt::bo(dev, bytes_in0, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
+        ptr_in0_alt = bo_in0_alt.map<void *>();
         for (int b = 0; b < 2; ++b) {
             bo_in1[b] = xrt::bo(dev, bytes_in1, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
             bo_out0[b] = xrt::bo(dev, bytes_out0, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
@@ -1010,6 +1016,168 @@ int hearth_npu_pool_exec_steal_front_wbo(hearth_npu_pool *pool,
             out_stats->kernel_us = kernel_us_sum;
             out_stats->total_us = std::chrono::duration<double, std::micro>(t_total1 - t_total0).count();
             out_stats->tiles = slot.work_units * tiles_done;
+            out_stats->kernel_state = static_cast<uint32_t>(last_state);
+        }
+        return 0;
+    } catch (const std::exception &ex) {
+        write_err(err_buf, err_buf_len, ex.what());
+        return 1;
+    }
+}
+
+int hearth_npu_pool_exec_steal_front_multi_in0(hearth_npu_pool *pool,
+                                               const char *slot_name,
+                                               const void *in0_subs_base,
+                                               uint32_t num_subs,
+                                               const void *weights_base,
+                                               size_t weight_tile_stride_bytes,
+                                               void *out_base,
+                                               size_t out_sub_stride_bytes,
+                                               size_t out_tile_stride_bytes,
+                                               uint32_t tile_rb,
+                                               uint64_t *packed_range_u64,
+                                               uint32_t *out_tiles_claimed,
+                                               hearth_npu_run_stats *out_stats,
+                                               char *err_buf,
+                                               size_t err_buf_len) {
+    try {
+        if (!pool || !slot_name || !in0_subs_base || num_subs == 0 || !weights_base || !out_base
+            || !packed_range_u64 || tile_rb == 0) {
+            throw std::invalid_argument("Invalid arguments to hearth_npu_pool_exec_steal_front_multi_in0");
+        }
+        auto *range_atom = reinterpret_cast<std::atomic<uint64_t> *>(packed_range_u64);
+        auto claim_front = [&](uint32_t &out_tile_idx) -> bool {
+            uint64_t cur = range_atom->load(std::memory_order_relaxed);
+            while (true) {
+                const uint32_t lo = static_cast<uint32_t>(cur & 0xFFFFFFFFull);
+                const uint32_t hi = static_cast<uint32_t>(cur >> 32);
+                if (hi < lo + tile_rb) return false;
+                const uint64_t next = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo + tile_rb);
+                if (range_atom->compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    out_tile_idx = lo / tile_rb;
+                    return true;
+                }
+            }
+        };
+
+        using clock = std::chrono::steady_clock;
+        const auto t_total0 = clock::now();
+
+        uint32_t cur_tile = 0;
+        if (!claim_front(cur_tile)) {
+            if (out_tiles_claimed) *out_tiles_claimed = 0;
+            if (out_stats) {
+                out_stats->kernel_us = 0.0;
+                out_stats->total_us = 0.0;
+                out_stats->tiles = 0;
+                out_stats->kernel_state = static_cast<uint32_t>(ERT_CMD_STATE_COMPLETED);
+            }
+            return 0;
+        }
+
+        pool_slot &slot = pool->ensure_resident(slot_name);
+        const auto *in0_bytes = static_cast<const uint8_t *>(in0_subs_base);
+        const auto *w_bytes = static_cast<const uint8_t *>(weights_base);
+        auto *y_bytes = static_cast<uint8_t *>(out_base);
+        const uint32_t opcode = 3;
+        const auto instr_words = static_cast<uint32_t>(slot.instr_host.size());
+
+        xrt::bo *in0_bos[2] = {&slot.bo_in0, &slot.bo_in0_alt};
+        void *in0_ptrs[2] = {slot.ptr_in0, slot.ptr_in0_alt};
+
+        auto stage_in0 = [&](uint32_t s, int bank) {
+            std::memcpy(in0_ptrs[bank], in0_bytes + static_cast<size_t>(s) * slot.bytes_in0, slot.bytes_in0);
+            in0_bos[bank]->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        };
+        auto stage_w = [&](uint32_t tile_idx, int w_bank) {
+            std::memcpy(slot.ptr_in1[w_bank],
+                        w_bytes + static_cast<size_t>(tile_idx) * weight_tile_stride_bytes,
+                        slot.bytes_in1);
+            slot.bo_in1[w_bank].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        };
+
+        double kernel_us_sum = 0.0;
+        uint32_t tiles_done = 0;
+        ert_cmd_state last_state = ERT_CMD_STATE_COMPLETED;
+        int w_bank = 0;
+        stage_w(cur_tile, w_bank);
+
+        while (true) {
+            // Weight-stationary pipeline for `cur_tile`: keep `slot.bo_in1[w_bank]` pinned and
+            // double-queue all `num_subs` packed `in0` sub-batches back-to-back on 32 AIE2P cores!
+            stage_in0(0, 0);
+            auto t_k0 = clock::now();
+            xrt::run run_curr = slot.kernel(opcode, slot.bo_instr, instr_words,
+                                            *in0_bos[0], slot.bo_in1[w_bank], slot.bo_out0[0]);
+
+            xrt::run run_next;
+            bool has_next_sub = (num_subs > 1);
+            if (has_next_sub) {
+                stage_in0(1, 1);
+                run_next = slot.kernel(opcode, slot.bo_instr, instr_words,
+                                       *in0_bos[1], slot.bo_in1[w_bank], slot.bo_out0[1]);
+            }
+
+            // Pre-claim & stage next weight tile into `w_bank ^ 1` while NPU crunches sub-batches!
+            uint32_t nxt_tile = 0;
+            bool claimed_next_tile = false;
+            bool staged_next_tile = false;
+
+            for (uint32_t s = 0; s < num_subs; ++s) {
+                const int cur_b = static_cast<int>(s & 1u);
+                // Stage next tile on the final sub-batch so we never steal ahead of CPU unnecessarily
+                if (!claimed_next_tile && (s + 2 >= num_subs)) {
+                    claimed_next_tile = claim_front(nxt_tile);
+                    if (claimed_next_tile) {
+                        stage_w(nxt_tile, w_bank ^ 1);
+                        staged_next_tile = true;
+                    }
+                }
+
+                last_state = run_curr.wait();
+                const auto t_k1 = clock::now();
+                kernel_us_sum += std::chrono::duration<double, std::micro>(t_k1 - t_k0).count();
+                if (last_state != ERT_CMD_STATE_COMPLETED) {
+                    write_err(err_buf, err_buf_len, "NPU weight-stationary multi-in0 kernel did not finish in COMPLETED state");
+                    return 2;
+                }
+
+                slot.bo_out0[cur_b].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+                std::memcpy(y_bytes + static_cast<size_t>(cur_tile) * out_tile_stride_bytes
+                                + static_cast<size_t>(s) * out_sub_stride_bytes,
+                            slot.ptr_out0[cur_b],
+                            slot.bytes_out0);
+
+                if (s + 1 < num_subs) {
+                    t_k0 = t_k1;
+                    run_curr = std::move(run_next);
+                    if (s + 2 < num_subs) {
+                        const int qb = static_cast<int>((s + 2) & 1u);
+                        stage_in0(s + 2, qb);
+                        run_next = slot.kernel(opcode, slot.bo_instr, instr_words,
+                                               *in0_bos[qb], slot.bo_in1[w_bank], slot.bo_out0[qb]);
+                    }
+                }
+            }
+            ++tiles_done;
+
+            if (!claimed_next_tile) {
+                claimed_next_tile = claim_front(nxt_tile);
+                if (claimed_next_tile && !staged_next_tile) {
+                    stage_w(nxt_tile, w_bank ^ 1);
+                }
+            }
+            if (!claimed_next_tile) break;
+            cur_tile = nxt_tile;
+            w_bank ^= 1;
+        }
+
+        const auto t_total1 = clock::now();
+        if (out_tiles_claimed) *out_tiles_claimed = tiles_done;
+        if (out_stats) {
+            out_stats->kernel_us = kernel_us_sum;
+            out_stats->total_us = std::chrono::duration<double, std::micro>(t_total1 - t_total0).count();
+            out_stats->tiles = slot.work_units * tiles_done * num_subs;
             out_stats->kernel_state = static_cast<uint32_t>(last_state);
         }
         return 0;

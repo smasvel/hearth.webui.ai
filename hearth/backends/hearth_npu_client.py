@@ -58,15 +58,28 @@ def resolve_model(model_id: str) -> str:
     return str(model_id or "")
 
 
+def _service_scope() -> str:
+    """Return 'user' when hearth-npu.service is installed as a systemd --user unit, else 'system'."""
+    override = (os.environ.get("HEARTH_NPU_SERVICE_SCOPE") or "").strip().lower()
+    if override in ("user", "system"):
+        return override
+    user_unit = Path.home() / ".config" / "systemd" / "user" / SERVICE_NAME
+    if user_unit.is_file():
+        return "user"
+    return "system"
+
+
 def _systemctl(*args: str, timeout: int = 120) -> str:
+    scope = _service_scope()
     try:
         brokered = backend_broker_client.systemctl_via_broker(
-            list(args), SERVICE_NAME, scope="system", timeout=timeout,
+            list(args), SERVICE_NAME, scope=scope, timeout=timeout,
         )
         if brokered is not None:
             return brokered
+        cmd = ["systemctl", "--user", *args, SERVICE_NAME] if scope == "user" else ["systemctl", *args, SERVICE_NAME]
         result = subprocess.run(
-            ["systemctl", *args, SERVICE_NAME],
+            cmd,
             capture_output=True, text=True, timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError, backend_broker_client.BackendBrokerError) as exc:
@@ -252,7 +265,7 @@ def list_models() -> list[dict]:
             "lan_compatible": True,
             "loadable": False,
             "load_error": (
-                "Restart hearth-npu.service (sudo systemctl restart hearth-npu.service) "
+                f"Restart hearth-npu.service ({'systemctl --user' if _service_scope() == 'user' else 'sudo systemctl'} restart hearth-npu.service) "
                 "so the NPU runtime discovers models in ~/.local/share/hearth-npu/models."
                 if server_reachable
                 else "Start hearth-npu.service to load this Hearth-NPU model."

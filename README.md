@@ -63,10 +63,10 @@ Hearth ships with **Hearth-NPU** (`hearth-npu/`), a custom open-source inference
   - 16-core and 32-core SIMD `Q4_K` nibble-unpack + GEMV (`q4k_gemv_tile.cc`) and `Q8NX` dequant + GEMV (`q8nx_gemv_tile.cc`)
   - 32-core (`8×4` array) 1-BD host-pre-quantized `int16 × int8` GEMV (`q8nx_m7_tile.cc`) and native `aie::mmul<8,8,8,int8,int8,acc32>` (`512` MACs/cycle/core, `115 GFLOP/s`) batched `M=16` prefill GEMM (`q8nx_gemm_m16_m7_tile.cc`)
 - **C++20 heterogeneous XRT host engine & 40-layer Qwen4 runner** (`hearth-npu/src/npu_engine.cpp`, `hearth-npu/src/qwen4_runner.cpp`):
-  - Persistent XRT pool with max-performance QoS (`gops=50000`, `dma_bandwidth=100`, `latency=1`), zero-copy pre-staged weight BOs, and double-queued 2-in-flight `xrt::run` hardware pipelining (`0` NPU evicts)
-  - Lock-free work-stealing across all 32 AIE2P NPU cores and Zen 5 CPU cores with hand-written `AVX512_VNNI` (`vpdpwssd`) `Q8NX`/`Q4_K` kernels, `AVX512_BF16` (`_mm512_dpbf16_ps`) batched Hyper-Connections, and AVX-512 Gated DeltaNet state updates
-  - 8-slot LRU RAM + persistent binary disk KV + DeltaNet + PLE prefix caching (`~/.cache/hearth-npu/prefix_cache/` with incremental 4K checkpoints), live `prompt_progress` reporting, cooperative mid-prefill/decode cancellation (`/v1/cancel`), and native OpenAI tool calling for OpenCode Build workflows (`read`, `edit`, `glob`, `grep`, `shell`)
-  - Measured on AMD Ryzen AI 9 HX 470 (`RyzenAI-npu4`, `Qwen4-35B-A3B-NPU2`): up to **`9.13 tok/s`** peak decode (**`8.43 tok/s`** sustained coding at `42.8%` / `21.4 TOPS` NPU) and **`40.18 tok/s`** prefill
+  - Persistent XRT pool with max-performance QoS (`gops=50000`, `dma_bandwidth=100`, `latency=1`), zero-copy pre-staged weight BOs, and weight-stationary double-queued 2-in-flight `xrt::run` hardware pipelining (`0` NPU evicts)
+  - Lock-free work-stealing across all 32 AIE2P NPU cores and Zen 5 CPU cores for both `Qwen4` and `GenericNpuEngine` (`qwen35` / `dense_transformer`), with `M=256` weight-stationary NPU+CPU prefill, hand-written `AVX512_VNNI` (`vpdpwssd`) `Q8NX`/`Q4_K` kernels, `AVX512_BF16` (`_mm512_dpbf16_ps`) batched Hyper-Connections, and AVX-512 Gated DeltaNet state updates
+  - 8-slot LRU RAM + persistent binary disk KV + DeltaNet + PLE prefix caching (`~/.cache/hearth-npu/prefix_cache/` with `</tools>` and 2K incremental checkpoints), live `prompt_progress` reporting, cooperative mid-prefill/decode cancellation (`/v1/cancel`), and native OpenAI tool calling for OpenCode Build workflows (`read`, `edit`, `glob`, `grep`, `shell`)
+  - Measured on AMD Ryzen AI 9 HX 470 (`RyzenAI-npu4`): up to **`81+ tok/s`** cold prefill / **`9.13 tok/s`** peak decode on `Qwen4-35B-A3B-NPU2`, **`158+ tok/s`** cold prefill on `Qwen3.8-2B-Q8_0-NPU2`, and **`<1s`** cached multi-turn/resumed turns
 
 Build the AIE2P kernels and C++20 host library (`libhearth_npu.so`) from source:
 
@@ -85,7 +85,7 @@ cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cpp -j"$(nproc)"
 ```
 
-See [hearth-npu/README.md](hearth-npu/README.md) for the complete kernel architecture, hardware benchmarks, and systemd installation (`sudo bash deploy/install-service.sh`).
+See [hearth-npu/README.md](hearth-npu/README.md) for the complete kernel architecture, hardware benchmarks, and `systemd --user` installation (`sudo bash deploy/install-user-service.sh` once, then `systemctl --user restart hearth-npu.service` without `sudo`).
 
 ### Observed local model speeds
 

@@ -1082,15 +1082,32 @@ cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cpp -j"$(nproc)"
 ```
 
-Install and enable `/etc/systemd/system/hearth-npu.service` using the bundled helper
-script (which resolves `HEARTH_NPU_DIR`, `HEARTH_HOME`, and `HEARTH_USER` relative to
-your checkout automatically and sets `LimitMEMLOCK=infinity`, required because `amdxdna`
-allocates a 64 MiB `MAP_LOCKED` buffer when opening `/dev/accel/accel0`), then verify:
+Install and enable `hearth-npu.service` using one of the two bundled helper scripts (both
+resolve `HEARTH_NPU_DIR` relative to your checkout automatically and set
+`LimitMEMLOCK=infinity`, required because `amdxdna` allocates a 64 MiB `MAP_LOCKED` buffer
+when opening `/dev/accel/accel0`):
+
+- **Recommended (`systemd --user`, no `sudo` needed for future restarts)**: run once with
+  `sudo` on hosts whose default user `RLIMIT_MEMLOCK` is 8 MiB to add
+  `/etc/security/limits.d/99-hearth-npu.conf` and
+  `/etc/systemd/system/user@.service.d/99-hearth-npu-memlock.conf`, migrate away from any
+  legacy system unit, and install `~/.config/systemd/user/hearth-npu.service` (on hosts
+  that already allow `RLIMIT_MEMLOCK >= 64 MiB`, run `bash deploy/install-user-service.sh`
+  without `sudo`). Hearth automatically detects the user unit and manages it via
+  `systemctl --user` without `sudo`:
+
+```bash
+sudo bash deploy/install-user-service.sh
+# Future restarts need no sudo:
+systemctl --user restart hearth-npu.service
+curl -s http://127.0.0.1:52630/v1/npu/status
+curl -s http://127.0.0.1:52630/v1/models
+```
+
+- **Legacy system unit alternative**:
 
 ```bash
 sudo bash deploy/install-service.sh
-curl -s http://127.0.0.1:52630/v1/npu/status
-curl -s http://127.0.0.1:52630/v1/models
 ```
 
 #### 3. Metrics/live-logs shim and Caddy gateway (`:13310` and `:8450`)
