@@ -34,7 +34,7 @@ stores application data in PostgreSQL and keeps model execution in the selected 
 runtime or optional hosted provider.
 
 <p align="center">
-  <img src="docs/architecture.svg" alt="Hearth web app connected to local and hosted model backends, coding agents, and PostgreSQL" width="100%">
+  <img src="docs/architecture.svg" alt="Hearth web app connected to eight local inference backends (including custom Hearth-NPU C++20/AIE2P), model evaluation and test suites, coding agents, Caddy gateway, PostgreSQL, and hosted opencode.ai" width="100%">
 </p>
 
 ## Supported model backends
