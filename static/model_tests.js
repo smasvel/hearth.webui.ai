@@ -6,6 +6,7 @@
   const resumableStates = new Set(["paused", "cancelled", "interrupted", "error"]);
   let job = null, running = false, starting = false, timer = null, selectedSuite = "complete";
   let resultFilter = "all";
+  const openDetailKeys = new Set();
   let activeView = "execution", catalogScenarios = [], catalogTypes = [];
   let catalogPage = 1, catalogPageSize = 100;
 
@@ -419,10 +420,190 @@
       ]);
     }
 
+    function hasRowDetails(result) {
+      return !!(
+        (result.failure_details && typeof result.failure_details === "object")
+        || result.error
+        || result.detail
+      );
+    }
+
+    function formatCopyText(result) {
+      const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
+      if (!fd) return [result.error, result.detail].filter(Boolean).join("\n\n");
+      const lines = [`Check: ${result.name} (${result.stream ? "Streaming" : "Normal"})`];
+      if (fd.reason || result.error) lines.push(`Failure reason:\n${fd.reason || result.error}`);
+      const toks = fd.tokens || {};
+      const execBits = [];
+      if (fd.http_status) execBits.push(`HTTP ${fd.http_status}`);
+      if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) execBits.push(`finish_reason=${fd.finish_reasons.join(",")}`);
+      if (typeof toks.prompt_tokens === "number") execBits.push(`prompt=${toks.prompt_tokens}`);
+      if (typeof toks.completion_tokens === "number") {
+        execBits.push(typeof toks.max_tokens === "number" ? `completion=${toks.completion_tokens}/${toks.max_tokens}` : `completion=${toks.completion_tokens}`);
+      }
+      if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) execBits.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
+      if (execBits.length) lines.push(`Execution: ${execBits.join(" · ")}`);
+      if (fd.expected) lines.push(`Expected:\n${fd.expected}`);
+      if (Array.isArray(fd.tool_calls)) lines.push(`Tool calls received:\n${fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"}`);
+      if (fd.http_body) lines.push(`HTTP error response:\n${fd.http_body}`);
+      if (!fd.http_status || fd.actual_output) lines.push(`Actual model output:\n${fd.actual_output || "(empty)"}`);
+      if (fd.reasoning) lines.push(`Reasoning trace:\n${fd.reasoning}`);
+      if (fd.prompt) lines.push(`Prompt:\n${fd.prompt}`);
+      return lines.join("\n\n");
+    }
+
+    function buildDrawerRow(rowKey, sig, result) {
+      const drawerRow = document.createElement("tr");
+      drawerRow.className = "test-detail-drawer-row";
+      drawerRow.dataset.drawerFor = rowKey;
+      drawerRow.dataset.rowSig = sig;
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "test-detail-drawer-cell";
+
+      const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
+      const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
+      const card = document.createElement("div");
+      card.className = "test-failure-card test-failure-drawer";
+
+      const header = document.createElement("div");
+      header.className = "test-failure-header";
+      const headerLeft = document.createElement("div");
+      headerLeft.className = "test-failure-header-main";
+      const headerTitle = document.createElement("div");
+      headerTitle.className = `test-failure-label${result.passed ? "" : " is-reason-label"}`;
+      headerTitle.textContent = fd ? "Failure reason" : (result.error ? "Error details" : "Diagnostic details");
+      headerLeft.appendChild(headerTitle);
+
+      if (fd) {
+        const reasonText = document.createElement("div");
+        reasonText.className = "test-failure-reason-text";
+        reasonText.textContent = fd.reason || result.error || "Check failed.";
+        headerLeft.appendChild(reasonText);
+      }
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "panel-btn secondary test-failure-copy-btn";
+      copyBtn.textContent = "Copy details";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(formatCopyText(result));
+          copyBtn.textContent = "Copied";
+          setTimeout(() => { copyBtn.textContent = "Copy details"; }, 1400);
+        } catch (_) {
+          copyBtn.textContent = "Copy failed";
+          setTimeout(() => { copyBtn.textContent = "Copy details"; }, 1400);
+        }
+      });
+      header.append(headerLeft, copyBtn);
+      card.appendChild(header);
+
+      const makeSection = (label, value, extraClass = "") => {
+        if (value === undefined || value === null || value === "") return null;
+        const sec = document.createElement("div");
+        sec.className = `test-failure-section${extraClass ? " " + extraClass : ""}`;
+        const lbl = document.createElement("div");
+        lbl.className = "test-failure-label";
+        lbl.textContent = label;
+        const pre = document.createElement("pre");
+        pre.className = "test-failure-value";
+        pre.textContent = value;
+        sec.append(lbl, pre);
+        return sec;
+      };
+
+      if (fd) {
+        const metaPills = [];
+        if (fd.http_status) metaPills.push(`HTTP ${fd.http_status}`);
+        if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
+          metaPills.push(`finish_reason: ${fd.finish_reasons.join(", ")}`);
+        }
+        const toks = fd.tokens || {};
+        if (typeof toks.prompt_tokens === "number") metaPills.push(`prompt: ${toks.prompt_tokens} tok`);
+        if (typeof toks.cached_tokens === "number" && toks.cached_tokens > 0) metaPills.push(`cached: ${toks.cached_tokens} tok`);
+        if (typeof toks.completion_tokens === "number") {
+          metaPills.push(
+            typeof toks.max_tokens === "number"
+              ? `completion: ${toks.completion_tokens} / ${toks.max_tokens} tok`
+              : `completion: ${toks.completion_tokens} tok`
+          );
+        } else if (typeof toks.max_tokens === "number") {
+          metaPills.push(`max_tokens: ${toks.max_tokens}`);
+        }
+        if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) {
+          metaPills.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
+        }
+        if (typeof toks.npu_percent === "number") {
+          metaPills.push(`NPU: ${toks.npu_percent.toFixed(1)}%`);
+        }
+        if (metaPills.length) {
+          const strip = document.createElement("div");
+          strip.className = "test-failure-meta";
+          for (const text of metaPills) {
+            const pill = document.createElement("span");
+            pill.className = "test-failure-pill";
+            pill.textContent = text;
+            strip.appendChild(pill);
+          }
+          card.appendChild(strip);
+        }
+
+        const compareGrid = document.createElement("div");
+        compareGrid.className = "test-failure-compare";
+        const expectedSec = makeSection("Expected", fd.expected);
+        const actualLabel = fd.http_body ? "HTTP error response" : "Actual model output";
+        const actualVal = fd.http_body ? fd.http_body : (fd.actual_output || "(empty)");
+        const actualSec = makeSection(actualLabel, actualVal);
+        if (expectedSec) compareGrid.appendChild(expectedSec);
+        if (actualSec) compareGrid.appendChild(actualSec);
+        if (compareGrid.children.length) card.appendChild(compareGrid);
+
+        if (fd.http_body && fd.actual_output) {
+          const outSec = makeSection("Actual model output", fd.actual_output);
+          if (outSec) card.appendChild(outSec);
+        }
+        if (Array.isArray(fd.tool_calls)) {
+          const tcSec = makeSection(
+            "Tool calls received",
+            fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"
+          );
+          if (tcSec) card.appendChild(tcSec);
+        }
+        const reasonSec = makeSection("Reasoning trace", fd.reasoning);
+        if (reasonSec) card.appendChild(reasonSec);
+        const promptSec = makeSection("Prompt", fd.prompt);
+        if (promptSec) card.appendChild(promptSec);
+      } else {
+        const plainSec = makeSection("", detailText);
+        if (plainSec) {
+          plainSec.querySelector(".test-failure-label")?.remove();
+          card.appendChild(plainSec);
+        }
+      }
+
+      td.appendChild(card);
+      drawerRow.appendChild(td);
+      return drawerRow;
+    }
+
+    function updateToggleButton(row, isOpen) {
+      const btn = row.querySelector(".test-detail-toggle");
+      if (!btn) return;
+      btn.setAttribute("aria-expanded", String(isOpen));
+      btn.classList.toggle("is-open", isOpen);
+      const actionSpan = btn.querySelector(".test-detail-toggle-action");
+      if (actionSpan) {
+        actionSpan.textContent = isOpen ? "▾ Hide details" : "▸ Show details";
+      }
+      row.classList.toggle("is-expanded", isOpen);
+    }
+
     function buildResultRow(rowKey, sig, result, openState) {
       const row = document.createElement("tr");
       row.dataset.rowKey = rowKey;
       row.dataset.rowSig = sig;
+      if (openState) row.classList.add("is-expanded");
       cell(row, "Check", result.name, "test-check");
       cell(row, "Test description", result.description || "Model validation check.", "test-description");
       cell(row, "Mode", result.stream ? "Streaming" : "Normal", "test-mode");
@@ -439,10 +620,16 @@
       const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
       const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
       if (fd || detailText) {
-        const details = document.createElement("details");
-        details.dataset.resultKey = rowKey;
-        details.open = !!openState;
-        const summary = document.createElement("summary");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `test-detail-toggle${openState ? " is-open" : ""}`;
+        btn.setAttribute("aria-expanded", String(!!openState));
+
+        const actionSpan = document.createElement("span");
+        actionSpan.className = "test-detail-toggle-action";
+        actionSpan.textContent = openState ? "▾ Hide details" : "▸ Show details";
+        btn.appendChild(actionSpan);
+
         if (fd) {
           const summaryBits = [];
           if (fd.http_status) summaryBits.push(`HTTP ${fd.http_status}`);
@@ -457,97 +644,42 @@
                 : `${toks.completion_tokens} tok`
             );
           }
-          const titleSpan = document.createElement("span");
-          titleSpan.className = "test-details-summary-label";
-          titleSpan.textContent = summaryBits.length ? `View details (${summaryBits.join(" · ")})` : "View details";
-          summary.appendChild(titleSpan);
-          const previewText = String(fd.reason || result.error || "").replace(/\s+/g, " ").trim();
-          if (previewText) {
-            const preview = document.createElement("span");
-            preview.className = "test-details-preview";
-            preview.textContent = previewText.length > 110 ? previewText.slice(0, 107) + "…" : previewText;
-            summary.appendChild(preview);
+          if (summaryBits.length) {
+            const metaSpan = document.createElement("span");
+            metaSpan.className = "test-detail-toggle-meta";
+            metaSpan.textContent = summaryBits.join(" · ");
+            btn.appendChild(metaSpan);
           }
-        } else {
-          summary.textContent = result.error ? "View details" : "Diagnostic details";
+        } else if (!result.error) {
+          actionSpan.textContent = openState ? "▾ Hide diagnostics" : "▸ Diagnostics";
         }
 
-        const bodyBox = document.createElement("div");
-        if (fd) {
-          bodyBox.className = "test-failure-card";
-          const addSection = (label, value, extraClass = "") => {
-            if (value === undefined || value === null || value === "") return;
-            const sec = document.createElement("div");
-            sec.className = `test-failure-section${extraClass ? " " + extraClass : ""}`;
-            const lbl = document.createElement("div");
-            lbl.className = "test-failure-label";
-            lbl.textContent = label;
-            const pre = document.createElement("pre");
-            pre.className = "test-failure-value";
-            pre.textContent = value;
-            sec.append(lbl, pre);
-            bodyBox.appendChild(sec);
-          };
-
-          addSection("Failure reason", fd.reason || result.error || "Check failed.", "is-reason");
-
-          const metaPills = [];
-          if (fd.http_status) metaPills.push(`HTTP ${fd.http_status}`);
-          if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
-            metaPills.push(`finish_reason: ${fd.finish_reasons.join(", ")}`);
-          }
-          const toks = fd.tokens || {};
-          if (typeof toks.prompt_tokens === "number") metaPills.push(`prompt: ${toks.prompt_tokens} tok`);
-          if (typeof toks.cached_tokens === "number" && toks.cached_tokens > 0) metaPills.push(`cached: ${toks.cached_tokens} tok`);
-          if (typeof toks.completion_tokens === "number") {
-            metaPills.push(
-              typeof toks.max_tokens === "number"
-                ? `completion: ${toks.completion_tokens} / ${toks.max_tokens} tok`
-                : `completion: ${toks.completion_tokens} tok`
-            );
-          } else if (typeof toks.max_tokens === "number") {
-            metaPills.push(`max_tokens: ${toks.max_tokens}`);
-          }
-          if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) {
-            metaPills.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
-          }
-          if (typeof toks.npu_percent === "number") {
-            metaPills.push(`NPU: ${toks.npu_percent.toFixed(1)}%`);
-          }
-          if (metaPills.length) {
-            const strip = document.createElement("div");
-            strip.className = "test-failure-meta";
-            for (const text of metaPills) {
-              const pill = document.createElement("span");
-              pill.className = "test-failure-pill";
-              pill.textContent = text;
-              strip.appendChild(pill);
+        btn.addEventListener("click", () => {
+          const nextOpen = !openDetailKeys.has(rowKey);
+          if (nextOpen) {
+            openDetailKeys.add(rowKey);
+            const existingDrawer = tbody.querySelector(`tr[data-drawer-for="${CSS.escape(rowKey)}"]`);
+            if (!existingDrawer) {
+              row.after(buildDrawerRow(rowKey, row.dataset.rowSig || sig, result));
             }
-            bodyBox.appendChild(strip);
+          } else {
+            openDetailKeys.delete(rowKey);
+            tbody.querySelector(`tr[data-drawer-for="${CSS.escape(rowKey)}"]`)?.remove();
           }
+          updateToggleButton(row, nextOpen);
+        });
+        detailsCell.appendChild(btn);
 
-          addSection("Expected", fd.expected);
-          if (Array.isArray(fd.tool_calls)) {
-            addSection(
-              "Tool calls received",
-              fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"
-            );
-          }
-          if (fd.http_body) {
-            addSection("HTTP error response", fd.http_body);
-          }
-          if (!fd.http_status || fd.actual_output) {
-            addSection("Actual model output", fd.actual_output || "(empty)");
-          }
-          if (fd.reasoning) {
-            addSection("Reasoning trace", fd.reasoning);
-          }
-          addSection("Prompt", fd.prompt);
-        } else {
-          bodyBox.textContent = detailText;
+        const previewRaw = fd
+          ? String(fd.reason || result.error || "")
+          : String(result.error || result.detail || "");
+        const previewClean = previewRaw.replace(/\s+/g, " ").trim();
+        if (previewClean) {
+          const preview = document.createElement("div");
+          preview.className = "test-details-preview";
+          preview.textContent = previewClean.length > 180 ? previewClean.slice(0, 177) + "…" : previewClean;
+          detailsCell.appendChild(preview);
         }
-        details.append(summary, bodyBox);
-        detailsCell.appendChild(details);
       } else {
         detailsCell.textContent = "—";
         detailsCell.classList.add("test-details-empty");
@@ -569,50 +701,82 @@
       }
     } else {
       tbody.querySelectorAll("tr[data-empty-row]").forEach(elRow => elRow.remove());
-      const existingByKey = new Map();
+      const existingRows = new Map();
       for (const tr of tbody.querySelectorAll("tr[data-row-key]")) {
-        existingByKey.set(tr.dataset.rowKey, tr);
+        existingRows.set(tr.dataset.rowKey, tr);
+      }
+      const existingDrawers = new Map();
+      for (const tr of tbody.querySelectorAll("tr[data-drawer-for]")) {
+        existingDrawers.set(tr.dataset.drawerFor, tr);
       }
       const wantedKeys = new Set(filteredResults.map(({index}) => `${job.id}:${index}`));
-      for (const [key, tr] of existingByKey.entries()) {
+      for (const [key, tr] of existingRows.entries()) {
         if (!wantedKeys.has(key)) {
           tr.remove();
-          existingByKey.delete(key);
+          existingRows.delete(key);
         }
       }
+      for (const [key, tr] of existingDrawers.entries()) {
+        if (!wantedKeys.has(key) || !openDetailKeys.has(key)) {
+          tr.remove();
+          existingDrawers.delete(key);
+        }
+      }
+
       let cursor = tbody.firstElementChild;
+      const placeNode = (node) => {
+        if (node !== cursor) {
+          tbody.insertBefore(node, cursor);
+        } else {
+          cursor = cursor.nextElementSibling;
+        }
+      };
+
       for (const {result, index} of filteredResults) {
         const rowKey = `${job.id}:${index}`;
         const sig = rowSignature(result);
-        let row = existingByKey.get(rowKey);
+        const canOpen = hasRowDetails(result);
+        const isOpen = canOpen && openDetailKeys.has(rowKey);
+
+        let row = existingRows.get(rowKey);
         if (!row) {
-          row = buildResultRow(rowKey, sig, result, false);
-          if (cursor) {
-            tbody.insertBefore(row, cursor);
-          } else {
-            tbody.appendChild(row);
-          }
+          row = buildResultRow(rowKey, sig, result, isOpen);
+          placeNode(row);
         } else {
           if (row.dataset.rowSig !== sig) {
             const wasCursor = row === cursor;
-            const prevDetails = row.querySelector("details");
-            const prevCard = row.querySelector(".test-failure-card, details > div");
-            const prevCardTop = prevCard ? prevCard.scrollTop : 0;
-            const prevPreTops = [...row.querySelectorAll(".test-failure-value")].map(p => p.scrollTop);
-            const replacement = buildResultRow(rowKey, sig, result, !!(prevDetails && prevDetails.open));
+            const replacement = buildResultRow(rowKey, sig, result, isOpen);
             row.replaceWith(replacement);
             row = replacement;
             if (wasCursor) cursor = row;
-            const nextCard = row.querySelector(".test-failure-card, details > div");
-            if (nextCard && prevCardTop) nextCard.scrollTop = prevCardTop;
-            row.querySelectorAll(".test-failure-value").forEach((p, idx) => {
-              if (prevPreTops[idx]) p.scrollTop = prevPreTops[idx];
-            });
-          }
-          if (row !== cursor) {
-            tbody.insertBefore(row, cursor);
           } else {
-            cursor = cursor.nextElementSibling;
+            updateToggleButton(row, isOpen);
+          }
+          placeNode(row);
+        }
+
+        if (isOpen) {
+          let drawer = existingDrawers.get(rowKey);
+          if (!drawer) {
+            drawer = buildDrawerRow(rowKey, sig, result);
+            placeNode(drawer);
+          } else {
+            if (drawer.dataset.rowSig !== sig) {
+              const wasCursor = drawer === cursor;
+              const prevCard = drawer.querySelector(".test-failure-drawer");
+              const prevCardTop = prevCard ? prevCard.scrollTop : 0;
+              const prevPreTops = [...drawer.querySelectorAll(".test-failure-value")].map(p => p.scrollTop);
+              const replacement = buildDrawerRow(rowKey, sig, result);
+              drawer.replaceWith(replacement);
+              drawer = replacement;
+              if (wasCursor) cursor = drawer;
+              const nextCard = drawer.querySelector(".test-failure-drawer");
+              if (nextCard && prevCardTop) nextCard.scrollTop = prevCardTop;
+              drawer.querySelectorAll(".test-failure-value").forEach((p, idx) => {
+                if (prevPreTops[idx]) p.scrollTop = prevPreTops[idx];
+              });
+            }
+            placeNode(drawer);
           }
         }
       }
