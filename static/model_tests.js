@@ -399,19 +399,30 @@
       }
     }
     const tbody = el("tests-results");
-    const expanded = new Set([...tbody.querySelectorAll("details[open]")].map(d => d.dataset.resultKey));
-    tbody.replaceChildren();
-    if (job.results.length > 0 && filteredResults.length === 0) {
-      const emptyRow = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 7;
-      td.className = "hint";
-      td.textContent = `No ${resultFilter} test results in this run.`;
-      emptyRow.appendChild(td);
-      tbody.appendChild(emptyRow);
+    const resultsWrap = tbody.closest(".model-test-results");
+    const prevWrapScrollTop = resultsWrap ? resultsWrap.scrollTop : 0;
+    const prevWrapScrollLeft = resultsWrap ? resultsWrap.scrollLeft : 0;
+
+    function rowSignature(result) {
+      return JSON.stringify([
+        result.name,
+        result.description || "",
+        !!result.stream,
+        result.attempt,
+        !!result.passed,
+        !!result.skipped,
+        !!result.rolled_back,
+        typeof result.seconds === "number" ? result.seconds : null,
+        result.error || "",
+        result.detail || "",
+        result.failure_details || null,
+      ]);
     }
-    for (const {result, index} of filteredResults) {
+
+    function buildResultRow(rowKey, sig, result, openState) {
       const row = document.createElement("tr");
+      row.dataset.rowKey = rowKey;
+      row.dataset.rowSig = sig;
       cell(row, "Check", result.name, "test-check");
       cell(row, "Test description", result.description || "Model validation check.", "test-description");
       cell(row, "Mode", result.stream ? "Streaming" : "Normal", "test-mode");
@@ -429,8 +440,8 @@
       const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
       if (fd || detailText) {
         const details = document.createElement("details");
-        details.dataset.resultKey = `${job.id}:${index}`;
-        details.open = expanded.has(details.dataset.resultKey);
+        details.dataset.resultKey = rowKey;
+        details.open = !!openState;
         const summary = document.createElement("summary");
         if (fd) {
           const summaryBits = [];
@@ -541,7 +552,74 @@
         detailsCell.textContent = "—";
         detailsCell.classList.add("test-details-empty");
       }
-      tbody.appendChild(row);
+      return row;
+    }
+
+    if (filteredResults.length === 0) {
+      tbody.replaceChildren();
+      if (job.results.length > 0) {
+        const emptyRow = document.createElement("tr");
+        emptyRow.dataset.emptyRow = "1";
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.className = "hint";
+        td.textContent = `No ${resultFilter} test results in this run.`;
+        emptyRow.appendChild(td);
+        tbody.appendChild(emptyRow);
+      }
+    } else {
+      tbody.querySelectorAll("tr[data-empty-row]").forEach(elRow => elRow.remove());
+      const existingByKey = new Map();
+      for (const tr of tbody.querySelectorAll("tr[data-row-key]")) {
+        existingByKey.set(tr.dataset.rowKey, tr);
+      }
+      const wantedKeys = new Set(filteredResults.map(({index}) => `${job.id}:${index}`));
+      for (const [key, tr] of existingByKey.entries()) {
+        if (!wantedKeys.has(key)) {
+          tr.remove();
+          existingByKey.delete(key);
+        }
+      }
+      let cursor = tbody.firstElementChild;
+      for (const {result, index} of filteredResults) {
+        const rowKey = `${job.id}:${index}`;
+        const sig = rowSignature(result);
+        let row = existingByKey.get(rowKey);
+        if (!row) {
+          row = buildResultRow(rowKey, sig, result, false);
+          if (cursor) {
+            tbody.insertBefore(row, cursor);
+          } else {
+            tbody.appendChild(row);
+          }
+        } else {
+          if (row.dataset.rowSig !== sig) {
+            const wasCursor = row === cursor;
+            const prevDetails = row.querySelector("details");
+            const prevCard = row.querySelector(".test-failure-card, details > div");
+            const prevCardTop = prevCard ? prevCard.scrollTop : 0;
+            const prevPreTops = [...row.querySelectorAll(".test-failure-value")].map(p => p.scrollTop);
+            const replacement = buildResultRow(rowKey, sig, result, !!(prevDetails && prevDetails.open));
+            row.replaceWith(replacement);
+            row = replacement;
+            if (wasCursor) cursor = row;
+            const nextCard = row.querySelector(".test-failure-card, details > div");
+            if (nextCard && prevCardTop) nextCard.scrollTop = prevCardTop;
+            row.querySelectorAll(".test-failure-value").forEach((p, idx) => {
+              if (prevPreTops[idx]) p.scrollTop = prevPreTops[idx];
+            });
+          }
+          if (row !== cursor) {
+            tbody.insertBefore(row, cursor);
+          } else {
+            cursor = cursor.nextElementSibling;
+          }
+        }
+      }
+      if (resultsWrap && (resultsWrap.scrollTop !== prevWrapScrollTop || resultsWrap.scrollLeft !== prevWrapScrollLeft)) {
+        resultsWrap.scrollTop = prevWrapScrollTop;
+        resultsWrap.scrollLeft = prevWrapScrollLeft;
+      }
     }
     el("tests-table").hidden = job.results.length === 0;
     el("tests-repairs").textContent = job.repairs.map(r => {
