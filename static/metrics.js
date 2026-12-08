@@ -22,7 +22,7 @@
     minimumFractionDigits: 3,
     maximumFractionDigits: 3,
   });
-  const SRC_LABEL = { "webui-chat": "Hearth chat", opencode: "OpenCode", vscode: "VSCode/Continue", vscode_continue: "VSCode/Continue", market_analysis: "Market Analysis", lan: "Other LAN", image: "Image" };
+  const SRC_LABEL = { "webui-chat": "Hearth chat", "model-test": "Model tests", opencode: "OpenCode", vscode: "VSCode/Continue", vscode_continue: "VSCode/Continue", market_analysis: "Market Analysis", lan: "Other LAN", image: "Image" };
   const label = (k) => SRC_LABEL[k] || k;
 
   function prettyText(value) {
@@ -99,7 +99,7 @@
     renderBars("by-source", data.by_source, "source");
     renderBars("by-backend", data.by_backend, "backend");
     renderBars("by-type", data.by_type, "type");
-    renderSeries(data.series);
+    renderSeries(data.series, data.bucket_seconds);
     renderModelReport(data.by_model || []);
     loadModelTestReport();
   }
@@ -258,16 +258,19 @@
     }).join("");
   }
 
-  function renderSeries(series) {
+  function renderSeries(series, bucketSeconds = 3600) {
     const wrap = el("series");
     if (!series || !series.length) { wrap.innerHTML = `<p class="hint">No requests in this window yet.</p>`; return; }
     const max = Math.max(...series.map((s) => s.n));
     let totalTok = 0;
+    const fmtOpts = bucketSeconds < 3600
+      ? { hour: "2-digit", minute: "2-digit" }
+      : { month: "short", day: "numeric", hour: "2-digit" };
     const bars = series.map((s) => {
       totalTok += s.tokens || 0;
       const h = max ? Math.max(3, Math.round((s.n / max) * 100)) : 3;
       const t = new Date(s.bucket * 1000);
-      const lbl = t.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit" });
+      const lbl = t.toLocaleString([], fmtOpts);
       return `<div class="metric-tl-bar" title="${esc(lbl)}: ${s.n} req, ${fmt(s.tokens)} tokens">
         <span class="metric-tl-fill" style="height:${h}%"></span></div>`;
     }).join("");

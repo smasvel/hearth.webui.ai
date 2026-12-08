@@ -78,6 +78,8 @@ def record(**fields) -> None:
         return
     if row["is_npu"] is not None:
         row["is_npu"] = int(bool(row["is_npu"]))
+    elif row.get("backend") in ("hearth_npu", "fastflowlm"):
+        row["is_npu"] = 1
     try:
         with _connect() as conn:
             conn.execute(
@@ -151,8 +153,8 @@ def summary(hours: float | None = 24, *, user_id=None) -> dict:
             params).fetchall()]
         p95 = lat[int(len(lat) * 0.95)] if lat else None
 
-        # time series: requests per hour bucket over the window
-        bucket = 3600
+        # time series: 5-minute buckets for short windows (<= 2h), hourly buckets otherwise
+        bucket = 300 if (hours is not None and hours <= 2) else 3600
         series = [dict(r) for r in c.execute(
             f"SELECT FLOOR(ts/{bucket})::BIGINT*{bucket} bucket, COUNT(*) n, "
             f"       COALESCE(SUM(total_tokens),0) tokens "
@@ -160,6 +162,7 @@ def summary(hours: float | None = 24, *, user_id=None) -> dict:
 
     return {
         "window_hours": hours,
+        "bucket_seconds": bucket,
         "totals": {
             "requests": totals["n"] or 0,
             "total_tokens": totals["tokens"] or 0,
@@ -190,7 +193,7 @@ def model_report(hours: float | None = 24, conn=None, *, user_id=None) -> list[d
         with _connect() as connection:
             return model_report(hours, connection, user_id=user_id)
     where, params = _window_clause(hours, user_id)
-    where += (" AND" if where else " WHERE") + " request_type IN ('chat_completion','completion')"
+    where += (" AND" if where else " WHERE") + " request_type IN ('chat_completion','completion','model-test')"
     rows = [dict(r) for r in conn.execute(f"""
         SELECT COALESCE(NULLIF(model,''),'Unattributed requests') model,
                COALESCE(backend,'Unknown backend') backend, COUNT(*) requests,

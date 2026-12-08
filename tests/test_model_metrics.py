@@ -79,3 +79,28 @@ class ModelReportTests(unittest.TestCase):
         row = metrics_store.model_report(1)[0]
         self.assertEqual(row["model"], "Unattributed requests")
         self.assertEqual(row["unknown_status"], 1)
+
+    def test_model_test_rows_appear_in_model_report_and_infer_npu_for_hearth_npu(self):
+        metrics_store.record(
+            source="model-test",
+            backend="hearth_npu",
+            model="Qwen4-35B-A3B-NPU2",
+            request_type="model-test",
+            ask_category="chat",
+            prompt_tokens=120,
+            completion_tokens=80,
+            total_tokens=200,
+            tokens_per_sec=8.2,
+            tops_used=18.5,
+            npu_percent=37.0,
+            duration_ms=12000,
+            status=200,
+        )
+        summary = metrics_store.summary(1)
+        self.assertEqual(summary["bucket_seconds"], 300)
+        self.assertEqual(summary["totals"]["npu_requests"], 1)
+        self.assertEqual(summary["totals"]["pct_npu"], 100.0)
+        self.assertEqual(summary["totals"]["avg_tops"], 18.5)
+        self.assertEqual(len(summary["by_model"]), 1)
+        self.assertEqual(summary["by_model"][0]["model"], "Qwen4-35B-A3B-NPU2")
+        self.assertEqual(summary["by_model"][0]["requests"], 1)

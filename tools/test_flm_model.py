@@ -67,6 +67,14 @@ def _metric_tokens_per_second(usage, duration):
     return None
 
 
+def _backend_is_npu(backend):
+    if backend in ('hearth_npu', 'fastflowlm'):
+        return True
+    if backend in ('kobold', 'lmstudio', 'llamacpp', 'vllm', 'q38rocm'):
+        return False
+    return None
+
+
 def desktop_stream_events(response):
     response.raise_for_status()
     events = []
@@ -516,6 +524,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             live_id = _quiet(lambda: live_report.start(
                 source=source, backend=backend, model=args.model,
                 max_tokens=body.get('max_tokens'),
+                is_npu=_backend_is_npu(backend),
                 request_content=_first_content,
             ))
             if metadata.get('blocked_by'):
@@ -651,8 +660,9 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
             # fallback for chat. KoboldCpp exposes exact usage but its OpenAI stream
             # does not include a per-request decode-speed field.
             tokens_per_sec=_metric_tokens_per_second(result.get('usage'), result['seconds']),
-            # KoboldCPP is a CPU/Vulkan backend, not Hearth's Ryzen AI NPU backend.
-            is_npu=False if backend == 'kobold' else None,
+            tops_used=(result.get('usage') or {}).get('tops_used'),
+            npu_percent=(result.get('usage') or {}).get('npu_percent'),
+            is_npu=_backend_is_npu(backend),
             status=200 if result.get('passed') else 500,
         ))
         print(('PASS' if result['passed'] else 'FAIL'), name, stream, result['seconds'],
@@ -885,6 +895,7 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                 request_started = False
                 live_id = _quiet(lambda: live_report.start(
                     source=source, backend=backend, model=args.model, max_tokens=8,
+                    is_npu=_backend_is_npu(backend),
                     request_content='',
                 ))
                 try:
@@ -930,7 +941,9 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                         completion_tokens=usage.get('completion_tokens'),
                         total_tokens=usage.get('total_tokens'),
                         tokens_per_sec=_metric_tokens_per_second(usage, duration),
-                        is_npu=False if backend == 'kobold' else None, status=status_code,
+                        tops_used=usage.get('tops_used'),
+                        npu_percent=usage.get('npu_percent'),
+                        is_npu=_backend_is_npu(backend), status=status_code,
                     ))
                 if on_result:
                     on_result(results[-1])
