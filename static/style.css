@@ -3249,6 +3249,21 @@ h6.msg-heading { font-size: 14px; color: var(--text-dim); text-transform: upperc
 .test-result-badge.passed { color: var(--good); background: rgba(88,199,138,.12); }
 .test-result-badge.failed { color: var(--danger); background: rgba(229,100,106,.12); }
 .test-result-badge.blocked { color: var(--warn); background: rgba(224,176,77,.12); }
+.test-result-badge.running { color: var(--accent); background: rgba(109,139,255,.14); }
+.test-result-badge.running::before { content: "● "; animation: test-running-pulse 1.2s ease-in-out infinite; }
+@keyframes test-running-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+.tests-exec-results { max-height: min(52vh, 680px); min-height: 0; margin-top: 12px; }
+.tests-exec-results th:nth-child(1) { width: 16%; }
+.tests-exec-results th:nth-child(2) { width: 24%; }
+.tests-exec-results th:nth-child(3) { width: 8%; }
+.tests-exec-results th:nth-child(4) { width: 7%; }
+.tests-exec-results th:nth-child(5) { width: 10%; }
+.tests-exec-results th:nth-child(6) { width: 7%; text-align: right; }
+.tests-exec-results th:nth-child(7) { width: 28%; }
+.tests-exec-results tbody tr.test-exec-current { background: rgba(109,139,255,.08); }
+.model-tests-tab-pill.completed { background: rgba(88,199,138,.16); color: var(--good); }
+.model-tests-tab-pill.interrupted { background: rgba(224,176,77,.16); color: var(--warn); }
+.model-tests-tab-pill.error { background: rgba(229,100,106,.16); color: var(--danger); }
 .test-detail-toggle { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 4px 10px; border-radius: 7px; border: 1px solid rgba(109,139,255,.35); background: rgba(109,139,255,.1); color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; text-align: left; }
 .test-detail-toggle:hover { background: rgba(109,139,255,.18); }
 .test-detail-toggle.is-open { background: rgba(109,139,255,.22); border-color: var(--accent); }

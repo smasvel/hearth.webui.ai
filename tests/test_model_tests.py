@@ -559,6 +559,13 @@ class ModelTestAPITests(unittest.TestCase):
         self.assertIn('id="tests-metric-completed"', html)
         self.assertIn('id="tests-metric-passed"', html)
         self.assertIn('id="tests-metric-failed"', html)
+        self.assertIn('id="tests-exec-table"', html)
+        self.assertIn('id="tests-exec-results"', html)
+        self.assertIn('id="tests-results-status-pill"', html)
+        self.assertIn('id="tests-exec-metric-total"', html)
+        self.assertIn('id="tests-exec-metric-passed"', html)
+        self.assertIn('id="tests-exec-metric-failed"', html)
+        self.assertIn('id="tests-exec-filter-bar"', html)
 
         # Verify backend-aware planned totals match conditional checks per backend
         from hearth.models import model_test_bank

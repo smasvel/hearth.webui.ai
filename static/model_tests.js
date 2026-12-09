@@ -28,6 +28,7 @@
       loadScenarioChatModels();
       loadScenarios();
     }
+    if (activeView === "execution") renderExecTable(job, running);
     if (updateHash) {
       const nextHash = `#${activeView}`;
       if (window.location.hash !== nextHash) window.history.replaceState(null, "", nextHash);
@@ -234,6 +235,428 @@
     td.textContent = value ?? ""; row.appendChild(td);
     return td;
   }
+
+  function buildExecCurrentRow(check) {
+    const row = document.createElement("tr");
+    row.className = "test-exec-current";
+    row.dataset.rowKey = "current";
+    cell(row, "Check", check.name || "Running check", "test-check");
+    cell(row, "Test description", "In progress…", "test-description");
+    cell(row, "Mode", check.stream ? "Streaming" : "Normal", "test-mode");
+    cell(row, "Attempt", "…", "test-number test-attempt");
+    const statusCell = cell(row, "Result", "", "test-result");
+    const badge = document.createElement("span");
+    badge.className = "test-result-badge running";
+    badge.textContent = "Running";
+    statusCell.appendChild(badge);
+    const elapsed = check.started_at ? Math.max(0, Math.round(Date.now() / 1000 - check.started_at)) : 0;
+    cell(row, "Seconds", String(elapsed), "test-number test-seconds");
+    cell(row, "Details", "—", "test-details test-details-empty");
+    return row;
+  }
+  function renderExecTable(currentJob, isRunning) {
+    const table = el("tests-exec-table");
+    const tbody = el("tests-exec-results");
+    const status = el("tests-exec-table-status");
+    if (!table || !tbody) return;
+    const wrap = tbody.closest(".tests-exec-results");
+    if (wrap) wrap.hidden = false;
+    table.hidden = false;
+    if (!currentJob) {
+      tbody.replaceChildren();
+      const row = document.createElement("tr");
+      row.dataset.emptyRow = "1";
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "hint";
+      td.textContent = "No test run selected. Start a run to see live test execution here.";
+      row.appendChild(td);
+      tbody.appendChild(row);
+      if (status) status.textContent = "Run a suite to follow each test here as it executes.";
+      return;
+    }
+    const atBottom = !wrap || wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 48;
+    tbody.querySelector('tr[data-row-key="current"]')?.remove();
+    tbody.querySelectorAll("tr[data-empty-row]").forEach(node => node.remove());
+    const filtered = currentJob.results
+      .map((result, index) => ({result, index}))
+      .filter(({result}) => {
+        if (resultFilter === "failed") return !result.passed && !result.skipped;
+        if (resultFilter === "passed") return !!result.passed && !result.skipped;
+        if (resultFilter === "blocked") return !!result.skipped;
+        return true;
+      });
+    const existing = new Map();
+    for (const tr of tbody.querySelectorAll("tr[data-row-key]")) existing.set(tr.dataset.rowKey, tr);
+    const existingDrawers = new Map();
+    for (const tr of tbody.querySelectorAll("tr[data-drawer-for]")) existingDrawers.set(tr.dataset.drawerFor, tr);
+    const wantedKeys = new Set(filtered.map(({index}) => `${currentJob.id}:${index}`));
+    for (const [key, tr] of existing) {
+      if (!wantedKeys.has(key)) { tr.remove(); existing.delete(key); }
+    }
+    for (const [key, tr] of existingDrawers) {
+      if (!wantedKeys.has(key) || !openDetailKeys.has(key)) { tr.remove(); existingDrawers.delete(key); }
+    }
+    let cursor = tbody.firstElementChild;
+    const place = node => {
+      if (node !== cursor) tbody.insertBefore(node, cursor);
+      else cursor = cursor.nextElementSibling;
+    };
+    filtered.forEach(({result, index}) => {
+      const rowKey = `${currentJob.id}:${index}`;
+      const sig = rowSignature(result);
+      const canOpen = hasRowDetails(result);
+      const isOpen = canOpen && openDetailKeys.has(rowKey);
+      let row = existing.get(rowKey);
+      if (!row) {
+        row = buildResultRow(rowKey, sig, result, isOpen, tbody);
+        place(row);
+      } else {
+        if (row.dataset.rowSig !== sig) {
+          const wasCursor = row === cursor;
+          const replacement = buildResultRow(rowKey, sig, result, isOpen, tbody);
+          row.replaceWith(replacement);
+          row = replacement;
+          if (wasCursor) cursor = row;
+        } else {
+          updateToggleButton(row, isOpen);
+        }
+        place(row);
+      }
+      if (isOpen) {
+        let drawer = existingDrawers.get(rowKey);
+        if (!drawer) {
+          drawer = buildDrawerRow(rowKey, sig, result);
+          place(drawer);
+        } else {
+          if (drawer.dataset.rowSig !== sig) {
+            const wasCursor = drawer === cursor;
+            const replacement = buildDrawerRow(rowKey, sig, result);
+            drawer.replaceWith(replacement);
+            drawer = replacement;
+            if (wasCursor) cursor = drawer;
+          }
+          place(drawer);
+        }
+      }
+    });
+    const showCurrent = isRunning && currentJob.current_check && resultFilter === "all";
+    if (showCurrent) tbody.appendChild(buildExecCurrentRow(currentJob.current_check));
+    const hasRows = filtered.length > 0 || showCurrent;
+    if (!hasRows) {
+      const row = document.createElement("tr");
+      row.dataset.emptyRow = "1";
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "hint";
+      if (resultFilter !== "all" && currentJob.results.length > 0) {
+        td.textContent = `No ${resultFilter} test results in this run.`;
+      } else {
+        td.textContent = isRunning
+          ? "Waiting for the first test to finish…"
+          : "No results recorded for this run yet.";
+      }
+      row.appendChild(td);
+      tbody.appendChild(row);
+    }
+    if (status) {
+      if (hasRows) {
+        status.textContent = isRunning
+          ? (resultFilter === "all"
+            ? "Following the live run; each test appears here as it finishes."
+            : `Showing ${filtered.length.toLocaleString()} ${resultFilter} result${filtered.length === 1 ? "" : "s"} while the run continues.`)
+          : "This run is not active. Review full details in Test results.";
+      } else if (resultFilter !== "all" && currentJob.results.length > 0) {
+        status.textContent = `No ${resultFilter} results match the current filter.`;
+      } else {
+        status.textContent = isRunning ? "Waiting for the first test to finish…" : "No results recorded for this run yet.";
+      }
+    }
+    if (wrap && atBottom && isRunning) wrap.scrollTop = wrap.scrollHeight;
+  }
+function rowSignature(result) {
+  return JSON.stringify([
+    result.name,
+    result.description || "",
+    !!result.stream,
+    result.attempt,
+    !!result.passed,
+    !!result.skipped,
+    !!result.rolled_back,
+    typeof result.seconds === "number" ? result.seconds : null,
+    result.error || "",
+    result.detail || "",
+    result.failure_details || null,
+  ]);
+}
+
+function hasRowDetails(result) {
+  return !!(
+    (result.failure_details && typeof result.failure_details === "object")
+    || result.error
+    || result.detail
+  );
+}
+
+function formatCopyText(result) {
+  const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
+  if (!fd) return [result.error, result.detail].filter(Boolean).join("\n\n");
+  const lines = [`Check: ${result.name} (${result.stream ? "Streaming" : "Normal"})`];
+  if (fd.reason || result.error) lines.push(`Failure reason:\n${fd.reason || result.error}`);
+  const toks = fd.tokens || {};
+  const execBits = [];
+  if (fd.http_status) execBits.push(`HTTP ${fd.http_status}`);
+  if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) execBits.push(`finish_reason=${fd.finish_reasons.join(",")}`);
+  if (typeof toks.prompt_tokens === "number") execBits.push(`prompt=${toks.prompt_tokens}`);
+  if (typeof toks.completion_tokens === "number") {
+    execBits.push(typeof toks.max_tokens === "number" ? `completion=${toks.completion_tokens}/${toks.max_tokens}` : `completion=${toks.completion_tokens}`);
+  }
+  if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) execBits.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
+  if (execBits.length) lines.push(`Execution: ${execBits.join(" · ")}`);
+  if (fd.expected) lines.push(`Expected:\n${fd.expected}`);
+  if (Array.isArray(fd.tool_calls)) lines.push(`Tool calls received:\n${fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"}`);
+  if (fd.http_body) lines.push(`HTTP error response:\n${fd.http_body}`);
+  if (!fd.http_status || fd.actual_output) lines.push(`Actual model output:\n${fd.actual_output || "(empty)"}`);
+  if (fd.reasoning) lines.push(`Reasoning trace:\n${fd.reasoning}`);
+  if (fd.prompt) lines.push(`Prompt:\n${fd.prompt}`);
+  return lines.join("\n\n");
+}
+
+function buildDrawerRow(rowKey, sig, result) {
+  const drawerRow = document.createElement("tr");
+  drawerRow.className = "test-detail-drawer-row";
+  drawerRow.dataset.drawerFor = rowKey;
+  drawerRow.dataset.rowSig = sig;
+  const td = document.createElement("td");
+  td.colSpan = 7;
+  td.className = "test-detail-drawer-cell";
+
+  const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
+  const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
+  const card = document.createElement("div");
+  card.className = "test-failure-card test-failure-drawer";
+
+  const header = document.createElement("div");
+  header.className = "test-failure-header";
+  const headerLeft = document.createElement("div");
+  headerLeft.className = "test-failure-header-main";
+  const headerTitle = document.createElement("div");
+  headerTitle.className = `test-failure-label${result.passed ? "" : " is-reason-label"}`;
+  headerTitle.textContent = fd ? "Failure reason" : (result.error ? "Error details" : "Diagnostic details");
+  headerLeft.appendChild(headerTitle);
+
+  if (fd) {
+    const reasonText = document.createElement("div");
+    reasonText.className = "test-failure-reason-text";
+    reasonText.textContent = fd.reason || result.error || "Check failed.";
+    headerLeft.appendChild(reasonText);
+  }
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "panel-btn secondary test-failure-copy-btn";
+  copyBtn.textContent = "Copy details";
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(formatCopyText(result));
+      copyBtn.textContent = "Copied";
+      setTimeout(() => { copyBtn.textContent = "Copy details"; }, 1400);
+    } catch (_) {
+      copyBtn.textContent = "Copy failed";
+      setTimeout(() => { copyBtn.textContent = "Copy details"; }, 1400);
+    }
+  });
+  header.append(headerLeft, copyBtn);
+  card.appendChild(header);
+
+  const makeSection = (label, value, extraClass = "") => {
+    if (value === undefined || value === null || value === "") return null;
+    const sec = document.createElement("div");
+    sec.className = `test-failure-section${extraClass ? " " + extraClass : ""}`;
+    const lbl = document.createElement("div");
+    lbl.className = "test-failure-label";
+    lbl.textContent = label;
+    const pre = document.createElement("pre");
+    pre.className = "test-failure-value";
+    pre.textContent = value;
+    sec.append(lbl, pre);
+    return sec;
+  };
+
+  if (fd) {
+    const metaPills = [];
+    if (fd.http_status) metaPills.push(`HTTP ${fd.http_status}`);
+    if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
+      metaPills.push(`finish_reason: ${fd.finish_reasons.join(", ")}`);
+    }
+    const toks = fd.tokens || {};
+    if (typeof toks.prompt_tokens === "number") metaPills.push(`prompt: ${toks.prompt_tokens} tok`);
+    if (typeof toks.cached_tokens === "number" && toks.cached_tokens > 0) metaPills.push(`cached: ${toks.cached_tokens} tok`);
+    if (typeof toks.completion_tokens === "number") {
+      metaPills.push(
+        typeof toks.max_tokens === "number"
+          ? `completion: ${toks.completion_tokens} / ${toks.max_tokens} tok`
+          : `completion: ${toks.completion_tokens} tok`
+      );
+    } else if (typeof toks.max_tokens === "number") {
+      metaPills.push(`max_tokens: ${toks.max_tokens}`);
+    }
+    if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) {
+      metaPills.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
+    }
+    if (typeof toks.npu_percent === "number") {
+      metaPills.push(`NPU: ${toks.npu_percent.toFixed(1)}%`);
+    }
+    if (metaPills.length) {
+      const strip = document.createElement("div");
+      strip.className = "test-failure-meta";
+      for (const text of metaPills) {
+        const pill = document.createElement("span");
+        pill.className = "test-failure-pill";
+        pill.textContent = text;
+        strip.appendChild(pill);
+      }
+      card.appendChild(strip);
+    }
+
+    const compareGrid = document.createElement("div");
+    compareGrid.className = "test-failure-compare";
+    const expectedSec = makeSection("Expected", fd.expected);
+    const actualLabel = fd.http_body ? "HTTP error response" : "Actual model output";
+    const actualVal = fd.http_body ? fd.http_body : (fd.actual_output || "(empty)");
+    const actualSec = makeSection(actualLabel, actualVal);
+    if (expectedSec) compareGrid.appendChild(expectedSec);
+    if (actualSec) compareGrid.appendChild(actualSec);
+    if (compareGrid.children.length) card.appendChild(compareGrid);
+
+    if (fd.http_body && fd.actual_output) {
+      const outSec = makeSection("Actual model output", fd.actual_output);
+      if (outSec) card.appendChild(outSec);
+    }
+    if (Array.isArray(fd.tool_calls)) {
+      const tcSec = makeSection(
+        "Tool calls received",
+        fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"
+      );
+      if (tcSec) card.appendChild(tcSec);
+    }
+    const reasonSec = makeSection("Reasoning trace", fd.reasoning);
+    if (reasonSec) card.appendChild(reasonSec);
+    const promptSec = makeSection("Prompt", fd.prompt);
+    if (promptSec) card.appendChild(promptSec);
+  } else {
+    const plainSec = makeSection("", detailText);
+    if (plainSec) {
+      plainSec.querySelector(".test-failure-label")?.remove();
+      card.appendChild(plainSec);
+    }
+  }
+
+  td.appendChild(card);
+  drawerRow.appendChild(td);
+  return drawerRow;
+}
+
+function updateToggleButton(row, isOpen) {
+  const btn = row.querySelector(".test-detail-toggle");
+  if (!btn) return;
+  btn.setAttribute("aria-expanded", String(isOpen));
+  btn.classList.toggle("is-open", isOpen);
+  const actionSpan = btn.querySelector(".test-detail-toggle-action");
+  if (actionSpan) {
+    actionSpan.textContent = isOpen ? "▾ Hide details" : "▸ Show details";
+  }
+  row.classList.toggle("is-expanded", isOpen);
+}
+
+function buildResultRow(rowKey, sig, result, openState, tbody) {
+  const row = document.createElement("tr");
+  row.dataset.rowKey = rowKey;
+  row.dataset.rowSig = sig;
+  if (openState) row.classList.add("is-expanded");
+  cell(row, "Check", result.name, "test-check");
+  cell(row, "Test description", result.description || "Model validation check.", "test-description");
+  cell(row, "Mode", result.stream ? "Streaming" : "Normal", "test-mode");
+  cell(row, "Attempt", result.attempt, "test-number test-attempt");
+  const status = result.skipped ? "blocked" : result.passed ? "passed" : "failed";
+  const statusCell = cell(row, "Result", "", "test-result");
+  const badge = document.createElement("span");
+  badge.className = `test-result-badge ${status}`;
+  badge.textContent = status[0].toUpperCase() + status.slice(1);
+  statusCell.appendChild(badge);
+  if (result.rolled_back) statusCell.appendChild(document.createTextNode(" (rolled back)"));
+  cell(row, "Seconds", typeof result.seconds === "number" ? result.seconds.toFixed(2) : "—", "test-number test-seconds");
+  const detailsCell = cell(row, "Details", "", "test-details");
+  const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
+  const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
+  if (fd || detailText) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `test-detail-toggle${openState ? " is-open" : ""}`;
+    btn.setAttribute("aria-expanded", String(!!openState));
+
+    const actionSpan = document.createElement("span");
+    actionSpan.className = "test-detail-toggle-action";
+    actionSpan.textContent = openState ? "▾ Hide details" : "▸ Show details";
+    btn.appendChild(actionSpan);
+
+    if (fd) {
+      const summaryBits = [];
+      if (fd.http_status) summaryBits.push(`HTTP ${fd.http_status}`);
+      if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
+        summaryBits.push(`finish=${fd.finish_reasons.join(",")}`);
+      }
+      const toks = fd.tokens || {};
+      if (typeof toks.completion_tokens === "number") {
+        summaryBits.push(
+          typeof toks.max_tokens === "number"
+            ? `${toks.completion_tokens}/${toks.max_tokens} tok`
+            : `${toks.completion_tokens} tok`
+        );
+      }
+      if (summaryBits.length) {
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "test-detail-toggle-meta";
+        metaSpan.textContent = summaryBits.join(" · ");
+        btn.appendChild(metaSpan);
+      }
+    } else if (!result.error) {
+      actionSpan.textContent = openState ? "▾ Hide diagnostics" : "▸ Diagnostics";
+    }
+
+    btn.addEventListener("click", () => {
+      const nextOpen = !openDetailKeys.has(rowKey);
+      if (nextOpen) {
+        openDetailKeys.add(rowKey);
+        const existingDrawer = tbody.querySelector(`tr[data-drawer-for="${CSS.escape(rowKey)}"]`);
+        if (!existingDrawer) {
+          row.after(buildDrawerRow(rowKey, row.dataset.rowSig || sig, result));
+        }
+      } else {
+        openDetailKeys.delete(rowKey);
+        tbody.querySelector(`tr[data-drawer-for="${CSS.escape(rowKey)}"]`)?.remove();
+      }
+      updateToggleButton(row, nextOpen);
+    });
+    detailsCell.appendChild(btn);
+
+    const previewRaw = fd
+      ? String(fd.reason || result.error || "")
+      : String(result.error || result.detail || "");
+    const previewClean = previewRaw.replace(/\s+/g, " ").trim();
+    if (previewClean) {
+      const preview = document.createElement("div");
+      preview.className = "test-details-preview";
+      preview.textContent = previewClean.length > 180 ? previewClean.slice(0, 177) + "…" : previewClean;
+      detailsCell.appendChild(preview);
+    }
+  } else {
+    detailsCell.textContent = "—";
+    detailsCell.classList.add("test-details-empty");
+  }
+  return row;
+}
+
   function render() {
     const wasRunning = running;
     running = !!job && activeStates.has(job.status);
@@ -261,9 +684,14 @@
       if (summaryBox) summaryBox.hidden = true;
       if (execProgressBox) execProgressBox.hidden = true;
       if (openResultsBtn) openResultsBtn.hidden = true;
+      const resultsStatusPill = el("tests-results-status-pill");
+      if (resultsStatusPill) { resultsStatusPill.hidden = true; resultsStatusPill.textContent = ""; }
+      renderExecTable(null, false);
       if (resultsStatusEl) resultsStatusEl.textContent = "No saved test runs yet. Start a run in the Test execution tab.";
       const filterBar = el("tests-filter-bar");
       if (filterBar) filterBar.hidden = true;
+      const execFilterBar = el("tests-exec-filter-bar");
+      if (execFilterBar) execFilterBar.hidden = true;
       for (const rb of [resumeBtn, resultsResumeBtn]) {
         if (rb) {
           rb.disabled = true;
@@ -334,17 +762,34 @@
       el("tests-exec-progress-track").setAttribute("aria-valuenow", String(pct));
       el("tests-exec-progress-pct").textContent = hasKnownTotal ? `${pct}%` : "…";
     }
+    const resultsStatusPill = el("tests-results-status-pill");
+    if (resultsStatusPill) {
+      const tone = activeStates.has(job.status) ? "running"
+        : job.status === "completed" ? "completed"
+        : job.status === "error" ? "error" : "interrupted";
+      resultsStatusPill.hidden = false;
+      resultsStatusPill.className = `model-tests-tab-pill ${tone}`;
+      resultsStatusPill.textContent = job.status === "error"
+        ? "Error" : job.status.charAt(0).toUpperCase() + job.status.slice(1);
+    }
+    if (activeView === "execution") renderExecTable(job, running);
+    function setMetricValues(prefix) {
+      const t = el(`${prefix}metric-total`);
+      const c = el(`${prefix}metric-completed`);
+      const p = el(`${prefix}metric-passed`);
+      const f = el(`${prefix}metric-failed`);
+      const bw = el(`${prefix}metric-blocked-wrap`);
+      const b = el(`${prefix}metric-blocked`);
+      if (t) t.textContent = hasKnownTotal ? total.toLocaleString() : "—";
+      if (c) c.textContent = completed.toLocaleString();
+      if (p) p.textContent = passed.toLocaleString();
+      if (f) f.textContent = failed.toLocaleString();
+      if (bw) { bw.hidden = blocked === 0; if (b) b.textContent = blocked.toLocaleString(); }
+    }
+    setMetricValues("tests-");
+    setMetricValues("tests-exec-");
     if (summaryBox) {
       summaryBox.hidden = false;
-      el("tests-metric-total").textContent = hasKnownTotal ? total.toLocaleString() : "—";
-      el("tests-metric-completed").textContent = completed.toLocaleString();
-      el("tests-metric-passed").textContent = passed.toLocaleString();
-      el("tests-metric-failed").textContent = failed.toLocaleString();
-      const blockedWrap = el("tests-metric-blocked-wrap");
-      if (blockedWrap) {
-        blockedWrap.hidden = blocked === 0;
-        el("tests-metric-blocked").textContent = blocked.toLocaleString();
-      }
       el("tests-progress-fill-pass").style.width = `${passW.toFixed(2)}%`;
       el("tests-progress-fill-fail").style.width = `${failW.toFixed(2)}%`;
       el("tests-progress-fill-blocked").style.width = `${blockW.toFixed(2)}%`;
@@ -377,7 +822,8 @@
     el("tests-download").download = `model-test-${job.id}.json`;
     document.querySelectorAll("[data-result-filter]").forEach(btn => {
       const filterValue = btn.dataset.resultFilter || "all";
-      const isPrimaryAll = filterValue === "all" && btn.querySelector("#tests-metric-total");
+      const isPrimaryAll = filterValue === "all" && (
+        btn.querySelector("#tests-metric-total") || btn.querySelector("#tests-exec-metric-total"));
       const active = resultFilter === "all" ? !!isPrimaryAll : filterValue === resultFilter;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-pressed", String(active));
@@ -389,303 +835,25 @@
       if (resultFilter === "blocked") return !!result.skipped;
       return true;
     });
-    const filterBar = el("tests-filter-bar");
-    const filterLabel = el("tests-filter-label");
-    if (filterBar && filterLabel) {
-      if (resultFilter === "all") {
-        filterBar.hidden = true;
-      } else {
-        filterBar.hidden = false;
-        filterLabel.textContent = `Showing ${filteredResults.length.toLocaleString()} ${resultFilter} result${filteredResults.length === 1 ? "" : "s"} (of ${job.results.length.toLocaleString()} recorded).`;
+    function setFilterBar(barId, labelId) {
+      const filterBar = el(barId);
+      const filterLabel = el(labelId);
+      if (filterBar && filterLabel) {
+        if (resultFilter === "all") {
+          filterBar.hidden = true;
+        } else {
+          filterBar.hidden = false;
+          filterLabel.textContent = `Showing ${filteredResults.length.toLocaleString()} ${resultFilter} result${filteredResults.length === 1 ? "" : "s"} (of ${job.results.length.toLocaleString()} recorded).`;
+        }
       }
     }
+    setFilterBar("tests-filter-bar", "tests-filter-label");
+    setFilterBar("tests-exec-filter-bar", "tests-exec-filter-label");
     const tbody = el("tests-results");
     const resultsWrap = tbody.closest(".model-test-results");
     const prevWrapScrollTop = resultsWrap ? resultsWrap.scrollTop : 0;
     const prevWrapScrollLeft = resultsWrap ? resultsWrap.scrollLeft : 0;
 
-    function rowSignature(result) {
-      return JSON.stringify([
-        result.name,
-        result.description || "",
-        !!result.stream,
-        result.attempt,
-        !!result.passed,
-        !!result.skipped,
-        !!result.rolled_back,
-        typeof result.seconds === "number" ? result.seconds : null,
-        result.error || "",
-        result.detail || "",
-        result.failure_details || null,
-      ]);
-    }
-
-    function hasRowDetails(result) {
-      return !!(
-        (result.failure_details && typeof result.failure_details === "object")
-        || result.error
-        || result.detail
-      );
-    }
-
-    function formatCopyText(result) {
-      const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
-      if (!fd) return [result.error, result.detail].filter(Boolean).join("\n\n");
-      const lines = [`Check: ${result.name} (${result.stream ? "Streaming" : "Normal"})`];
-      if (fd.reason || result.error) lines.push(`Failure reason:\n${fd.reason || result.error}`);
-      const toks = fd.tokens || {};
-      const execBits = [];
-      if (fd.http_status) execBits.push(`HTTP ${fd.http_status}`);
-      if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) execBits.push(`finish_reason=${fd.finish_reasons.join(",")}`);
-      if (typeof toks.prompt_tokens === "number") execBits.push(`prompt=${toks.prompt_tokens}`);
-      if (typeof toks.completion_tokens === "number") {
-        execBits.push(typeof toks.max_tokens === "number" ? `completion=${toks.completion_tokens}/${toks.max_tokens}` : `completion=${toks.completion_tokens}`);
-      }
-      if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) execBits.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
-      if (execBits.length) lines.push(`Execution: ${execBits.join(" · ")}`);
-      if (fd.expected) lines.push(`Expected:\n${fd.expected}`);
-      if (Array.isArray(fd.tool_calls)) lines.push(`Tool calls received:\n${fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"}`);
-      if (fd.http_body) lines.push(`HTTP error response:\n${fd.http_body}`);
-      if (!fd.http_status || fd.actual_output) lines.push(`Actual model output:\n${fd.actual_output || "(empty)"}`);
-      if (fd.reasoning) lines.push(`Reasoning trace:\n${fd.reasoning}`);
-      if (fd.prompt) lines.push(`Prompt:\n${fd.prompt}`);
-      return lines.join("\n\n");
-    }
-
-    function buildDrawerRow(rowKey, sig, result) {
-      const drawerRow = document.createElement("tr");
-      drawerRow.className = "test-detail-drawer-row";
-      drawerRow.dataset.drawerFor = rowKey;
-      drawerRow.dataset.rowSig = sig;
-      const td = document.createElement("td");
-      td.colSpan = 7;
-      td.className = "test-detail-drawer-cell";
-
-      const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
-      const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
-      const card = document.createElement("div");
-      card.className = "test-failure-card test-failure-drawer";
-
-      const header = document.createElement("div");
-      header.className = "test-failure-header";
-      const headerLeft = document.createElement("div");
-      headerLeft.className = "test-failure-header-main";
-      const headerTitle = document.createElement("div");
-      headerTitle.className = `test-failure-label${result.passed ? "" : " is-reason-label"}`;
-      headerTitle.textContent = fd ? "Failure reason" : (result.error ? "Error details" : "Diagnostic details");
-      headerLeft.appendChild(headerTitle);
-
-      if (fd) {
-        const reasonText = document.createElement("div");
-        reasonText.className = "test-failure-reason-text";
-        reasonText.textContent = fd.reason || result.error || "Check failed.";
-        headerLeft.appendChild(reasonText);
-      }
-
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "panel-btn secondary test-failure-copy-btn";
-      copyBtn.textContent = "Copy details";
-      copyBtn.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(formatCopyText(result));
-          copyBtn.textContent = "Copied";
-          setTimeout(() => { copyBtn.textContent = "Copy details"; }, 1400);
-        } catch (_) {
-          copyBtn.textContent = "Copy failed";
-          setTimeout(() => { copyBtn.textContent = "Copy details"; }, 1400);
-        }
-      });
-      header.append(headerLeft, copyBtn);
-      card.appendChild(header);
-
-      const makeSection = (label, value, extraClass = "") => {
-        if (value === undefined || value === null || value === "") return null;
-        const sec = document.createElement("div");
-        sec.className = `test-failure-section${extraClass ? " " + extraClass : ""}`;
-        const lbl = document.createElement("div");
-        lbl.className = "test-failure-label";
-        lbl.textContent = label;
-        const pre = document.createElement("pre");
-        pre.className = "test-failure-value";
-        pre.textContent = value;
-        sec.append(lbl, pre);
-        return sec;
-      };
-
-      if (fd) {
-        const metaPills = [];
-        if (fd.http_status) metaPills.push(`HTTP ${fd.http_status}`);
-        if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
-          metaPills.push(`finish_reason: ${fd.finish_reasons.join(", ")}`);
-        }
-        const toks = fd.tokens || {};
-        if (typeof toks.prompt_tokens === "number") metaPills.push(`prompt: ${toks.prompt_tokens} tok`);
-        if (typeof toks.cached_tokens === "number" && toks.cached_tokens > 0) metaPills.push(`cached: ${toks.cached_tokens} tok`);
-        if (typeof toks.completion_tokens === "number") {
-          metaPills.push(
-            typeof toks.max_tokens === "number"
-              ? `completion: ${toks.completion_tokens} / ${toks.max_tokens} tok`
-              : `completion: ${toks.completion_tokens} tok`
-          );
-        } else if (typeof toks.max_tokens === "number") {
-          metaPills.push(`max_tokens: ${toks.max_tokens}`);
-        }
-        if (typeof toks.decoding_speed_tps === "number" && toks.decoding_speed_tps > 0) {
-          metaPills.push(`${toks.decoding_speed_tps.toFixed(1)} tok/s`);
-        }
-        if (typeof toks.npu_percent === "number") {
-          metaPills.push(`NPU: ${toks.npu_percent.toFixed(1)}%`);
-        }
-        if (metaPills.length) {
-          const strip = document.createElement("div");
-          strip.className = "test-failure-meta";
-          for (const text of metaPills) {
-            const pill = document.createElement("span");
-            pill.className = "test-failure-pill";
-            pill.textContent = text;
-            strip.appendChild(pill);
-          }
-          card.appendChild(strip);
-        }
-
-        const compareGrid = document.createElement("div");
-        compareGrid.className = "test-failure-compare";
-        const expectedSec = makeSection("Expected", fd.expected);
-        const actualLabel = fd.http_body ? "HTTP error response" : "Actual model output";
-        const actualVal = fd.http_body ? fd.http_body : (fd.actual_output || "(empty)");
-        const actualSec = makeSection(actualLabel, actualVal);
-        if (expectedSec) compareGrid.appendChild(expectedSec);
-        if (actualSec) compareGrid.appendChild(actualSec);
-        if (compareGrid.children.length) card.appendChild(compareGrid);
-
-        if (fd.http_body && fd.actual_output) {
-          const outSec = makeSection("Actual model output", fd.actual_output);
-          if (outSec) card.appendChild(outSec);
-        }
-        if (Array.isArray(fd.tool_calls)) {
-          const tcSec = makeSection(
-            "Tool calls received",
-            fd.tool_calls.length ? JSON.stringify(fd.tool_calls, null, 2) : "(none)"
-          );
-          if (tcSec) card.appendChild(tcSec);
-        }
-        const reasonSec = makeSection("Reasoning trace", fd.reasoning);
-        if (reasonSec) card.appendChild(reasonSec);
-        const promptSec = makeSection("Prompt", fd.prompt);
-        if (promptSec) card.appendChild(promptSec);
-      } else {
-        const plainSec = makeSection("", detailText);
-        if (plainSec) {
-          plainSec.querySelector(".test-failure-label")?.remove();
-          card.appendChild(plainSec);
-        }
-      }
-
-      td.appendChild(card);
-      drawerRow.appendChild(td);
-      return drawerRow;
-    }
-
-    function updateToggleButton(row, isOpen) {
-      const btn = row.querySelector(".test-detail-toggle");
-      if (!btn) return;
-      btn.setAttribute("aria-expanded", String(isOpen));
-      btn.classList.toggle("is-open", isOpen);
-      const actionSpan = btn.querySelector(".test-detail-toggle-action");
-      if (actionSpan) {
-        actionSpan.textContent = isOpen ? "▾ Hide details" : "▸ Show details";
-      }
-      row.classList.toggle("is-expanded", isOpen);
-    }
-
-    function buildResultRow(rowKey, sig, result, openState) {
-      const row = document.createElement("tr");
-      row.dataset.rowKey = rowKey;
-      row.dataset.rowSig = sig;
-      if (openState) row.classList.add("is-expanded");
-      cell(row, "Check", result.name, "test-check");
-      cell(row, "Test description", result.description || "Model validation check.", "test-description");
-      cell(row, "Mode", result.stream ? "Streaming" : "Normal", "test-mode");
-      cell(row, "Attempt", result.attempt, "test-number test-attempt");
-      const status = result.skipped ? "blocked" : result.passed ? "passed" : "failed";
-      const statusCell = cell(row, "Result", "", "test-result");
-      const badge = document.createElement("span");
-      badge.className = `test-result-badge ${status}`;
-      badge.textContent = status[0].toUpperCase() + status.slice(1);
-      statusCell.appendChild(badge);
-      if (result.rolled_back) statusCell.appendChild(document.createTextNode(" (rolled back)"));
-      cell(row, "Seconds", typeof result.seconds === "number" ? result.seconds.toFixed(2) : "—", "test-number test-seconds");
-      const detailsCell = cell(row, "Details", "", "test-details");
-      const fd = result.failure_details && typeof result.failure_details === "object" ? result.failure_details : null;
-      const detailText = [result.error, result.detail].filter(Boolean).join("\n\n");
-      if (fd || detailText) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = `test-detail-toggle${openState ? " is-open" : ""}`;
-        btn.setAttribute("aria-expanded", String(!!openState));
-
-        const actionSpan = document.createElement("span");
-        actionSpan.className = "test-detail-toggle-action";
-        actionSpan.textContent = openState ? "▾ Hide details" : "▸ Show details";
-        btn.appendChild(actionSpan);
-
-        if (fd) {
-          const summaryBits = [];
-          if (fd.http_status) summaryBits.push(`HTTP ${fd.http_status}`);
-          if (Array.isArray(fd.finish_reasons) && fd.finish_reasons.length) {
-            summaryBits.push(`finish=${fd.finish_reasons.join(",")}`);
-          }
-          const toks = fd.tokens || {};
-          if (typeof toks.completion_tokens === "number") {
-            summaryBits.push(
-              typeof toks.max_tokens === "number"
-                ? `${toks.completion_tokens}/${toks.max_tokens} tok`
-                : `${toks.completion_tokens} tok`
-            );
-          }
-          if (summaryBits.length) {
-            const metaSpan = document.createElement("span");
-            metaSpan.className = "test-detail-toggle-meta";
-            metaSpan.textContent = summaryBits.join(" · ");
-            btn.appendChild(metaSpan);
-          }
-        } else if (!result.error) {
-          actionSpan.textContent = openState ? "▾ Hide diagnostics" : "▸ Diagnostics";
-        }
-
-        btn.addEventListener("click", () => {
-          const nextOpen = !openDetailKeys.has(rowKey);
-          if (nextOpen) {
-            openDetailKeys.add(rowKey);
-            const existingDrawer = tbody.querySelector(`tr[data-drawer-for="${CSS.escape(rowKey)}"]`);
-            if (!existingDrawer) {
-              row.after(buildDrawerRow(rowKey, row.dataset.rowSig || sig, result));
-            }
-          } else {
-            openDetailKeys.delete(rowKey);
-            tbody.querySelector(`tr[data-drawer-for="${CSS.escape(rowKey)}"]`)?.remove();
-          }
-          updateToggleButton(row, nextOpen);
-        });
-        detailsCell.appendChild(btn);
-
-        const previewRaw = fd
-          ? String(fd.reason || result.error || "")
-          : String(result.error || result.detail || "");
-        const previewClean = previewRaw.replace(/\s+/g, " ").trim();
-        if (previewClean) {
-          const preview = document.createElement("div");
-          preview.className = "test-details-preview";
-          preview.textContent = previewClean.length > 180 ? previewClean.slice(0, 177) + "…" : previewClean;
-          detailsCell.appendChild(preview);
-        }
-      } else {
-        detailsCell.textContent = "—";
-        detailsCell.classList.add("test-details-empty");
-      }
-      return row;
-    }
 
     if (filteredResults.length === 0) {
       tbody.replaceChildren();
@@ -740,12 +908,12 @@
 
         let row = existingRows.get(rowKey);
         if (!row) {
-          row = buildResultRow(rowKey, sig, result, isOpen);
+          row = buildResultRow(rowKey, sig, result, isOpen, tbody);
           placeNode(row);
         } else {
           if (row.dataset.rowSig !== sig) {
             const wasCursor = row === cursor;
-            const replacement = buildResultRow(rowKey, sig, result, isOpen);
+            const replacement = buildResultRow(rowKey, sig, result, isOpen, tbody);
             row.replaceWith(replacement);
             row = replacement;
             if (wasCursor) cursor = row;
@@ -1100,6 +1268,11 @@
       ["tests-metric-passed", "passed"],
       ["tests-metric-failed", "failed"],
       ["tests-metric-blocked", "blocked"],
+      ["tests-exec-metric-total", "all"],
+      ["tests-exec-metric-completed", "all"],
+      ["tests-exec-metric-passed", "passed"],
+      ["tests-exec-metric-failed", "failed"],
+      ["tests-exec-metric-blocked", "blocked"],
     ];
     for (const [metricId, filterVal] of metricMap) {
       const card = el(metricId)?.closest(".tests-metric-card");
@@ -1146,11 +1319,13 @@
     resultFilter = (normalized !== "all" && resultFilter === normalized) ? "all" : normalized;
     render();
     if (resultFilter !== "all") {
-      el("tests-table")?.scrollIntoView({behavior: "smooth", block: "nearest"});
+      const target = activeView === "execution" ? el("tests-exec-table") : el("tests-table");
+      target?.scrollIntoView({behavior: "smooth", block: "nearest"});
     }
   }
   ensureMetricFilterControls();
   el("tests-filter-clear")?.addEventListener("click", () => setResultFilter("all"));
+  el("tests-exec-filter-clear")?.addEventListener("click", () => setResultFilter("all"));
   el("tests-pause")?.addEventListener("click", async () => {
     if (!job) return;
     try { job = await api(`/api/model-tests/${encodeURIComponent(job.id)}/pause`, {}); render(); schedule(); }
@@ -1182,6 +1357,11 @@
     } catch (error) { el("tests-delete-status").textContent = error.message; }
   });
   window.hearthModelTests = {start, resume, reset, isRunning: () => running || starting};
+  document.addEventListener("model-tests-finished", () => {
+    // The run just completed or was interrupted; refresh the saved-report list so the
+    // Results tab shows its final status without a page reload.
+    history(job?.id).catch(error => { el("tests-status").textContent = error.message; });
+  });
   Promise.all([history(), loadModels(), loadScenarioCatalog()]).then(async () => {
     const params = new URLSearchParams(window.location.search);
     const backend = params.get("backend"), modelId = params.get("model");

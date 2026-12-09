@@ -91,6 +91,13 @@
             configuration. Reports keep the latest 30 runs. Use Reset repair here from a model card to undo it.</p>
           <p id="tests-status" role="status" aria-live="polite">Choose a model to run its tests. Test Model on a model card runs that model with automatic repair off.</p>
           <div id="tests-exec-progress" class="tests-progress-summary" aria-label="Live test execution progress" hidden>
+            <div class="tests-progress-metrics">
+              <button type="button" class="tests-metric-card active" data-result-filter="all" aria-pressed="true" title="Show all test results"><span class="tests-metric-label">Total tests</span><strong id="tests-exec-metric-total" class="tests-metric-value">0</strong></button>
+              <button type="button" class="tests-metric-card" data-result-filter="all" aria-pressed="false" title="Show all completed test results"><span class="tests-metric-label">Completed</span><strong id="tests-exec-metric-completed" class="tests-metric-value">0</strong></button>
+              <button type="button" class="tests-metric-card passed" data-result-filter="passed" aria-pressed="false" title="Filter to passed test results"><span class="tests-metric-label">Passed</span><strong id="tests-exec-metric-passed" class="tests-metric-value">0</strong></button>
+              <button type="button" class="tests-metric-card failed" data-result-filter="failed" aria-pressed="false" title="Filter to failed test results"><span class="tests-metric-label">Failed</span><strong id="tests-exec-metric-failed" class="tests-metric-value">0</strong></button>
+              <button type="button" id="tests-exec-metric-blocked-wrap" class="tests-metric-card blocked" data-result-filter="blocked" aria-pressed="false" title="Filter to blocked test results" hidden><span class="tests-metric-label">Blocked</span><strong id="tests-exec-metric-blocked" class="tests-metric-value">0</strong></button>
+            </div>
             <div class="tests-progress-bar-row">
               <div id="tests-exec-progress-track" class="tests-progress-track" role="progressbar" aria-label="Completed tests" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                 <div id="tests-exec-fill-pass" class="tests-progress-fill pass" style="width:0%"></div>
@@ -100,12 +107,23 @@
               <span id="tests-exec-progress-pct" class="tests-progress-pct">0%</span>
             </div>
           </div>
+          <div id="tests-exec-filter-bar" class="tests-filter-bar" hidden>
+            <span id="tests-exec-filter-label" class="hint"></span>
+            <button id="tests-exec-filter-clear" type="button" class="panel-btn secondary">Show all results</button>
+          </div>
+          <p id="tests-exec-table-status" class="hint" role="status" aria-live="polite">Run a suite to follow each test here as it executes.</p>
+          <div class="model-test-results tests-exec-results" role="region" aria-label="Live test execution results" tabindex="0">
+            <table id="tests-exec-table" aria-label="Live test execution results">
+              <thead><tr><th scope="col">Check</th><th scope="col">Test description</th><th scope="col">Mode</th><th scope="col">Attempt</th><th scope="col">Result</th><th scope="col">Seconds</th><th scope="col">Details</th></tr></thead>
+              <tbody id="tests-exec-results"><tr data-empty-row="1"><td colspan="7" class="hint">No test execution in progress. Completed and interrupted runs appear in Test results.</td></tr></tbody>
+            </table>
+          </div>
         </section>
       </div>
 
       <div id="model-tests-results-view" role="tabpanel" aria-labelledby="model-tests-view-results-tab" data-model-tests-panel="results" hidden>
         <section class="console-card model-test-panel" id="model-tests-results-panel" aria-labelledby="model-tests-results-heading">
-          <h2 id="model-tests-results-heading">Test results</h2>
+          <h2 id="model-tests-results-heading">Test results <span id="tests-results-status-pill" class="model-tests-tab-pill" hidden></span></h2>
           <p class="hint">Review live or saved test runs, filter by pass/fail/blocked status, inspect failure details, or export and delete historical reports.</p>
           <div class="model-test-controls">
             <label>Reports <select id="tests-history" class="panel-input" aria-label="Reports to view, download, or delete"></select></label>

@@ -1326,9 +1326,11 @@ OpenCode assignments send both LM Studio thinking controls. The LM Studio gatewa
 forwards streamed reasoning before buffered tool arguments finish; restart Hearth
 and `lmstudio-shim.service` after updating to activate this behavior.
 The **Model tests** page is organized into three primary tabs: **Test execution**
-(suite selector, model runner, and live test execution progress with pause/cancel/resume
-controls), **Test results** (saved report history, live and historical pass/fail/blocked
-metric filters, repair summaries, and per-check output), and **Test scenarios** (a
+(suite selector, model runner, and live test execution progress with a per-check
+progressing table plus pause/cancel/resume controls), **Test results** (saved report
+history with a completed/interrupted status badge, live and historical
+pass/fail/blocked metric filters, repair summaries, and per-check output), and
+**Test scenarios** (a
 paginated, searchable, type- and mode-filterable catalog table listing 4,623 strictly
 unique, non-duplicated built-in scenarios plus saved custom scenarios across 23 test
 domains with detailed descriptions and test types, alongside the inline **Design a test
