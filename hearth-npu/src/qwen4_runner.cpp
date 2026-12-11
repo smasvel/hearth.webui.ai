@@ -1998,6 +1998,7 @@ struct hearth_qwen4_ctx {
     std::vector<float> ple_conv_hist;  // 10 x 8192
     std::vector<int32_t> token_history;
     std::array<PrefixSnapshot, kMaxPrefixSlots> prefix_slots;
+    PrefixSnapshot spec_snap;  // dedicated speculative-decoding rollback snapshot (isolated from prefix cache)
     std::atomic<int> cancel_flag{0};
 
     // Reusable NPU output scratch buffers (zero heap allocations in hot loop)
@@ -3343,6 +3344,31 @@ int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot) {
     return static_cast<int>(ctx->token_history.size());
 }
 
+int hearth_qwen4_save_spec(hearth_qwen4_ctx *ctx) {
+    if (!ctx) return -1;
+    auto &snap = ctx->spec_snap;
+    for (int l = 0; l < kNumLayers; ++l) {
+        if ((l % 4) == 3) snap.kv_caches[l] = ctx->kv_caches[l];
+        else snap.dn_states[l] = ctx->dn_states[l];
+    }
+    snap.ple_conv_hist = ctx->ple_conv_hist;
+    snap.token_history = ctx->token_history;
+    snap.valid = true;
+    return static_cast<int>(snap.token_history.size());
+}
+
+int hearth_qwen4_restore_spec(hearth_qwen4_ctx *ctx) {
+    if (!ctx || !ctx->spec_snap.valid) return -1;
+    const auto &snap = ctx->spec_snap;
+    for (int l = 0; l < kNumLayers; ++l) {
+        if ((l % 4) == 3) ctx->kv_caches[l] = snap.kv_caches[l];
+        else ctx->dn_states[l] = snap.dn_states[l];
+    }
+    ctx->ple_conv_hist = snap.ple_conv_hist;
+    ctx->token_history = snap.token_history;
+    return static_cast<int>(ctx->token_history.size());
+}
+
 int hearth_qwen4_save_prefix_file(hearth_qwen4_ctx *ctx, const char *path) {
     if (!ctx || !path || !*path) return -1;
     const std::string tmp_path = std::string(path) + ".tmp";
@@ -3485,14 +3511,15 @@ void hearth_qwen4_set_cancel(hearth_qwen4_ctx *ctx, int cancelled) {
     }
 }
 
-int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
-                                const int32_t *token_ids,
-                                int32_t num_tokens,
-                                int32_t start_pos,
-                                float *out_logits_248320,
-                                hearth_qwen4_step_stats *out_stats,
-                                char *err_buf,
-                                size_t err_buf_len) {
+static int qwen4_prefill_core(hearth_qwen4_ctx *ctx,
+                              const int32_t *token_ids,
+                              int32_t num_tokens,
+                              int32_t start_pos,
+                              float *out_logits_248320,
+                              float *out_per_pos_logits,
+                              hearth_qwen4_step_stats *out_stats,
+                              char *err_buf,
+                              size_t err_buf_len) {
     try {
         if (!ctx || !token_ids || num_tokens <= 0) {
             throw std::invalid_argument("Invalid arguments to hearth_qwen4_prefill_tokens");
@@ -3903,6 +3930,24 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                 }
             }
 
+            if (out_per_pos_logits != nullptr) {
+                // Speculative verify: apply the final head to EVERY position in this chunk,
+                // emitting logits at (offset + m) so each draft token can be checked.
+                const auto t_lm0 = clock::now();
+                for (int m = 0; m < cur_m; ++m) {
+                    alignas(64) float head_cur[kHidden];
+                    alignas(64) uint8_t head_q16[4352];
+                    ctx->hc_mix_run(res_hc.data() + static_cast<size_t>(m) * kHcDim,
+                                    ctx->output_hc_norm.data(), nullptr,
+                                    ctx->output_hc_up, ctx->output_hc_down, head_cur, nullptr);
+                    pack_x_q8nx_m7_i16(head_cur, head_q16);
+                    if (int rc = ctx->q8nx_hetero_m1(
+                            head_cur, head_q16, ctx->lm_head_ptr, 7760,
+                            out_per_pos_logits + static_cast<size_t>(offset + m) * 248320,
+                            npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, ctx->wbo_lm_head)) return rc;
+                }
+                lm_head_ms += std::chrono::duration<double, std::milli>(clock::now() - t_lm0).count();
+            }
             if (is_final_chunk && out_logits_248320 != nullptr) {
                 const auto t_lm0 = clock::now();
                 alignas(64) float head_cur[kHidden];
@@ -3924,11 +3969,16 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
             if (ctx->cancel_flag.load(std::memory_order_relaxed)) {
                 return 2;
             }
-            const bool is_last = (offset == num_tokens - 1) && (out_logits_248320 != nullptr);
+            float *dst = nullptr;
+            if (out_per_pos_logits != nullptr) {
+                dst = out_per_pos_logits + static_cast<size_t>(offset) * 248320;
+            } else if (offset == num_tokens - 1 && out_logits_248320 != nullptr) {
+                dst = out_logits_248320;
+            }
             hearth_qwen4_step_stats st{};
             int rc = hearth_qwen4_forward_token(
-                ctx, token_ids[offset], start_pos + offset, is_last ? 1 : 0,
-                is_last ? out_logits_248320 : nullptr, &st, err_buf, err_buf_len);
+                ctx, token_ids[offset], start_pos + offset, dst ? 1 : 0,
+                dst, &st, err_buf, err_buf_len);
             if (rc != 0) return rc;
             npu_k_us += st.npu_kernel_ms * 1000.0;
             npu_t_us += st.npu_total_ms * 1000.0;
@@ -3951,6 +4001,39 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
         write_err_q4(err_buf, err_buf_len, ex.what());
         return 1;
     }
+}
+
+int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
+                                const int32_t *token_ids,
+                                int32_t num_tokens,
+                                int32_t start_pos,
+                                float *out_logits_248320,
+                                hearth_qwen4_step_stats *out_stats,
+                                char *err_buf,
+                                size_t err_buf_len) {
+    return qwen4_prefill_core(ctx, token_ids, num_tokens, start_pos,
+                              out_logits_248320, nullptr, out_stats, err_buf, err_buf_len);
+}
+
+// Speculative-decoding verification: batched forward of `num_tokens` draft tokens that
+// advances KV/DeltaNet/PLE state AND returns logits for EVERY position. `out_per_pos_logits`
+// must hold num_tokens * 248320 floats. The caller snapshots state with hearth_qwen4_save_spec
+// beforehand, then on partial acceptance restores the snapshot and re-commits the accepted
+// tokens (plus the bonus token) via hearth_qwen4_prefill_tokens.
+int hearth_qwen4_verify_tokens(hearth_qwen4_ctx *ctx,
+                               const int32_t *token_ids,
+                               int32_t num_tokens,
+                               int32_t start_pos,
+                               float *out_per_pos_logits,
+                               hearth_qwen4_step_stats *out_stats,
+                               char *err_buf,
+                               size_t err_buf_len) {
+    if (!out_per_pos_logits) {
+        write_err_q4(err_buf, err_buf_len, "hearth_qwen4_verify_tokens requires out_per_pos_logits");
+        return -1;
+    }
+    return qwen4_prefill_core(ctx, token_ids, num_tokens, start_pos,
+                              nullptr, out_per_pos_logits, out_stats, err_buf, err_buf_len);
 }
 
 void hearth_qwen4_close(hearth_qwen4_ctx *ctx) {

@@ -249,6 +249,11 @@ class NpuGemmEngine:
                 lib.hearth_qwen4_save_prefix.restype = ctypes.c_int
                 lib.hearth_qwen4_restore_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int]
                 lib.hearth_qwen4_restore_prefix.restype = ctypes.c_int
+            if hasattr(lib, "hearth_qwen4_save_spec"):
+                lib.hearth_qwen4_save_spec.argtypes = [ctypes.c_void_p]
+                lib.hearth_qwen4_save_spec.restype = ctypes.c_int
+                lib.hearth_qwen4_restore_spec.argtypes = [ctypes.c_void_p]
+                lib.hearth_qwen4_restore_spec.restype = ctypes.c_int
             if hasattr(lib, "hearth_qwen4_save_prefix_file"):
                 lib.hearth_qwen4_save_prefix_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
                 lib.hearth_qwen4_save_prefix_file.restype = ctypes.c_int
@@ -268,6 +273,12 @@ class NpuGemmEngine:
                     ctypes.c_void_p, ctypes.POINTER(_Qwen4StepStats), ctypes.c_char_p, ctypes.c_size_t,
                 ]
                 lib.hearth_qwen4_prefill_tokens.restype = ctypes.c_int
+            if hasattr(lib, "hearth_qwen4_verify_tokens"):
+                lib.hearth_qwen4_verify_tokens.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+                    ctypes.c_void_p, ctypes.POINTER(_Qwen4StepStats), ctypes.c_char_p, ctypes.c_size_t,
+                ]
+                lib.hearth_qwen4_verify_tokens.restype = ctypes.c_int
             lib.hearth_qwen4_close.argtypes = [ctypes.c_void_p]
             lib.hearth_qwen4_close.restype = None
         if hasattr(lib, "hearth_q8nx_gemm_f32"):

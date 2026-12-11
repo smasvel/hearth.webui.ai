@@ -71,6 +71,23 @@ The Linux `amdxdna` driver allocates a 64 MiB `MAP_LOCKED` buffer when opening `
 
 Hearth includes native integration for Hearth-NPU on `http://127.0.0.1:52630` (behind `hearth-npu-shim.service` on `:13310` and Caddy on `:8450`). Discovered models in `~/.local/share/hearth-npu/models` and `~/.config/flm/models` appear in **Models → Hearth-NPU (XDNA2)** with configurable context length and thinking toggles, and local GGUF models can be converted directly from **Tools → Hearth-NPU Converter**. See `../deploy/FIRST_TIME_INSTALL.md` for full setup instructions.
 
+## N-gram Speculative Decoding (single-request speedup)
+
+Opt-in via `HEARTH_NPU_SPECULATIVE=1` (Qwen4 C++ runner only). Draft tokens come from a
+free prompt-lookup n-gram match over the prompt + generated text; the target model
+verifies up to `HEARTH_NPU_SPEC_K` (default 16, range 4–16) tokens in one batched pass
+(`hearth_qwen4_verify_tokens`, per-position logits) and every emitted token is sampled
+from the target's own verified logits, so the output distribution is unchanged. Rejected
+or early-stopped rounds roll back through a dedicated state snapshot
+(`hearth_qwen4_save_spec`/`restore_spec`, KV + DeltaNet + PLE + token history) and
+re-commit only the emitted tokens. Two consecutive near-zero-acceptance rounds disable
+speculation for the rest of the request, bounding worst-case overhead. Knobs:
+`HEARTH_NPU_SPEC_K`, `HEARTH_NPU_SPEC_NGRAM_N` (default 3). Measured on Ryzen AI 9 HX 470
+with Qwen4-35B-A3B-NPU2: ~1.5× decode on repetitive output (100% draft acceptance at
+n=4), ~1.1× on semi-repetitive code, neutral on prose (no drafts proposed). Response
+`timings` include `spec_rounds`, `spec_draft_tokens`, `spec_accepted_tokens`,
+`spec_rejected_rounds`.
+
 ## Qwen4 (`qwen4exp`) NPU2 Kernel Roadmap
 
 1. **Milestone 1 (Complete)**: MLIR-AIE IRON + Peano toolchain, custom AIE2P BF16 `32×32` tiled GEMM `.xclbin`, C++ XRT engine (`libhearth_npu.so`), and OpenAI server discovering `~/.config/flm/models/Qwen4-35B-A3B-NPU2`.

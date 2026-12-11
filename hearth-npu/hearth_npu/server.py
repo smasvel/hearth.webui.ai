@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
+import logging
 import os
 from pathlib import Path
+import sys
+import threading
 import time
 import uuid
 
@@ -15,6 +19,13 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("BLIS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
+log = logging.getLogger("hearth_npu")
+if not log.handlers:
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter("%(levelname)s [%(threadName)s] %(message)s"))
+    log.addHandler(_handler)
+log.setLevel(getattr(logging, os.environ.get("HEARTH_NPU_LOG_LEVEL", "INFO").upper(), logging.INFO))
 
 from flask import Flask, Response, jsonify, request, stream_with_context
 
@@ -32,6 +43,117 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
     app = Flask("hearth-npu")
     npu = engine or NpuGemmEngine()
     qwen4_runners: dict[str, Qwen4AutoregressiveEngine | GenericNpuEngine] = {}
+
+    # --- Request observability & stall watchdog --------------------------------
+    # Tracks in-flight chat generations so we can see queue depth, log first-event
+    # latency (lock wait + prefill start), dump thread stacks when a request makes
+    # zero progress for a while, and optionally cancel truly stuck generations.
+    active_lock = threading.Lock()
+    active_requests: dict[str, dict] = {}
+    wd_enabled = os.environ.get("HEARTH_NPU_WATCHDOG", "1") != "0"
+    wd_interval = float(os.environ.get("HEARTH_NPU_WATCHDOG_INTERVAL_S", "30"))
+    wd_warn_s = float(os.environ.get("HEARTH_NPU_WATCHDOG_WARN_S", "300"))
+    wd_cancel_s = float(os.environ.get("HEARTH_NPU_WATCHDOG_CANCEL_S", "600"))
+    wd_heartbeat_s = float(os.environ.get("HEARTH_NPU_WATCHDOG_HEARTBEAT_S", "300"))
+
+    def _engine_busy(runner) -> str:
+        """Non-blocking snapshot of engine/device busy state for diagnostics."""
+        parts = []
+        eng_lock = getattr(runner, "_lock", None)
+        if eng_lock is not None:
+            parts.append(f"engine_lock={'held' if eng_lock.locked() else 'free'}")
+        gemm_lock = getattr(npu, "_lock", None)
+        if gemm_lock is not None:
+            parts.append(f"gemm_lock={'held' if gemm_lock.locked() else 'free'}")
+        with active_lock:
+            parts.append(f"inflight={len(active_requests)}")
+        return " ".join(parts)
+
+    def _register(req_id: str, model_id: str, runner, stream: bool) -> None:
+        with active_lock:
+            depth = sum(1 for a in active_requests.values() if a["model"] == model_id)
+            active_requests[req_id] = {
+                "model": model_id, "runner": runner, "stream": stream,
+                "started": time.monotonic(), "last_progress": time.monotonic(),
+                "events": 0, "warned": False, "cancelled": False, "depth": depth,
+            }
+        log.info("chat recv id=%s model=%s stream=%s queued_behind=%d %s",
+                 req_id, model_id, stream, depth, _engine_busy(runner))
+
+    def _touch(req_id: str) -> None:
+        with active_lock:
+            a = active_requests.get(req_id)
+            if a is not None:
+                a["last_progress"] = time.monotonic()
+                a["events"] += 1
+
+    def _is_cancelled(req_id: str) -> bool:
+        with active_lock:
+            a = active_requests.get(req_id)
+            return bool(a is not None and a.get("cancelled"))
+
+    def _finish(req_id: str, status: str = "ok") -> None:
+        with active_lock:
+            a = active_requests.pop(req_id, None)
+        if a is None:
+            return
+        log.info("chat %s id=%s model=%s elapsed=%.1fs events=%d queued_behind=%d",
+                 status, req_id, a["model"], time.monotonic() - a["started"], a["events"], a["depth"])
+
+    def _watchdog() -> None:
+        last_beat = time.monotonic()
+        while True:
+            time.sleep(wd_interval)
+            now = time.monotonic()
+            with active_lock:
+                items = list(active_requests.items())
+            # Heartbeat: periodic queue-depth / busy-state trace while anything is in flight,
+            # so a stall leaves a timeline even before the warn threshold is reached.
+            if items and (now - last_beat) >= wd_heartbeat_s:
+                last_beat = now
+                oldest_idle = max((now - a["last_progress"]) for _rid, a in items)
+                stuck = [f"{rid}(idle {now - a['last_progress']:.0f}s,ev {a['events']})" for rid, a in items
+                         if (now - a["last_progress"]) >= wd_warn_s]
+                log.info("QUEUE HEARTBEAT inflight=%d oldest_idle=%.0fs%s", len(items), oldest_idle,
+                         f" stalled={stuck}" if stuck else "")
+            for rid, a in items:
+                idle = now - a["last_progress"]
+                if idle >= wd_warn_s and not a.get("warned"):
+                    a["warned"] = True
+                    rss_gb = 0.0
+                    try:
+                        with open("/proc/self/statm") as f:
+                            rss_gb = int(f.read().split()[1]) * 4096 / (1024 ** 3)
+                    except OSError:
+                        pass
+                    last_err = getattr(npu, "last_error", None)
+                    log.warning("STALL WARN id=%s model=%s no-progress %.0fs events=%d queued_behind=%d rss=%.1fGB %s last_error=%s; dumping thread stacks",
+                                rid, a["model"], idle, a["events"], a["depth"], rss_gb,
+                                _engine_busy(a["runner"]), last_err)
+                    faulthandler.dump_traceback(all_threads=True)
+                # Cancel check runs on every tick (independent of the one-shot warn above).
+                if wd_cancel_s > 0 and idle >= wd_cancel_s and not a.get("cancelled"):
+                    a["cancelled"] = True
+                    if a["events"] > 0:
+                        # Generation started but made no progress: cancel inside the engine
+                        # (sets _cancel_event + hearth_qwen4_set_cancel so C++ unwinds too).
+                        log.error("WATCHDOG cancelling stuck generation id=%s model=%s (idle %.0fs, events=%d)",
+                                  rid, a["model"], idle, a["events"])
+                        try:
+                            a["runner"].request_cancel()
+                        except Exception as exc:
+                            log.error("watchdog cancel failed for %s: %s", rid, exc)
+                    else:
+                        # Never produced an event: queued behind a stuck generation holding the
+                        # engine lock. Don't touch the shared cancel flag (would hit whoever
+                        # holds the lock); mark it so the request aborts as soon as it starts.
+                        log.error("WATCHDOG marking never-started request for skip id=%s model=%s (idle %.0fs, queued behind stuck generation)",
+                                  rid, a["model"], idle)
+
+    if wd_enabled:
+        threading.Thread(target=_watchdog, name="stall-watchdog", daemon=True).start()
+        log.info("stall watchdog on: interval=%.0fs warn>%.0fs cancel>%.0fs heartbeat>%.0fs (env HEARTH_NPU_WATCHDOG*)",
+                 wd_interval, wd_warn_s, wd_cancel_s, wd_heartbeat_s)
 
     def _get_runner(model_entry: dict) -> Qwen4AutoregressiveEngine | GenericNpuEngine:
         mid = model_entry["id"]
@@ -359,6 +481,8 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
+        _register(req_id, model_id, runner, stream)
+        t_recv = time.monotonic()
 
         if stream:
             def _emit_parsed_events(parsed_events):
@@ -396,10 +520,13 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                     "model": model_id,
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
                 }
-                yield f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n"
                 parser = StreamingToolCallParser(active_tools, start_in_think=enable_thinking)
+                status = "interrupted"
+                started = False
+                gen = None
                 try:
-                    for ev in runner.stream_chat(
+                    yield f"data: {json.dumps(first_chunk, ensure_ascii=False)}\n\n"
+                    gen = runner.stream_chat(
                         messages,
                         max_tokens=max_tokens,
                         temperature=temperature,
@@ -412,7 +539,20 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                         seed=seed_int,
                         tools=active_tools,
                         tool_choice=tool_choice,
-                    ):
+                    )
+                    for ev in gen:
+                        if not started:
+                            started = True
+                            log.info("chat start id=%s model=%s first-event after %.1fs (lock wait + prefill begin) %s",
+                                     req_id, model_id, time.monotonic() - t_recv, _engine_busy(runner))
+                        _touch(req_id)
+                        # Deliver a completed generation even if the watchdog just marked
+                        # it cancelled (done means all work is finished); abort otherwise.
+                        if _is_cancelled(req_id) and ev["type"] != "done":
+                            status = "cancelled"
+                            log.warning("chat aborting watchdog-cancelled request id=%s model=%s after %.1fs",
+                                        req_id, model_id, time.monotonic() - t_recv)
+                            break
                         if ev["type"] == "progress":
                             prog_chunk = {
                                 "id": req_id,
@@ -444,8 +584,18 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                                 "hearth_npu_timings": ev["timings"],
                             }
                             yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n"
+                    else:
+                        status = "ok"
                 except Exception as exc:
+                    status = "error"
                     err_chunk = {"error": {"message": str(exc), "type": "server_error"}}
+                    yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
+                finally:
+                    if gen is not None:
+                        gen.close()
+                    _finish(req_id, status)
+                if status == "cancelled":
+                    err_chunk = {"error": {"message": "Generation cancelled by stall watchdog (no progress).", "type": "server_error"}}
                     yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
 
@@ -454,24 +604,43 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
             resp.headers["X-Accel-Buffering"] = "no"
             return resp
 
+        status = "interrupted"
+        started = False
+        gen = runner.stream_chat(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            enable_thinking=enable_thinking,
+            seed=seed_int,
+            tools=active_tools,
+            tool_choice=tool_choice,
+        )
         try:
             final_ev = None
-            for ev in runner.stream_chat(
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                repetition_penalty=repetition_penalty,
-                frequency_penalty=frequency_penalty,
-                presence_penalty=presence_penalty,
-                enable_thinking=enable_thinking,
-                seed=seed_int,
-                tools=active_tools,
-                tool_choice=tool_choice,
-            ):
+            for ev in gen:
+                if not started:
+                    started = True
+                    log.info("chat start id=%s model=%s first-event after %.1fs (lock wait + prefill begin) %s",
+                             req_id, model_id, time.monotonic() - t_recv, _engine_busy(runner))
+                _touch(req_id)
+                # Deliver a completed generation even if the watchdog just marked
+                # it cancelled (done means all work is finished); abort otherwise.
+                if _is_cancelled(req_id) and ev["type"] != "done":
+                    status = "cancelled"
+                    log.warning("chat aborting watchdog-cancelled request id=%s model=%s after %.1fs",
+                                req_id, model_id, time.monotonic() - t_recv)
+                    break
                 if ev["type"] == "done":
                     final_ev = ev
+            else:
+                status = "ok"
+            if status == "cancelled":
+                return jsonify({"error": {"message": "Generation cancelled by stall watchdog (no progress).", "type": "server_error"}}), 503
             assert final_ev is not None
             raw_text = final_ev["text"]
             if enable_thinking and "</think>" in raw_text and not raw_text.lstrip().startswith("<think>"):
@@ -504,9 +673,14 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                 "hearth_npu_timings": final_ev["timings"],
             }), 200
         except ValueError as exc:
+            status = "error"
             return jsonify({"error": {"message": str(exc), "type": "invalid_request_error"}}), 400
         except Exception as exc:
+            status = "error"
             return jsonify({"error": {"message": str(exc), "type": "server_error"}}), 503
+        finally:
+            gen.close()
+            _finish(req_id, status)
 
     return app
 

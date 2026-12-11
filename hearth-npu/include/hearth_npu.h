@@ -232,6 +232,9 @@ void hearth_qwen4_reset(hearth_qwen4_ctx *ctx);
 // Multi-turn KV + DeltaNet + PLE prefix cache (8 RAM slots + persistent binary disk checkpoints).
 int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot);
 int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot);
+// Dedicated speculative-decoding snapshot (isolated from the prefix-cache slots).
+int hearth_qwen4_save_spec(hearth_qwen4_ctx *ctx);
+int hearth_qwen4_restore_spec(hearth_qwen4_ctx *ctx);
 int hearth_qwen4_save_prefix_file(hearth_qwen4_ctx *ctx, const char *path);
 int hearth_qwen4_load_prefix_file(hearth_qwen4_ctx *ctx, const char *path);
 void hearth_qwen4_set_cancel(hearth_qwen4_ctx *ctx, int cancelled);
@@ -254,6 +257,17 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                                 hearth_qwen4_step_stats *out_stats,
                                 char *err_buf,
                                 size_t err_buf_len);
+
+// Speculative-decoding verification: batched forward of `num_tokens` tokens advancing state,
+// returning logits for EVERY position (`out_per_pos_logits` = num_tokens * 248320 floats).
+int hearth_qwen4_verify_tokens(hearth_qwen4_ctx *ctx,
+                               const int32_t *token_ids,
+                               int32_t num_tokens,
+                               int32_t start_pos,
+                               float *out_per_pos_logits,
+                               hearth_qwen4_step_stats *out_stats,
+                               char *err_buf,
+                               size_t err_buf_len);
 
 void hearth_qwen4_close(hearth_qwen4_ctx *ctx);
 

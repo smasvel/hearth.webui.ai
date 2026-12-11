@@ -295,6 +295,19 @@ class Qwen4SessionState:
                 self.deltanet_states.setdefault(layer, Qwen4DeltaNetState())
 
 
+def _ngram_propose(seq: list[int], max_k: int, n: int = 3) -> list[int]:
+    """Prompt-lookup speculative draft: find the most recent earlier occurrence of the
+    trailing `n`-gram in `seq` and propose up to `max_k` tokens that followed it. Free
+    (no draft model); effective for repetitive/structured output (code, JSON, lists)."""
+    if max_k <= 0 or n < 1 or len(seq) < n + 1:
+        return []
+    key = tuple(seq[-n:])
+    for i in range(len(seq) - n - 1, -1, -1):
+        if tuple(seq[i:i + n]) == key:
+            return list(seq[i + n: i + n + max_k])
+    return []
+
+
 def sample_next_token(
     logits: np.ndarray,
     *,
@@ -375,6 +388,14 @@ class Qwen4AutoregressiveEngine:
         self._tokenizer: Qwen4Tokenizer | None = None
         self._config: dict[str, Any] = {}
         self._loaded_context_length: int | None = None
+
+        # N-gram speculative decoding: free prompt-lookup drafts verified in one batched
+        # target pass (hearth_qwen4_verify_tokens). Every emitted token is sampled from the
+        # target's own verified logits, so greedy output matches sequential decode exactly
+        # and sampling preserves the target distribution (one RNG draw per emitted token).
+        self.spec_enabled = os.environ.get("HEARTH_NPU_SPECULATIVE", "0").strip() != "0"
+        self.spec_k = max(4, min(16, int(os.environ.get("HEARTH_NPU_SPEC_K", "16"))))
+        self.spec_ngram_n = max(2, min(8, int(os.environ.get("HEARTH_NPU_SPEC_NGRAM_N", "3"))))
 
         # C++20 fast runner state (8-slot LRU RAM + persistent binary disk prefix cache)
         self._cpp_ctx: ctypes.c_void_p | None = None
@@ -1033,15 +1054,30 @@ class Qwen4AutoregressiveEngine:
             decode_lm_ms = 0.0
             total_evicts = 0
             pos = len(prompt_ids)
+            spec_rounds = 0
+            spec_proposed = 0
+            spec_accepted = 0
+            spec_rejected = 0
 
             if not cancelled:
-                for step in range(effective_max_tokens):
-                    if self._cancel_event.is_set():
-                        finish_reason = "cancelled"
-                        break
-                    assert logits is not None
-                    next_id = sample_next_token(
-                        logits,
+                # --- N-gram speculative decoding (opt-in via HEARTH_NPU_SPECULATIVE) ---
+                # Drafts come from a free prompt-lookup n-gram match; the target verifies
+                # them in one batched pass and every emitted token is sampled from the
+                # target's own verified logits. Rejected/early-stopped rounds roll back via
+                # the dedicated spec snapshot and re-commit only the emitted tokens.
+                spec_active = (
+                    self.spec_enabled
+                    and use_cpp
+                    and hasattr(lib, "hearth_qwen4_verify_tokens")
+                    and hasattr(lib, "hearth_qwen4_save_spec")
+                )
+                spec_buf = np.empty((self.spec_k * 248320,), dtype=np.float32) if spec_active else None
+                spec_paused = False
+                spec_bad_streak = 0
+
+                def _sample(lg: np.ndarray) -> int:
+                    return sample_next_token(
+                        lg,
                         temperature=temperature,
                         top_k=top_k,
                         top_p=top_p,
@@ -1051,40 +1087,197 @@ class Qwen4AutoregressiveEngine:
                         recent_tokens=generated_ids,
                         rng=rng,
                     )
-                    if next_id in tok.stop_token_ids:
-                        finish_reason = "stop"
-                        break
-                    generated_ids.append(next_id)
-                    full_text = tok.decode(
-                        generated_ids,
-                        skip_special=True,
-                        keep_special=frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>"}),
-                    )
-                    delta = full_text[len(prev_text):]
-                    prev_text = full_text
 
-                    yield {
-                        "type": "token",
-                        "step": step,
-                        "token_id": next_id,
-                        "text": delta,
-                    }
+                def _acc_stats(st: Any) -> None:
+                    nonlocal decode_npu_ms, decode_cpu_ms, decode_lm_ms, total_evicts
+                    if isinstance(st, dict):
+                        decode_npu_ms += float(st["npu_kernel_ms"])
+                        decode_cpu_ms += float(st["cpu_ops_ms"])
+                        decode_lm_ms += float(st["lm_head_ms"])
+                        total_evicts += int(st.get("npu_evicts", 0))
+                    else:
+                        decode_npu_ms += float(st.npu_kernel_ms)
+                        decode_cpu_ms += float(st.cpu_ops_ms)
+                        decode_lm_ms += float(st.lm_head_ms)
+                        total_evicts += int(st.npu_evicts)
 
+                step = 0
+                while step < effective_max_tokens:
                     if self._cancel_event.is_set():
                         finish_reason = "cancelled"
                         break
-                    if step + 1 >= effective_max_tokens:
+                    assert logits is not None
+                    next_id = _sample(logits)
+                    if next_id in tok.stop_token_ids:
+                        finish_reason = "stop"
                         break
-                    if use_cpp:
-                        logits, st = self._forward_token_cpp(next_id, pos, compute_logits=True)
+
+                    draft: list[int] = []
+                    if spec_buf is not None and not spec_paused and step + 4 <= effective_max_tokens:
+                        draft = _ngram_propose(
+                            prompt_ids + generated_ids + [next_id],
+                            self.spec_k - 1,
+                            n=self.spec_ngram_n,
+                        )
+                        if len(draft) < 3:
+                            draft = []  # batched verify needs >=4 tokens to beat sequential decode
+
+                    if not draft:
+                        generated_ids.append(next_id)
+                        full_text = tok.decode(
+                            generated_ids,
+                            skip_special=True,
+                            keep_special=frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>"}),
+                        )
+                        delta = full_text[len(prev_text):]
+                        prev_text = full_text
+                        yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
+                        step += 1
+                        if self._cancel_event.is_set():
+                            finish_reason = "cancelled"
+                            break
+                        if step >= effective_max_tokens:
+                            break
+                        if use_cpp:
+                            logits, st = self._forward_token_cpp(next_id, pos, compute_logits=True)
+                        else:
+                            assert py_state is not None
+                            logits, st = self._forward_token_python(next_id, pos, py_state, compute_logits=True)
+                        _acc_stats(st)
+                        pos += 1
+                        continue
+
+                    # --- speculative round: verify [next_id] + draft in one batched pass ---
+                    full_draft = [next_id] + draft
+                    k = len(full_draft)
+                    spec_rounds += 1
+                    spec_proposed += len(draft)
+                    old_gen_len = len(generated_ids)
+                    lib.hearth_qwen4_save_spec(self._cpp_ctx)
+                    ids_arr = np.ascontiguousarray(full_draft, dtype=np.int32)
+                    vstats = _Qwen4StepStats()
+                    err = ctypes.create_string_buffer(512)
+                    rc = lib.hearth_qwen4_verify_tokens(
+                        self._cpp_ctx,
+                        ids_arr.ctypes.data,
+                        k,
+                        int(pos),
+                        spec_buf.ctypes.data,
+                        ctypes.byref(vstats),
+                        err,
+                        len(err),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(err.value.decode("utf-8", errors="replace") or f"C++ verify error rc={rc}")
+                    _acc_stats(vstats)
+
+                    generated_ids.append(next_id)
+                    round_emitted = [next_id]
+                    accepted_here = 0
+                    rejected = False
+                    early_stop = False
+                    i = 1
+                    while i < k:
+                        if self._cancel_event.is_set() or step + len(round_emitted) >= effective_max_tokens:
+                            early_stop = True
+                            break
+                        pick = _sample(spec_buf[(i - 1) * 248320: i * 248320])
+                        if pick in tok.stop_token_ids:
+                            finish_reason = "stop"
+                            early_stop = True
+                            break
+                        generated_ids.append(pick)
+                        round_emitted.append(pick)
+                        if pick != full_draft[i]:
+                            rejected = True
+                            break
+                        accepted_here += 1
+                        i += 1
+
+                    bonus_id: int | None = None
+                    all_accepted = not rejected and not early_stop
+                    if all_accepted and step + len(round_emitted) < effective_max_tokens:
+                        bonus_id = _sample(spec_buf[(k - 1) * 248320: k * 248320])
+                        if bonus_id in tok.stop_token_ids:
+                            finish_reason = "stop"
+                            bonus_id = None
+                        else:
+                            generated_ids.append(bonus_id)
+                            round_emitted.append(bonus_id)
+
+                    running = generated_ids[:old_gen_len]
+                    for tid in round_emitted:
+                        running.append(tid)
+                        full_text = tok.decode(
+                            running,
+                            skip_special=True,
+                            keep_special=frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>"}),
+                        )
+                        delta = full_text[len(prev_text):]
+                        prev_text = full_text
+                        yield {"type": "token", "step": step, "token_id": tid, "text": delta}
+                        step += 1
+
+                    spec_accepted += accepted_here
+                    if rejected:
+                        spec_rejected += 1
+                        if accepted_here < 2:
+                            spec_bad_streak += 1
+                            # Two consecutive near-zero-acceptance rounds: drafts aren't
+                            # paying off for this request; fall back to plain decode.
+                            if spec_bad_streak >= 2:
+                                spec_paused = True
+                        else:
+                            spec_bad_streak = 0
                     else:
-                        assert py_state is not None
-                        logits, st = self._forward_token_python(next_id, pos, py_state, compute_logits=True)
-                    decode_npu_ms += float(st["npu_kernel_ms"])
-                    decode_cpu_ms += float(st["cpu_ops_ms"])
-                    decode_lm_ms += float(st["lm_head_ms"])
-                    total_evicts += int(st.get("npu_evicts", 0))
-                    pos += 1
+                        spec_bad_streak = 0
+
+                    if all_accepted:
+                        if bonus_id is None:
+                            break  # stop token or length limit; state matches emitted tokens
+                        if step >= effective_max_tokens:
+                            break  # length finish; last token unforwarded (same as normal path)
+                        logits, st = self._forward_token_cpp(bonus_id, pos + k, compute_logits=True)
+                        _acc_stats(st)
+                        pos += k + 1
+                        continue
+
+                    # Rejected or early-stopped: C++ state holds uncommitted draft tokens.
+                    # Roll back to the round-start snapshot, re-commit only emitted tokens.
+                    lib.hearth_qwen4_restore_spec(self._cpp_ctx)
+                    new_tokens = generated_ids[old_gen_len:]
+                    terminal = early_stop
+                    if new_tokens:
+                        if len(new_tokens) >= 4 and hasattr(lib, "hearth_qwen4_prefill_tokens"):
+                            ids_arr2 = np.ascontiguousarray(new_tokens, dtype=np.int32)
+                            pstats = _Qwen4StepStats()
+                            err2 = ctypes.create_string_buffer(512)
+                            logits_ptr = self._cpp_logits_buf.ctypes.data if not terminal else 0
+                            rc = lib.hearth_qwen4_prefill_tokens(
+                                self._cpp_ctx,
+                                ids_arr2.ctypes.data,
+                                len(new_tokens),
+                                int(pos),
+                                logits_ptr,
+                                ctypes.byref(pstats),
+                                err2,
+                                len(err2),
+                            )
+                            if rc != 0:
+                                raise RuntimeError(err2.value.decode("utf-8", errors="replace") or f"C++ recommit error rc={rc}")
+                            _acc_stats(pstats)
+                            if not terminal:
+                                logits = self._cpp_logits_buf
+                        else:
+                            for j, tid2 in enumerate(new_tokens):
+                                want_logits = (not terminal) and (j == len(new_tokens) - 1)
+                                logits, st = self._forward_token_cpp(tid2, pos + j, compute_logits=want_logits)
+                                _acc_stats(st)
+                        pos += len(new_tokens)
+                    if terminal:
+                        if self._cancel_event.is_set():
+                            finish_reason = "cancelled"
+                        break
 
             decode_ms = (time.perf_counter() - t_decode0) * 1000.0
             gen_count = len(generated_ids)
@@ -1114,5 +1307,9 @@ class Qwen4AutoregressiveEngine:
                     "decode_cpu_ops_ms": round(decode_cpu_ms, 2),
                     "decode_lm_head_ms": round(decode_lm_ms, 2),
                     "decode_npu_evicts": total_evicts,
+                    "spec_rounds": spec_rounds,
+                    "spec_draft_tokens": spec_proposed,
+                    "spec_accepted_tokens": spec_accepted,
+                    "spec_rejected_rounds": spec_rejected,
                 },
             }
