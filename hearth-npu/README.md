@@ -77,7 +77,7 @@ Opt-in via `HEARTH_NPU_SPECULATIVE=1` (Qwen4 C++ runner only). Draft tokens come
 free prompt-lookup n-gram match over the prompt + generated text; the target model
 verifies up to `HEARTH_NPU_SPEC_K` (default 16, range 4–16) tokens in one batched pass
 (`hearth_qwen4_verify_tokens`, per-position logits) and every emitted token is sampled
-from the target's own verified logits, so the output distribution is unchanged. Rejected
+from the target's own verified logits. Rejected
 or early-stopped rounds roll back through a dedicated state snapshot
 (`hearth_qwen4_save_spec`/`restore_spec`, KV + DeltaNet + PLE + token history) and
 re-commit only the emitted tokens. Two consecutive near-zero-acceptance rounds disable
@@ -87,6 +87,15 @@ with Qwen4-35B-A3B-NPU2: ~1.5× decode on repetitive output (100% draft acceptan
 n=4), ~1.1× on semi-repetitive code, neutral on prose (no drafts proposed). Response
 `timings` include `spec_rounds`, `spec_draft_tokens`, `spec_accepted_tokens`,
 `spec_rejected_rounds`.
+
+**Known limitation (batched-vs-sequential numerics):** the M>1 verify kernels are not
+bit-identical to the M=1 decode kernels (reduction order / BF16 accumulation across the
+40 layers), so verified logits can differ from sequential logits by up to ~2.7. Greedy
+output can therefore diverge at near-tied top-2 margins (probe: 1 argmax flip in 90 prose
+steps, top-2 margin 0.125). Repetitive/structured output with large margins is exactly
+equivalent (A/B: repeat, code, truncation, seeded sampling all identical); the strict
+prose equivalence case currently flags this. Aligning the batched and sequential kernel
+numerics is the fix required before claiming exact distribution preservation.
 
 ## Qwen4 (`qwen4exp`) NPU2 Kernel Roadmap
 

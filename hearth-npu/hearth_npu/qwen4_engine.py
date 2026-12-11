@@ -391,8 +391,9 @@ class Qwen4AutoregressiveEngine:
 
         # N-gram speculative decoding: free prompt-lookup drafts verified in one batched
         # target pass (hearth_qwen4_verify_tokens). Every emitted token is sampled from the
-        # target's own verified logits, so greedy output matches sequential decode exactly
-        # and sampling preserves the target distribution (one RNG draw per emitted token).
+        # target's own verified logits. Greedy matches sequential decode except at near-tied
+        # top-2 margins (batched M>1 verify kernels are not bit-identical to M=1 decode;
+        # see README known limitation); sampling uses one RNG draw per emitted token.
         self.spec_enabled = os.environ.get("HEARTH_NPU_SPECULATIVE", "0").strip() != "0"
         self.spec_k = max(4, min(16, int(os.environ.get("HEARTH_NPU_SPEC_K", "16"))))
         self.spec_ngram_n = max(2, min(8, int(os.environ.get("HEARTH_NPU_SPEC_NGRAM_N", "3"))))
