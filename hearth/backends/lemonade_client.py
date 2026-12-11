@@ -1817,7 +1817,12 @@ def embed(texts: list[str]) -> list[list[float]]:
 # ("transcription" and "tts", separate from "llm"/"embedding" per /v1/health's
 # max_models), so loading either one never evicts whatever chat model is currently
 # loaded - confirmed live, same coexistence guarantee embed() already relies on above.
-STT_MODEL_ID = os.environ.get("LEMONADE_STT_MODEL_ID", "whisper-v3-turbo-FLM")
+# Default to the CPU whisper.cpp model rather than the FLM (NPU) variant: the NPU is
+# owned by hearth-npu for chat inference, and an FLM transcription model competing for
+# /dev/accel/accel0 (spawn/evict churn against llama-webui's CPU Whisper-Small in Lemonade's
+# single-slot transcription pool) can stall hearth-npu generations. Both web UIs keeping the
+# same CPU model resident avoids the eviction loop entirely. Override via LEMONADE_STT_MODEL_ID.
+STT_MODEL_ID = os.environ.get("LEMONADE_STT_MODEL_ID", "Whisper-Small")
 TTS_MODEL_ID = os.environ.get("LEMONADE_TTS_MODEL_ID", "kokoro-v1")
 IMAGE_MODEL_ID = os.environ.get("LEMONADE_IMAGE_MODEL_ID", "Anima-Turbo")
 DEFAULT_TTS_VOICE = os.environ.get("LEMONADE_TTS_VOICE", "af_heart")

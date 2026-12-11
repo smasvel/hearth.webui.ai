@@ -117,7 +117,10 @@ downloads the supported media models.
 Open **Downloads** with backend search fields empty. Catalogs and suggestions that support
 browsing load automatically; search for a model to narrow results or search backends that
 require a query. Choose Download to install a model. Fresh Ubuntu setup automatically
-downloads required media models: whisper-v3-turbo-FLM, kokoro-v1, Anima-Turbo, and Wan 2.2.
+downloads required media models: Whisper-Small, kokoro-v1, Anima-Turbo, and Wan 2.2.
+Speech recognition defaults to the CPU `Whisper-Small` model so the AMD XDNA2 NPU stays
+reserved for Hearth-NPU chat inference; set `LEMONADE_STT_MODEL_ID` (for example to
+`whisper-v3-turbo-FLM`) to choose a different speech model.
 Hearth's preferred speech recognition model, faster-whisper large-v3-turbo, is cached
 separately under `~/.local/share/hearth/voice` on first use. Reserve about 13 GB of
 cache space plus temporary download headroom for the Lemonade media models, and about
@@ -376,7 +379,7 @@ the [login screenshot](../docs/screenshots/login.png).
 
 Run these commands from the Hearth project directory. This installs the web app,
 PostgreSQL, and isolated agent build image. The installer installs the required
-Lemonade runtime and automatically downloads whisper-v3-turbo-FLM,
+Lemonade runtime and automatically downloads Whisper-Small,
 kokoro-v1, Anima-Turbo, and Wan 2.2 before starting Hearth. It loads Anima-Turbo after
 download, and Hearth restores it at startup and after Lemonade evicts it for inactivity.
 Reserve about 13 GB of
@@ -908,7 +911,8 @@ This formula lives in one place (`help_data.compaction_for_window`). The
 model limits, compaction budgets, endpoints, and the response-header budget. The
 run is idempotent, keeps the desktop's encoded provider format along with the
 selected model, agents, permissions, and custom providers, and leaves a
-timestamped `.bak` beside the config on real changes. Install it by copying
+timestamped `.bak` beside the config on real changes, pruning older backups
+(`.bak-*`, `.backup-*`, `.before-*`) to the four most recent files. Install it by copying
 `deploy/systemd/opencode-config-sync.service` and `deploy/opencode-config-sync.timer`
 into `~/.config/systemd/user/`, then run
 `systemctl --user enable --now opencode-config-sync.timer`. Run
@@ -1635,7 +1639,7 @@ large-v3-turbo speech model, which is more accurate than Lemonade's Whisper mode
 accents and mixed-language speech. The model is cached under
 `~/.local/share/hearth/voice`; set `HEARTH_VOICE_DIR` to use another location and
 `HEARTH_STT_MODEL` to choose a different faster-whisper model. If the local model is
-unavailable, Hearth falls back to Lemonade's whisper-v3-turbo-FLM. Spoken replies use
+unavailable, Hearth falls back to Lemonade's CPU Whisper-Small. Spoken replies use
 kokoro-v1, which Hearth loads at startup and restores if Lemonade evicts it for
 inactivity. FFmpeg is required for audio processing.
 The phone button in the chat composer opens a floating, draggable voice call with an
@@ -1691,7 +1695,7 @@ terminal-style layout while completed HTML results remain available in the previ
 ### Required first-install media models and optional runtimes
 
 The Ubuntu first-time installer installs Lemonade by default and requires it for the
-initial media model downloads: whisper-v3-turbo-FLM for speech recognition, kokoro-v1 for speech
+initial media model downloads: Whisper-Small for speech recognition, kokoro-v1 for speech
 synthesis, Anima-Turbo for image generation, and Wan 2.2 TI2V-5B for video generation.
 First-time setup loads Anima-Turbo after download. Hearth restores it at app startup and
 periodically if Lemonade evicts it for inactivity, so image generation stays ready without
@@ -2062,9 +2066,11 @@ With spoken responses enabled, Hearth sends the first short phrase to Lemonade
 while the reply is still streaming and fetches the next clip during playback.
 Starting another turn or switching conversations clears the previous speech queue.
 Existing installs can pull
-`whisper-v3-turbo-FLM` in Lemonade before restarting Hearth. It runs on the Ryzen AI NPU;
-FLM models share that NPU with the standalone FastFlowLM service. Set `LEMONADE_STT_MODEL_ID`
-to use a different transcription model.
+`Whisper-Small` in Lemonade before restarting Hearth. It runs on CPU, leaving the Ryzen AI
+NPU free for Hearth-NPU chat inference. To use the NPU `whisper-v3-turbo-FLM` variant instead,
+pull it in Lemonade and set `LEMONADE_STT_MODEL_ID=whisper-v3-turbo-FLM` (FLM models share that
+NPU with Hearth-NPU and the standalone FastFlowLM service). Set `LEMONADE_STT_MODEL_ID`
+to use any other transcription model.
 
 In Chat, users with agent access can select **Create agent task**. Hearth opens
 an editable assignment draft using the composer text or the latest user message.

@@ -34,10 +34,12 @@ class CompactionForWindowTests(unittest.TestCase):
 
 
 class SyncConfigTests(unittest.TestCase):
-    def _run(self, existing, generated, raw_text=None):
+    def _run(self, existing, generated, raw_text=None, seed_backups=0):
         """Run the sync against a temp config; return (stdout, written dict or None,
-        list of backup file names)."""
+        list of backup file names). seed_backups pre-creates that many older
+        .bak files with staggered January mtimes."""
         import io
+        import os
         import sys as _sys
         import tempfile
         from pathlib import Path
@@ -50,6 +52,10 @@ class SyncConfigTests(unittest.TestCase):
                 config_path.write_text(raw_text)
             elif existing is not None:
                 config_path.write_text(json.dumps(existing, indent=2))
+            for i in range(seed_backups):
+                seed = Path(directory) / f'opencode.jsonc.bak-2026010{i + 1}T000000'
+                seed.write_text('{}')
+                os.utime(seed, (1767225600 + i * 86400, 1767225600 + i * 86400))
             with patch.object(sync, 'CONFIG_PATH', config_path), \
                  patch.object(sync.help_data, 'build',
                               return_value={'opencode_config': json.dumps(generated)}), \
@@ -105,6 +111,17 @@ class SyncConfigTests(unittest.TestCase):
         self.assertIn('wrote', output)
         self.assertEqual(result['compaction'],
                          {'auto': True, 'keep': {'tokens': 59051}, 'buffer': 5461})
+
+    def test_real_change_prunes_backups_to_the_newest_four(self):
+        _, result, backups = self._run({'model': f'{BE}/{MODEL}'}, self._generated(),
+                                       seed_backups=6)
+        self.assertEqual(result['model'], f'{BE}/{MODEL}')
+        # Six old backups plus the new one: only the four most recent survive.
+        self.assertEqual(len(backups), 4)
+        for day in ('04', '05', '06'):
+            self.assertIn(f'opencode.jsonc.bak-202601{day}T000000', backups)
+        for day in ('01', '02', '03'):
+            self.assertNotIn(f'opencode.jsonc.bak-202601{day}T000000', backups)
 
     def test_unparseable_hand_edit_is_replaced_after_backup(self):
         _, result, backups = self._run(None, self._generated(), raw_text='{not json')

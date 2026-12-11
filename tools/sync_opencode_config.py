@@ -4,7 +4,8 @@ Run manually or from deploy/opencode-config-sync.timer so the desktop OpenCode
 config tracks current model context limits and formula-derived compaction budgets,
 using help_data.configured_compaction_for_window(). The write is idempotent: an
 unchanged config is left byte-for-byte alone (comments included), and a real change
-leaves a timestamped .bak before an atomic replace.
+leaves a timestamped .bak before an atomic replace. Older backups of the config are
+pruned to the four most recent files.
 
 The desktop app stores providers in the encoded format ("providers" with
 package/settings); generated configs use the legacy format ("provider" with
@@ -32,6 +33,23 @@ from hearth.core import help_data, model_names
 from hearth.backends import gguf_shards, q38rocm_client
 
 CONFIG_PATH = Path.home() / '.config/opencode/opencode.jsonc'
+_BACKUP_KEEP = 4
+
+
+def _prune_backups() -> None:
+    """Keep only the newest _BACKUP_KEEP timestamped backups beside the config.
+
+    Covers this tool's .bak-* files as well as .backup-*/.before-* copies left by
+    earlier tooling. Housekeeping must never fail a sync, so errors are swallowed.
+    """
+    try:
+        backups = [path for pattern in ('.bak-*', '.backup-*', '.before-*')
+                   for path in CONFIG_PATH.parent.glob(CONFIG_PATH.name + pattern)]
+        backups.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        for old in backups[_BACKUP_KEEP:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _strip_jsonc(text: str) -> dict:
@@ -250,6 +268,7 @@ def _write_config(text: str | None, generation: str) -> None:
         with os.fdopen(handle, 'w') as tmp:
             tmp.write(generation)
         os.replace(tmp_path, CONFIG_PATH)
+        _prune_backups()
     except BaseException:
         try:
             os.unlink(tmp_path)
