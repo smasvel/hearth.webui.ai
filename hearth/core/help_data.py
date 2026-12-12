@@ -68,6 +68,10 @@ _LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", 
 # runtime padding. Lemonade uses its own context configuration.
 _CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192, "llamacpp": 16384, "hearth_npu": 32768}
 _OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096, "llamacpp": 4096, "hearth_npu": 8192, "q38rocm": 8192}
+# Small fast LM Studio distill dedicated to OpenCode compaction summaries, so they
+# never run on the (possibly NPU-slow) session model. Provisioned by first-time
+# setup when LM Studio is installed; advertised only when present in the catalog.
+COMPACTION_MODEL_KEY = "qwen3.8-2b-distill"
 # OpenCode waits 5 minutes for response headers by default. A cold local load (evict +
 # load of a large model) can outlast that, surfacing as "Timed out waiting for response
 # headers" while the backend is still working. Match the shim's own 900s upstream budget
@@ -701,6 +705,11 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
         cfg["agent"] = {"flm-small": flm_small_agent(model)}
         if cfg["model"].startswith("fastflowlm/"):
             cfg["default_agent"] = "flm-small"
+    # Default compaction agent: summaries run on the small LM Studio distill instead
+    # of the session model. Only advertised when the model is actually installed;
+    # the desktop sync preserves an admin's existing compaction choice over this.
+    if COMPACTION_MODEL_KEY in provider.get("lmstudio", {}).get("models", {}):
+        cfg.setdefault("agent", {})["compaction"] = {"model": "lmstudio/" + COMPACTION_MODEL_KEY}
     # Compaction is global for every backend, even without any FLM models.
     # Only FLM's fixed-window Flash models are single-turn targets; a Lemonade
     # model with "-Flash" in its name still needs normal session protection.

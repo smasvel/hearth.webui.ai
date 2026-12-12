@@ -219,7 +219,11 @@ def _merge_encoded(existing: dict, generated: dict) -> dict:
         merged.pop('provider', None)
     generated_agents = generated.get('agent') or {}
     if generated_agents:
-        merged['agents'] = {**(existing.get('agents') or {}), **generated_agents}
+        combined = {**(existing.get('agents') or {}), **generated_agents}
+        # The admin's compaction model choice wins over the generated default.
+        if (existing.get('agents') or {}).get('compaction'):
+            combined['compaction'] = existing['agents']['compaction']
+        merged['agents'] = combined
     if existing.get('default_agent'):
         merged['default_agent'] = existing['default_agent']
     if 'compaction' in generated:
@@ -245,6 +249,9 @@ def _merge_legacy(existing: dict, config: dict) -> dict:
     generated_agents = config.get('agent') or {}
     if existing_agents or generated_agents:
         config['agent'] = {**existing_agents, **generated_agents}
+        # The admin's compaction model choice wins over the generated default.
+        if existing_agents.get('compaction'):
+            config['agent']['compaction'] = existing_agents['compaction']
     default_agent = existing.get('default_agent')
     if default_agent:
         config['default_agent'] = default_agent

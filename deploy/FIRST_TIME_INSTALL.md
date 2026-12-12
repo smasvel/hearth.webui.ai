@@ -225,7 +225,11 @@ provider when that embedding endpoint is available. Each index uses its own vect
 
 Generated OpenCode configurations enable automatic compaction by default so older turns
 are summarized before the loaded context fills. Settings can disable it or change retained
-history and buffer. After changing a model's loading ctx-size, copy the new LAN or Tailscale
+history and buffer. When LM Studio is installed, first-time setup downloads the small
+`qwen3.8-2b-distill` model (~2 GB) and generated configs point `agents.compaction.model`
+at it, so summaries run fast instead of on the (possibly NPU-slow) session model; the
+desktop sync preserves an admin's existing compaction choice over this default. Without
+the model, OpenCode summarizes with the session's own model. After changing a model's loading ctx-size, copy the new LAN or Tailscale
 configuration from Help and restart OpenCode, or run `python3 tools/sync_opencode_config.py`
 to refresh the desktop configuration. The generated limit uses the actual served context
 for a loaded model; a saved larger maximum applies only after the model is reloaded.
@@ -385,7 +389,9 @@ download, and Hearth restores it at startup and after Lemonade evicts it for ina
 Reserve about 13 GB of
 model cache space plus temporary download headroom. Setup stops if a required model
 cannot be downloaded or verified. `--skip-model-download` skips only the optional
-Ornith chat-model offer; mandatory media downloads still run.
+Ornith chat-model offer; mandatory media downloads still run. When LM Studio is
+installed, setup also downloads `qwen3.8-2b-distill` (~2 GB) for OpenCode compaction
+summaries (best-effort; skipped when disk space is short or LM Studio is absent).
 Use an ordinary account with sudo access and a graphical or terminal login session.
 
 ## Install and initialize Hearth

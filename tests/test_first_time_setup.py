@@ -184,3 +184,44 @@ class FirstTimeSetupTests(unittest.TestCase):
              patch.object(setup.psutil, 'virtual_memory', return_value=SimpleNamespace(available=12_000_000_000)):
             self.assertFalse(setup.offer_initial_model_download(lambda _: 'y'))
             pull.assert_not_called()
+
+
+class EnsureCompactionModelTests(unittest.TestCase):
+    def setUp(self):
+        from hearth.backends import lmstudio_client as lms
+        from hearth.core.help_data import COMPACTION_MODEL_KEY
+        self.lms = lms
+        self.key = COMPACTION_MODEL_KEY
+
+    def test_skips_when_lms_absent(self):
+        with patch.object(self.lms, 'LMS_CLI', '/nonexistent/lms'):
+            self.assertFalse(setup.ensure_compaction_model())
+
+    def test_already_downloaded_is_a_noop(self):
+        import sys
+        with patch.object(self.lms, 'LMS_CLI', sys.executable), \
+             patch.object(self.lms, 'downloaded_model_keys', return_value={self.key}), \
+             patch.object(self.lms, 'search_and_download',
+                          side_effect=AssertionError('must not download')):
+            self.assertTrue(setup.ensure_compaction_model())
+
+    def test_downloads_when_missing(self):
+        import sys
+        with patch.object(self.lms, 'LMS_CLI', sys.executable), \
+             patch.object(self.lms, 'downloaded_model_keys', side_effect=[set(), {self.key}]), \
+             patch.object(self.lms, 'search_and_download',
+                          return_value=iter(['downloading', 'done'])) as download, \
+             patch.object(setup.shutil, 'disk_usage',
+                          return_value=SimpleNamespace(free=64 * 1024**3)):
+            self.assertTrue(setup.ensure_compaction_model())
+            download.assert_called_once_with(self.key)
+
+    def test_skips_when_disk_space_is_short(self):
+        import sys
+        with patch.object(self.lms, 'LMS_CLI', sys.executable), \
+             patch.object(self.lms, 'downloaded_model_keys', return_value=set()), \
+             patch.object(self.lms, 'search_and_download',
+                          side_effect=AssertionError('must not download')), \
+             patch.object(setup.shutil, 'disk_usage',
+                          return_value=SimpleNamespace(free=1 * 1024**3)):
+            self.assertFalse(setup.ensure_compaction_model())

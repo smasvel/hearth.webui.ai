@@ -85,6 +85,38 @@ class SyncConfigTests(unittest.TestCase):
                                       'limit': {'context': context, 'output': 8192}}}}},
                 'compaction': {'auto': True}}
 
+    def test_generated_compaction_agent_added_with_raised_output_budget(self):
+        generated = self._generated()
+        generated['provider']['lmstudio'] = {
+            'npm': '@ai-sdk/openai-compatible',
+            'options': {'baseURL': 'https://203.0.113.10:8443/v1', 'apiKey': '{from_test_user}'},
+            'models': {'qwen3.8-2b-distill': {
+                'name': 'qwen3.8-2b-distill - LM Studio',
+                'limit': {'context': 65536, 'output': 8192}}}}
+        generated['agent'] = {'compaction': {'model': 'lmstudio/qwen3.8-2b-distill'}}
+        _, result, _ = self._run({'model': f'{BE}/{MODEL}', 'providers': {}}, generated)
+        self.assertEqual(result['agents']['compaction']['model'], 'lmstudio/qwen3.8-2b-distill')
+        self.assertEqual(
+            result['providers']['lmstudio']['models']['qwen3.8-2b-distill']['limit']['output'], 16384)
+        self.assertEqual(result['providers'][BE]['models'][MODEL]['limit']['output'], 8192)
+
+    def test_existing_compaction_choice_wins_and_gets_the_output_budget(self):
+        generated = self._generated()
+        generated['agent'] = {'compaction': {'model': 'lmstudio/qwen3.8-2b-distill'}}
+        existing = {'model': f'{BE}/{MODEL}', 'providers': {},
+                    'agents': {'compaction': {'model': f'{BE}/{MODEL}'}}}
+        _, result, _ = self._run(existing, generated)
+        self.assertEqual(result['agents']['compaction']['model'], f'{BE}/{MODEL}')
+        self.assertEqual(result['providers'][BE]['models'][MODEL]['limit']['output'], 16384)
+
+    def test_legacy_merge_preserves_existing_compaction_agent(self):
+        generated = self._generated()
+        generated['agent'] = {'compaction': {'model': 'lmstudio/qwen3.8-2b-distill'}}
+        existing = {'model': f'{BE}/{MODEL}', 'provider': {},
+                    'agent': {'compaction': {'model': 'lemonade/Custom'}}}
+        _, result, _ = self._run(existing, generated)
+        self.assertEqual(result['agent']['compaction']['model'], 'lemonade/Custom')
+
     def test_selected_model_and_compaction_are_derived_and_preserved(self):
         existing = {'model': f'{BE}/{MODEL}',
                     'agents': {'custom': {'mode': 'primary'}}}

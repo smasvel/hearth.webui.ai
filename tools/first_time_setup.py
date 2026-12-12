@@ -228,6 +228,42 @@ def offer_initial_model_download(input_fn=input):
 REQUIRED_MEDIA_MODELS = ('Whisper-Small', 'kokoro-v1', 'Anima-Turbo')
 
 
+def ensure_compaction_model():
+    """Best-effort install of the small LM Studio distill used by OpenCode compaction.
+
+    Summaries run on this ~2 GB model instead of the session's (possibly NPU-slow)
+    model. Skipped quietly when LM Studio/lms is absent; a failure never blocks setup
+    (OpenCode then falls back to the session model for summaries).
+    """
+    from hearth.backends import lmstudio_client as lms
+    from hearth.core.help_data import COMPACTION_MODEL_KEY
+
+    if not (os.path.isfile(lms.LMS_CLI) and os.access(lms.LMS_CLI, os.X_OK)):
+        print('LM Studio not installed; skipping the OpenCode compaction model.')
+        return False
+    keys = lms.downloaded_model_keys()
+    if keys is None:
+        print('LM Studio catalog unreadable; skipping the OpenCode compaction model.')
+        return False
+    if COMPACTION_MODEL_KEY in keys:
+        print(f'{COMPACTION_MODEL_KEY} (OpenCode compaction) already downloaded.')
+        return True
+    # Q8_0 weights are ~2.1 GB; require room for the download plus headroom.
+    free_bytes = shutil.disk_usage(Path.home()).free
+    required_bytes = 5 * 1024**3
+    if free_bytes < required_bytes:
+        print(f'Skipping compaction model: need at least {required_bytes / 1e9:.1f} GB free.')
+        return False
+    print(f'Downloading {COMPACTION_MODEL_KEY} (~2 GB) for OpenCode compaction summaries...')
+    for line in lms.search_and_download(COMPACTION_MODEL_KEY):
+        print(f'  {line}', flush=True)
+    keys = lms.downloaded_model_keys()
+    if keys is None or COMPACTION_MODEL_KEY not in keys:
+        raise RuntimeError(f'{COMPACTION_MODEL_KEY} not present in LM Studio after download.')
+    print(f'Downloaded {COMPACTION_MODEL_KEY}; OpenCode compaction will use it automatically.')
+    return True
+
+
 def download_required_media_models():
     """Install all supported audio/image/video assets before completing setup."""
     from hearth.backends import lemonade_client as lemonade
@@ -344,6 +380,10 @@ def main():
             offer_initial_model_download()
         except Exception as exc:
             print(f'Optional initial chat model download failed: {exc}. Use Downloads after setup.')
+    try:
+        ensure_compaction_model()
+    except Exception as exc:
+        print(f'Compaction model setup failed: {exc}. OpenCode will summarize with the session model.')
     if user_count == 0:
         print('No users exist. The first page visit will prompt you to create the administrator account.')
     else:

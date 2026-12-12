@@ -287,5 +287,20 @@ class LocalHeaderTimeoutTests(unittest.TestCase):
         self.assertNotIn("timeout", cfg["provider"]["opencode"]["options"])
 
 
+class CompactionAgentConfigTests(unittest.TestCase):
+    def test_compaction_agent_advertised_when_distill_model_present(self):
+        cfg = json.loads(help_data.build_opencode_config(
+            "203.0.113.10", "{from_test_user}", help_data._DEFAULT_PORTS,
+            {"lmstudio": [help_data.COMPACTION_MODEL_KEY]}, {}))
+        self.assertEqual(cfg["agent"]["compaction"]["model"],
+                         "lmstudio/" + help_data.COMPACTION_MODEL_KEY)
+
+    def test_compaction_agent_absent_without_the_model(self):
+        cfg = json.loads(help_data.build_opencode_config(
+            "203.0.113.10", "{from_test_user}", help_data._DEFAULT_PORTS,
+            {"lemonade": ["Muse"]}, {}))
+        self.assertNotIn("compaction", cfg.get("agent", {}))
+
+
 if __name__ == "__main__":
     unittest.main()
