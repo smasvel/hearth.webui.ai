@@ -257,6 +257,34 @@ def _merge_legacy(existing: dict, config: dict) -> dict:
     return config
 
 
+def _raise_compaction_output_budget(config: dict) -> None:
+    """Give the dedicated compaction model room for long summaries.
+
+    A long session's summary can exceed the default 8192-token advertised output
+    cap ("Compaction summary reached the output token limit"), failing automatic
+    compaction. Raise only the compaction agent's model to min(16384, context//4);
+    every other model keeps its advertised budget.
+    """
+    agents = config.get('agents') or config.get('agent') or {}
+    ref = (agents.get('compaction') or {}).get('model')
+    if not isinstance(ref, str):
+        return
+    provider, _, model_id = ref.partition('/')
+    model_id = model_id.split('#', 1)[0]
+    if not provider or not model_id:
+        return
+    providers = config.get('providers') or config.get('provider') or {}
+    entry = ((providers.get(provider) or {}).get('models') or {}).get(model_id)
+    if not isinstance(entry, dict) or not isinstance(entry.get('limit'), dict):
+        return
+    limit = entry['limit']
+    ctx = limit.get('context')
+    if isinstance(ctx, int) and ctx > 0:
+        budget = min(16384, ctx // 4)
+        if not isinstance(limit.get('output'), int) or limit['output'] < budget:
+            limit['output'] = budget
+
+
 def _write_config(text: str | None, generation: str) -> None:
     if text is not None:
         backup = CONFIG_PATH.with_name(CONFIG_PATH.name + '.bak-' +
@@ -313,6 +341,8 @@ def main() -> int:
             window, keep_override=settings['keep_tokens'], buffer_override=settings['buffer'])
         config['compaction'] = {'auto': settings['auto'], 'keep': {'tokens': budgets['keep']},
                                 'buffer': budgets['buffer']}
+
+    _raise_compaction_output_budget(config)
 
     # Never print the config itself: it carries provider API keys.
     status = (f"model={config.get('model')}, "
