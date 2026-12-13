@@ -698,18 +698,21 @@ def _convert_generic_gguf(
     vocab_size = int(emb_entry.shape[1]) if len(emb_entry.shape) == 2 else int(emb_entry.shape[0])
     tie_embeddings = "output.weight" not in ss.tensors
 
-    # Collect ordered tensor plan (excluding MTP layers >= num_layers)
-    layer_tensors: list[tuple[int, str, str]] = []
+    # Collect ordered tensor plan (trunk layers 0..num_layers-1 + optional MTP layers >= num_layers)
+    layer_tensors: list[tuple[int, str, str, bool]] = []
+    mtp_layers_written = 0
     for name in sorted(ss.tensors):
         m = re.match(r"^blk\.(\d+)\.(.+)$", name)
         if not m:
             continue
         layer_idx = int(m.group(1))
-        if layer_idx >= num_layers:
-            continue
         suffix = m.group(2)
-        layer_tensors.append((layer_idx, suffix, name))
-    layer_tensors.sort(key=lambda item: (item[0], item[1]))
+        if layer_idx < num_layers:
+            layer_tensors.append((layer_idx, suffix, name, False))
+        elif target_arch == "qwen35" and nextn > 0 and layer_idx < num_layers + nextn:
+            layer_tensors.append((layer_idx - num_layers, suffix, name, True))
+            mtp_layers_written = max(mtp_layers_written, (layer_idx - num_layers) + 1)
+    layer_tensors.sort(key=lambda item: (item[3], item[0], item[1]))
 
     total_steps = len(layer_tensors) + 3  # embed + output_norm + lm_head
     done_steps = 0
@@ -757,11 +760,11 @@ def _convert_generic_gguf(
         writer.add("model.norm.weight", out_norm.astype(np.float32))
         done_steps += 1
 
-        # 3. Per-layer tensors
-        for layer_idx, suffix, gguf_name in layer_tensors:
+        # 3. Per-layer tensors (trunk + optional MTP draft blocks)
+        for layer_idx, suffix, gguf_name, is_mtp in layer_tensors:
             check_cancel()
             arr = _read_f32_tensor(ss, gguf_name)
-            out_key = f"model.layers.{layer_idx}.{suffix}"
+            out_key = f"model.mtp.{layer_idx}.{suffix}" if is_mtp else f"model.layers.{layer_idx}.{suffix}"
             # Pack 2D linear projections into Q8NX (except tiny 1D/conv/gate vectors like ssm_conv1d, ssm_alpha/beta)
             is_small_proj = suffix in ("ssm_conv1d.weight", "ssm_alpha.weight", "ssm_beta.weight")
             if arr.ndim == 2 and suffix.endswith(".weight") and not is_small_proj and arr.shape[0] >= 32 and arr.shape[1] >= 64:
@@ -849,6 +852,8 @@ def _convert_generic_gguf(
         config["post_norm_eps"] = 1e-8
     elif src_arch in ("gemma", "gemma2", "gemma3"):
         config["embedding_scale"] = float(math.sqrt(hidden_size))
+    if mtp_layers_written > 0:
+        config["mtp_num_hidden_layers"] = int(mtp_layers_written)
     (output_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
 
     manifest = {

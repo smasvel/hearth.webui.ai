@@ -12,10 +12,12 @@ and live `prompt_progress` streaming into Hearth Live Logs.
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass, field
 import json
 import mmap
 import os
 from pathlib import Path
+import queue
 import struct
 import threading
 import time
@@ -397,7 +399,13 @@ class GenericNpuEngine:
             else self.model_dir / "qwen4_tokenizer.json"
         )
         self._lock = threading.Lock()
+        self._step_lock = threading.Lock()
         self._cancel_event = threading.Event()
+        self._max_parallel = max(1, min(8, int(os.environ.get("HEARTH_NPU_PARALLEL", "2") or "2")))
+        self._mtp_enabled = os.environ.get("HEARTH_NPU_MTP", "1").strip() != "0"
+        self._parallel_cond = threading.Condition()
+        self._parallel_slots: list[dict[str, Any]] = []
+        self._parallel_worker: threading.Thread | None = None
         self._config: dict[str, Any] = {}
         self._tokenizer: Qwen4Tokenizer | None = None
         self._sf: Any = None
@@ -841,14 +849,17 @@ class GenericNpuEngine:
                     ssm[l] = np.zeros((n_vh, k_dim, v_dim), dtype=np.float32)
         return {"kv": kv, "conv": conv, "ssm": ssm}
 
-    def _forward_tokens_batch(
-        self,
-        token_ids: list[int],
-        start_pos: int,
-        state: dict[str, Any],
-        *,
-        compute_logits: bool,
-    ) -> tuple[np.ndarray | None, dict[str, float]]:
+    @property
+    def _has_mtp(self) -> bool:
+        return (
+            self._mtp_enabled
+            and int(self._config.get("mtp_num_hidden_layers", 0) or 0) > 0
+            and "model.mtp.0.nextn.eh_proj.weight" in self._available_keys
+            and "model.mtp.0.nextn.enorm.weight" in self._available_keys
+            and "model.mtp.0.nextn.hnorm.weight" in self._available_keys
+        )
+
+    def _embed_tokens(self, token_ids: list[int]) -> np.ndarray:
         assert self._sf is not None
         cfg = self._config
         emb_tbl = self._sf.get_tensor("model.embed_tokens.weight")
@@ -863,14 +874,95 @@ class GenericNpuEngine:
         source_arch = str(cfg.get("source_architecture") or "").strip().lower()
         eps = float(cfg.get("rms_norm_eps", 1e-6))
         if bool(cfg.get("embed_rms_norm", source_arch == "muse-glimmer")):
-            # Muse-Glimmer applies unweighted unit RMSNorm to token embeddings (NO sqrt(d) scale).
             x = _rms_norm(x, None, eps)
         else:
-            # Gemma-family models scale embeddings by sqrt(hidden_size) at the input.
             emb_scale = float(cfg.get("embedding_scale", 1.0) or 1.0)
             if emb_scale != 1.0:
                 x = x * np.float32(emb_scale)
+        return x
 
+    def _apply_lm_head(self, x_rows: np.ndarray, stats_acc: dict[str, float]) -> np.ndarray:
+        cfg = self._config
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        x_norm = _rms_norm(x_rows, self._get_f32("model.norm.weight"), eps)
+        logits = self._linear_batch(x_norm, "lm_head.weight", stats_acc)
+        logit_scale = float(cfg.get("logit_scale", 1.0) or 1.0)
+        if logit_scale != 1.0:
+            logits = logits * np.float32(logit_scale)
+        softcap = float(cfg.get("final_logit_softcapping", 0.0) or 0.0)
+        if softcap > 0:
+            logits = np.float32(softcap) * np.tanh(logits / np.float32(softcap))
+        return logits
+
+    def _mtp_draft_token(
+        self,
+        prev_hidden: np.ndarray,
+        next_token_id: int,
+        pos: int,
+        mtp_kv: dict[str, Any],
+        stats_acc: dict[str, float],
+    ) -> int:
+        """Predict 1 speculative lookahead token via the Qwen3.5 MTP (NextN) decoder block."""
+        cfg = self._config
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        p = "model.mtp.0"
+        e = self._embed_tokens([next_token_id])  # (1, hidden)
+        e_norm = _rms_norm(e, self._get_f32(f"{p}.nextn.enorm.weight"), eps)
+        h_norm = _rms_norm(prev_hidden, self._get_f32(f"{p}.nextn.hnorm.weight"), eps)
+        eh = np.concatenate([e_norm, h_norm], axis=-1)
+        x = self._linear_batch(eh, f"{p}.nextn.eh_proj.weight", stats_acc)
+
+        # Single full-attention Qwen3.5 MTP decoder block
+        xn = _rms_norm(x, self._get_f32(f"{p}.attn_norm.weight"), eps)
+        n_heads = int(cfg["num_attention_heads"])
+        n_kv = int(cfg["num_key_value_heads"])
+        head_dim = int(cfg["head_dim"])
+        rope_dim = int(cfg.get("rope_dim", 64))
+        rope_theta = float(cfg.get("rope_theta", 10000000.0))
+
+        q_proj = self._linear_batch(xn, f"{p}.attn_q.weight", stats_acc)
+        k_proj = self._linear_batch(xn, f"{p}.attn_k.weight", stats_acc)
+        v_proj = self._linear_batch(xn, f"{p}.attn_v.weight", stats_acc)
+        if q_proj.shape[1] == (2 * n_heads * head_dim):
+            qg = q_proj.reshape(1, n_heads, 2, head_dim)
+            q, q_gate = qg[:, :, 0, :], qg[:, :, 1, :]
+        else:
+            q, q_gate = q_proj.reshape(1, n_heads, head_dim), None
+        k = k_proj.reshape(1, n_kv, head_dim)
+        v = v_proj.reshape(1, n_kv, head_dim)
+        if f"{p}.attn_q_norm.weight" in self._available_keys:
+            q = _rms_norm(q, self._get_f32(f"{p}.attn_q_norm.weight"), eps)
+        if f"{p}.attn_k_norm.weight" in self._available_keys:
+            k = _rms_norm(k, self._get_f32(f"{p}.attn_k_norm.weight"), eps)
+        q = _apply_rope_batch(q, pos, rope_dim, rope_theta, rope_type=_infer_rope_type(cfg))
+        k = _apply_rope_batch(k, pos, rope_dim, rope_theta, rope_type=_infer_rope_type(cfg))
+        attn_flat = _gqa_attention_batch(q, k, v, mtp_kv, q_gate=q_gate)
+        x = x + self._linear_batch(attn_flat, f"{p}.attn_output.weight", stats_acc)
+
+        norm_key = f"{p}.post_attention_norm.weight" if f"{p}.post_attention_norm.weight" in self._available_keys else f"{p}.ffn_norm.weight"
+        xf = _rms_norm(x, self._get_f32(norm_key), eps)
+        gate = self._linear_batch(xf, f"{p}.ffn_gate.weight", stats_acc)
+        up = self._linear_batch(xf, f"{p}.ffn_up.weight", stats_acc)
+        x = x + self._linear_batch(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
+
+        head_norm_key = f"{p}.nextn.shared_head_norm.weight" if f"{p}.nextn.shared_head_norm.weight" in self._available_keys else "model.norm.weight"
+        head_w_key = f"{p}.nextn.shared_head_head.weight" if f"{p}.nextn.shared_head_head.weight" in self._available_keys else "lm_head.weight"
+        x_head = _rms_norm(x, self._get_f32(head_norm_key), eps)
+        draft_logits = self._linear_batch(x_head, head_w_key, stats_acc)[0]
+        return int(np.argmax(draft_logits))
+
+    def _forward_tokens_batch(
+        self,
+        token_ids: list[int],
+        start_pos: int,
+        state: dict[str, Any],
+        *,
+        compute_logits: bool,
+        return_all_logits: bool = False,
+        return_hidden: bool = False,
+    ) -> tuple[Any, dict[str, float]]:
+        cfg = self._config
+        x = self._embed_tokens(token_ids)
         stats_acc = {"npu_kernel_us": 0.0, "npu_total_us": 0.0, "npu_dispatches": 0.0}
         n_layers = int(cfg["num_hidden_layers"])
         is_qwen35 = cfg.get("model_type") == "qwen35"
@@ -881,17 +973,242 @@ class GenericNpuEngine:
                 x = self._step_dense_layer_batch(l, x, start_pos, state, stats_acc)
         logits = None
         if compute_logits:
-            eps = float(cfg.get("rms_norm_eps", 1e-6))
-            x_last = _rms_norm(x[-1:, :], self._get_f32("model.norm.weight"), eps)
-            logits = self._linear_batch(x_last, "lm_head.weight", stats_acc)[0]
-            # Gemma-family output head: explicit logit scale, then tanh softcapping.
-            logit_scale = float(cfg.get("logit_scale", 1.0) or 1.0)
-            if logit_scale != 1.0:
-                logits = logits * np.float32(logit_scale)
-            softcap = float(cfg.get("final_logit_softcapping", 0.0) or 0.0)
-            if softcap > 0:
-                logits = np.float32(softcap) * np.tanh(logits / np.float32(softcap))
+            if return_all_logits:
+                logits = self._apply_lm_head(x, stats_acc)  # (M, vocab)
+            else:
+                logits = self._apply_lm_head(x[-1:, :], stats_acc)[0]  # (vocab,)
+        if return_hidden:
+            return (logits, x[-1:, :].copy()), stats_acc
         return logits, stats_acc
+
+    def _forward_parallel_slots(
+        self,
+        token_ids: list[int],
+        positions: list[int],
+        states: list[dict[str, Any]],
+    ) -> tuple[np.ndarray, dict[str, float]]:
+        """True weight-sharing batched decode across `B` concurrent requests!
+
+        All linear projections (`Q/K/V/O`, `FFN`, `lm_head`) execute as a single `(B, hidden)`
+        batched GEMM reading model weights ONCE for all `B` active requests, while each slot
+        updates its own KV cache / DeltaNet state at its own sequence position.
+        """
+        cfg = self._config
+        b = len(token_ids)
+        x = self._embed_tokens(token_ids)  # (B, hidden)
+        stats_acc = {"npu_kernel_us": 0.0, "npu_total_us": 0.0, "npu_dispatches": 0.0}
+        n_layers = int(cfg["num_hidden_layers"])
+        is_qwen35 = cfg.get("model_type") == "qwen35"
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        source_arch = str(cfg.get("source_architecture") or "").strip().lower()
+        rope_type = _infer_rope_type(cfg)
+
+        for l in range(n_layers):
+            p = f"model.layers.{l}"
+            xn = _rms_norm(x, self._get_f32(f"{p}.attn_norm.weight"), eps)
+            if is_qwen35:
+                interval = int(cfg.get("full_attention_interval", 4))
+                is_full_attn = ((l + 1) % interval) == 0
+                if not is_full_attn:
+                    qkv_all = self._linear_batch(xn, f"{p}.attn_qkv.weight", stats_acc)
+                    z_all = self._linear_batch(xn, f"{p}.attn_gate.weight", stats_acc)
+                    alpha_all = self._linear_batch(xn, f"{p}.ssm_alpha.weight", stats_acc)
+                    beta_all = self._linear_batch(xn, f"{p}.ssm_beta.weight", stats_acc)
+                    conv_w = self._get_f32(f"{p}.ssm_conv1d.weight")
+                    conv_k = int(cfg.get("linear_conv_kernel_dim", 4))
+                    if conv_w.shape[0] != conv_k and conv_w.shape[1] == conv_k:
+                        conv_w = conv_w.T
+                    n_kh = int(cfg.get("linear_num_key_heads", 16))
+                    k_dim = int(cfg.get("linear_key_head_dim", 128))
+                    n_vh = int(cfg.get("linear_num_value_heads", 16))
+                    v_dim = int(cfg.get("linear_value_head_dim", 128))
+                    qk_size = n_kh * k_dim
+                    ssm_a = self._get_f32(f"{p}.ssm_a")
+                    dt_bias = self._get_f32(f"{p}.ssm_dt.bias")
+                    ssm_norm_w = self._get_f32(f"{p}.ssm_norm.weight")
+                    y_gated_all = np.empty((b, n_vh * v_dim), dtype=np.float32)
+                    lib = self.npu._lib
+                    for i in range(b):
+                        buf = states[i]["conv"][l]
+                        qkv_i = qkv_all[i : i + 1]
+                        padded = np.concatenate([buf[1:], qkv_i], axis=0)
+                        conv_acc = np.zeros_like(qkv_i)
+                        for k_idx in range(conv_k):
+                            conv_acc += padded[k_idx : k_idx + 1] * conv_w[k_idx]
+                        buf[:-1] = buf[1:]
+                        buf[-1:] = qkv_i
+                        qkv_conv = _silu(conv_acc)
+                        q = _l2_norm_rows(qkv_conv[:, 0:qk_size].reshape(1, n_kh, k_dim)) * np.float32(1.0 / np.sqrt(float(k_dim)))
+                        k = _l2_norm_rows(qkv_conv[:, qk_size : 2 * qk_size].reshape(1, n_kh, k_dim))
+                        v = np.ascontiguousarray(qkv_conv[:, 2 * qk_size : 2 * qk_size + n_vh * v_dim].reshape(1, n_vh, v_dim), dtype=np.float32)
+                        if n_vh > n_kh and (n_vh % n_kh) == 0:
+                            rep = n_vh // n_kh
+                            q = np.tile(q, (1, rep, 1))
+                            k = np.tile(k, (1, rep, 1))
+                        q = np.ascontiguousarray(q, dtype=np.float32)
+                        k = np.ascontiguousarray(k, dtype=np.float32)
+                        decay = np.ascontiguousarray(np.exp(np.clip(ssm_a[None, :] * _softplus(alpha_all[i : i + 1] + dt_bias[None, :]), -50.0, 0.0)), dtype=np.float32)
+                        beta = np.ascontiguousarray(_sigmoid(beta_all[i : i + 1]), dtype=np.float32)
+                        S = states[i]["ssm"][l]
+                        y_h = np.empty((1, n_vh, v_dim), dtype=np.float32)
+                        if lib is not None and hasattr(lib, "hearth_deltanet_batch_f32"):
+                            rc = lib.hearth_deltanet_batch_f32(
+                                S.ctypes.data, q.ctypes.data, k.ctypes.data, v.ctypes.data,
+                                decay.ctypes.data, beta.ctypes.data, y_h.ctypes.data,
+                                1, int(n_vh), int(k_dim), int(v_dim),
+                            )
+                            if rc != 0:
+                                raise RuntimeError(f"hearth_deltanet_batch_f32 failed rc={rc}")
+                        else:
+                            S *= decay[0][:, None, None]
+                            v_pred = np.einsum("hkv,hk->hv", S, k[0])
+                            delta = (v[0] - v_pred) * beta[0][:, None]
+                            S += k[0][:, :, None] * delta[:, None, :]
+                            y_h[0] = np.einsum("hkv,hk->hv", S, q[0])
+                        y_h = _rms_norm(y_h, ssm_norm_w, eps)
+                        y_gated_all[i] = (y_h * _silu(z_all[i : i + 1].reshape(1, n_vh, v_dim))).reshape(-1)
+                    attn_out = self._linear_batch(y_gated_all, f"{p}.ssm_out.weight", stats_acc)
+                else:
+                    n_heads = int(cfg["num_attention_heads"])
+                    n_kv = int(cfg["num_key_value_heads"])
+                    head_dim = int(cfg["head_dim"])
+                    rope_dim = int(cfg.get("rope_dim", 64))
+                    rope_theta = float(cfg.get("rope_theta", 10000000.0))
+                    q_proj = self._linear_batch(xn, f"{p}.attn_q.weight", stats_acc)
+                    k_proj = self._linear_batch(xn, f"{p}.attn_k.weight", stats_acc)
+                    v_proj = self._linear_batch(xn, f"{p}.attn_v.weight", stats_acc)
+                    has_q_gate = q_proj.shape[1] == (2 * n_heads * head_dim)
+                    if has_q_gate:
+                        qg = q_proj.reshape(b, n_heads, 2, head_dim)
+                        q_all, qg_all = qg[:, :, 0, :], qg[:, :, 1, :]
+                    else:
+                        q_all, qg_all = q_proj.reshape(b, n_heads, head_dim), None
+                    k_all = k_proj.reshape(b, n_kv, head_dim)
+                    v_all = v_proj.reshape(b, n_kv, head_dim)
+                    if f"{p}.attn_q_norm.weight" in self._available_keys:
+                        q_all = _rms_norm(q_all, self._get_f32(f"{p}.attn_q_norm.weight"), eps)
+                    if f"{p}.attn_k_norm.weight" in self._available_keys:
+                        k_all = _rms_norm(k_all, self._get_f32(f"{p}.attn_k_norm.weight"), eps)
+                    attn_flat_all = np.empty((b, n_heads * head_dim), dtype=np.float32)
+                    for i in range(b):
+                        qi = _apply_rope_batch(q_all[i : i + 1], positions[i], rope_dim, rope_theta, rope_type=rope_type)
+                        ki = _apply_rope_batch(k_all[i : i + 1], positions[i], rope_dim, rope_theta, rope_type=rope_type)
+                        qgi = qg_all[i : i + 1] if qg_all is not None else None
+                        attn_flat_all[i] = _gqa_attention_batch(qi, ki, v_all[i : i + 1], states[i]["kv"][l], q_gate=qgi)[0]
+                    attn_out = self._linear_batch(attn_flat_all, f"{p}.attn_output.weight", stats_acc)
+                x = x + attn_out
+                norm_key = f"{p}.post_attention_norm.weight" if f"{p}.post_attention_norm.weight" in self._available_keys else f"{p}.ffn_norm.weight"
+                xf = _rms_norm(x, self._get_f32(norm_key), eps)
+                gate = self._linear_batch(xf, f"{p}.ffn_gate.weight", stats_acc)
+                up = self._linear_batch(xf, f"{p}.ffn_up.weight", stats_acc)
+                x = x + self._linear_batch(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
+            else:
+                n_heads = int(cfg["num_attention_heads"])
+                n_kv = int(cfg["num_key_value_heads"])
+                head_dim = int(cfg["head_dim"])
+                rope_dim = int(cfg.get("rope_dim", head_dim))
+                rope_theta = float(cfg.get("rope_theta", 10000.0))
+                q_all = self._linear_batch(xn, f"{p}.attn_q.weight", stats_acc)
+                k_all = self._linear_batch(xn, f"{p}.attn_k.weight", stats_acc)
+                v_all = self._linear_batch(xn, f"{p}.attn_v.weight", stats_acc)
+                if f"{p}.attn_q.bias" in self._available_keys:
+                    q_all = q_all + self._get_f32(f"{p}.attn_q.bias")[None, :]
+                if f"{p}.attn_k.bias" in self._available_keys:
+                    k_all = k_all + self._get_f32(f"{p}.attn_k.bias")[None, :]
+                if f"{p}.attn_v.bias" in self._available_keys:
+                    v_all = v_all + self._get_f32(f"{p}.attn_v.bias")[None, :]
+                q_all = q_all.reshape(b, n_heads, head_dim)
+                k_all = k_all.reshape(b, n_kv, head_dim)
+                v_all = v_all.reshape(b, n_kv, head_dim)
+                if f"{p}.attn_q_norm.weight" in self._available_keys:
+                    q_all = _rms_norm(q_all, self._get_f32(f"{p}.attn_q_norm.weight"), eps)
+                if f"{p}.attn_k_norm.weight" in self._available_keys:
+                    k_all = _rms_norm(k_all, self._get_f32(f"{p}.attn_k_norm.weight"), eps)
+                sw = int(cfg.get("sliding_window", 0) or 0)
+                pattern = int(cfg.get("sliding_window_pattern", 0) or 0)
+                is_global_layer = sw > 0 and pattern > 0 and ((l + 1) % pattern) == 0
+                window = sw if (sw > 0 and pattern > 0 and not is_global_layer) else None
+                nope_global = bool(cfg.get("nope_global_layers", source_arch == "muse-glimmer"))
+                qg_all = None
+                if f"{p}.attn_gate.weight" in self._available_keys:
+                    qg_all = self._linear_batch(xn, f"{p}.attn_gate.weight", stats_acc).reshape(b, n_heads, head_dim)
+                attn_flat_all = np.empty((b, n_heads * head_dim), dtype=np.float32)
+                for i in range(b):
+                    qi = q_all[i : i + 1]
+                    ki = k_all[i : i + 1]
+                    if not (nope_global and is_global_layer):
+                        qi = _apply_rope_batch(qi, positions[i], rope_dim, rope_theta, rope_type=rope_type)
+                        ki = _apply_rope_batch(ki, positions[i], rope_dim, rope_theta, rope_type=rope_type)
+                    qgi = qg_all[i : i + 1] if qg_all is not None else None
+                    attn_flat_all[i] = _gqa_attention_batch(qi, ki, v_all[i : i + 1], states[i]["kv"][l], q_gate=qgi, window=window)[0]
+                attn_out = self._linear_batch(attn_flat_all, f"{p}.attn_output.weight", stats_acc)
+                post_eps = float(cfg.get("post_norm_eps") or (1e-8 if source_arch == "muse-glimmer" else eps))
+                if f"{p}.post_attention_norm.weight" in self._available_keys:
+                    attn_out = _rms_norm(attn_out, self._get_f32(f"{p}.post_attention_norm.weight"), post_eps)
+                x = x + attn_out
+                norm_key = f"{p}.ffn_norm.weight" if f"{p}.ffn_norm.weight" in self._available_keys else f"{p}.post_attention_norm.weight"
+                xf = _rms_norm(x, self._get_f32(norm_key), eps)
+                gate = self._linear_batch(xf, f"{p}.ffn_gate.weight", stats_acc)
+                up = self._linear_batch(xf, f"{p}.ffn_up.weight", stats_acc)
+                down = self._linear_batch(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
+                if f"{p}.post_ffw_norm.weight" in self._available_keys:
+                    down = _rms_norm(down, self._get_f32(f"{p}.post_ffw_norm.weight"), post_eps)
+                x = x + down
+
+        logits_all = self._apply_lm_head(x, stats_acc)  # (B, vocab)
+        return logits_all, stats_acc
+
+    def _ensure_parallel_worker(self) -> None:
+        with self._parallel_cond:
+            if self._parallel_worker is None or not self._parallel_worker.is_alive():
+                t = threading.Thread(target=self._parallel_decode_loop, name="hearth-npu-parallel-decode", daemon=True)
+                t.start()
+                self._parallel_worker = t
+
+    def _parallel_decode_loop(self) -> None:
+        """Background lockstep scheduler for batched multi-slot parallel decode."""
+        while True:
+            with self._parallel_cond:
+                while not self._parallel_slots:
+                    self._parallel_cond.wait(timeout=5.0)
+                    if not self._parallel_slots and not self.is_loaded:
+                        return
+                # Brief 2 ms coalescing window so sibling decode threads join the same
+                # weight-sharing batched forward pass instead of running 1-by-1.
+                if len(self._parallel_slots) < self._max_parallel:
+                    self._parallel_cond.wait(timeout=0.002)
+                batch = list(self._parallel_slots[: self._max_parallel])
+
+            # Execute one lockstep batched decode step for all active slots
+            try:
+                with self._step_lock:
+                    if not self.is_loaded:
+                        for slot in batch:
+                            slot["q"].put(("error", RuntimeError("Model unloaded during parallel decode.")))
+                        with self._parallel_cond:
+                            for slot in batch:
+                                if slot in self._parallel_slots:
+                                    self._parallel_slots.remove(slot)
+                        continue
+                    tids = [int(s["next_id"]) for s in batch]
+                    positions = [int(s["pos"]) for s in batch]
+                    states = [s["state"] for s in batch]
+                    if len(batch) == 1:
+                        logits_1, st = self._forward_tokens_batch(tids, positions[0], states[0], compute_logits=True)
+                        logits_rows = [logits_1]
+                    else:
+                        logits_mat, st = self._forward_parallel_slots(tids, positions, states)
+                        logits_rows = [logits_mat[i] for i in range(len(batch))]
+                for i, slot in enumerate(batch):
+                    slot["q"].put(("logits", logits_rows[i], st, len(batch)))
+            except Exception as exc:
+                for slot in batch:
+                    slot["q"].put(("error", exc))
+            finally:
+                with self._parallel_cond:
+                    for slot in batch:
+                        if slot in self._parallel_slots:
+                            self._parallel_slots.remove(slot)
 
     def _choose_ram_prefix_slot(
         self,
@@ -982,6 +1299,9 @@ class GenericNpuEngine:
                 except Exception:
                     pass
                 self._loaded_context_length = self.recommended_context_length
+        # Release `self._lock` after init so concurrent requests can interleave prefill
+        # chunks and coalesce into batched parallel decode (`self._max_parallel > 1`).
+        if True:
 
             assert self._tokenizer is not None
             tok = self._tokenizer
@@ -1128,9 +1448,10 @@ class GenericNpuEngine:
                         next_pos = tools_end
                     elif 256 <= sys_end < target_pre and cur_pos < sys_end < next_pos:
                         next_pos = sys_end
-                    _, st = self._forward_tokens_batch(
-                        prompt_ids[cur_pos:next_pos], cur_pos, state, compute_logits=False
-                    )
+                    with self._step_lock:
+                        _, st = self._forward_tokens_batch(
+                            prompt_ids[cur_pos:next_pos], cur_pos, state, compute_logits=False
+                        )
                     prefill_npu_ms += st["npu_kernel_us"] / 1000.0
                     cur_pos = next_pos
                     if total_prompt >= 64:
@@ -1173,9 +1494,16 @@ class GenericNpuEngine:
                         supersede_disk_key=active_session_disk_key,
                     )
                     if not self._cancel_event.is_set():
-                        logits, st = self._forward_tokens_batch(
-                            [prompt_ids[-1]], target_pre, state, compute_logits=True
-                        )
+                        with self._step_lock:
+                            if self._has_mtp:
+                                (logits, last_hidden), st = self._forward_tokens_batch(
+                                    [prompt_ids[-1]], target_pre, state, compute_logits=True, return_hidden=True
+                                )
+                            else:
+                                logits, st = self._forward_tokens_batch(
+                                    [prompt_ids[-1]], target_pre, state, compute_logits=True
+                                )
+                                last_hidden = None
                         prefill_npu_ms += st["npu_kernel_us"] / 1000.0
                         if total_prompt >= 64:
                             yield {
@@ -1187,7 +1515,14 @@ class GenericNpuEngine:
                     else:
                         cancelled = True
             else:
-                logits, st = self._forward_tokens_batch(prompt_ids, 0, state, compute_logits=True)
+                with self._step_lock:
+                    if self._has_mtp:
+                        (logits, last_hidden), st = self._forward_tokens_batch(
+                            prompt_ids, 0, state, compute_logits=True, return_hidden=True
+                        )
+                    else:
+                        logits, st = self._forward_tokens_batch(prompt_ids, 0, state, compute_logits=True)
+                        last_hidden = None
                 prefill_npu_ms += st["npu_kernel_us"] / 1000.0
 
             prefill_ms = (time.perf_counter() - t_prefill0) * 1000.0
@@ -1245,8 +1580,33 @@ class GenericNpuEngine:
                 out = out.replace("<|start|>", "")
                 return out
 
+            parallel_max_batch = 1
+            mtp_drafted = 0
+            mtp_accepted = 0
+            mtp_kv: dict[str, Any] = {"k": None, "v": None, "len": 0}
+            use_parallel = self._max_parallel > 1
+            if use_parallel:
+                self._ensure_parallel_worker()
+            slot_q: queue.Queue = queue.Queue(maxsize=1)
+
+            def _emit_token(tid: int, step_idx: int) -> dict[str, Any] | None:
+                nonlocal prev_text
+                generated_ids.append(tid)
+                full_text = tok.decode(
+                    generated_ids,
+                    skip_special=True,
+                    keep_special=keep_special_tokens,
+                )
+                if is_muse_protocol:
+                    full_text = _normalize_muse_stream(full_text)
+                delta = full_text[len(prev_text):] if len(full_text) >= len(prev_text) else ""
+                if len(full_text) >= len(prev_text):
+                    prev_text = full_text
+                return {"type": "token", "step": step_idx, "token_id": tid, "text": delta} if delta else None
+
             if not cancelled:
-                for step in range(effective_max_tokens):
+                step = 0
+                while step < effective_max_tokens:
                     if self._cancel_event.is_set():
                         finish_reason = "cancelled"
                         break
@@ -1265,27 +1625,82 @@ class GenericNpuEngine:
                     if next_id in tok.stop_token_ids:
                         finish_reason = "stop"
                         break
-                    generated_ids.append(next_id)
-                    full_text = tok.decode(
-                        generated_ids,
-                        skip_special=True,
-                        keep_special=keep_special_tokens,
-                    )
-                    if is_muse_protocol:
-                        full_text = _normalize_muse_stream(full_text)
-                    delta = full_text[len(prev_text):] if len(full_text) >= len(prev_text) else ""
-                    if len(full_text) >= len(prev_text):
-                        prev_text = full_text
-                    if delta:
-                        yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
+                    ev = _emit_token(next_id, step)
+                    if ev is not None:
+                        yield ev
+                    step += 1
                     if self._cancel_event.is_set():
                         finish_reason = "cancelled"
                         break
-                    if step + 1 >= effective_max_tokens:
+                    if step >= effective_max_tokens:
                         break
-                    logits, st = self._forward_tokens_batch([next_id], pos, state, compute_logits=True)
-                    decode_npu_ms += st["npu_kernel_us"] / 1000.0
-                    pos += 1
+
+                    # Path A: MTP speculative draft + batched M=2 trunk verification (greedy, single-slot)
+                    if (
+                        self._has_mtp
+                        and last_hidden is not None
+                        and temperature <= 1e-5
+                        and (step + 1) < effective_max_tokens
+                        and not self._parallel_slots
+                    ):
+                        with self._step_lock:
+                            draft_stats = {"npu_kernel_us": 0.0, "npu_total_us": 0.0, "npu_dispatches": 0.0}
+                            draft_id = self._mtp_draft_token(last_hidden, next_id, pos, mtp_kv, draft_stats)
+                            mtp_drafted += 1
+                            snap = _clone_state(state)
+                            (logits_pair, h_pair_last), st = self._forward_tokens_batch(
+                                [next_id, draft_id], pos, state,
+                                compute_logits=True, return_all_logits=True, return_hidden=True,
+                            )
+                            decode_npu_ms += (st["npu_kernel_us"] + draft_stats["npu_kernel_us"]) / 1000.0
+                            verify_id = sample_next_token(
+                                logits_pair[0],
+                                temperature=temperature,
+                                top_k=top_k,
+                                top_p=top_p,
+                                repetition_penalty=repetition_penalty,
+                                frequency_penalty=frequency_penalty,
+                                presence_penalty=presence_penalty,
+                                recent_tokens=generated_ids,
+                                rng=rng,
+                            )
+                            if verify_id == draft_id and draft_id not in tok.stop_token_ids:
+                                mtp_accepted += 1
+                                ev2 = _emit_token(draft_id, step)
+                                if ev2 is not None:
+                                    yield ev2
+                                step += 1
+                                pos += 2
+                                logits = logits_pair[1]
+                                last_hidden = h_pair_last
+                                continue
+                            # Mismatch (or draft was stop): restore snapshot and commit only next_id
+                            state = snap
+                            (logits, last_hidden), st2 = self._forward_tokens_batch(
+                                [next_id], pos, state, compute_logits=True, return_hidden=True
+                            )
+                            decode_npu_ms += st2["npu_kernel_us"] / 1000.0
+                            pos += 1
+                            continue
+
+                    # Path B: Multi-slot batched parallel decode (coalesces concurrent requests into 1 weight pass)
+                    if use_parallel:
+                        slot_entry = {"next_id": next_id, "pos": pos, "state": state, "q": slot_q}
+                        with self._parallel_cond:
+                            self._parallel_slots.append(slot_entry)
+                            self._parallel_cond.notify()
+                        res = slot_q.get()
+                        if res[0] == "error":
+                            raise res[1]
+                        _, logits, st, bsz = res
+                        parallel_max_batch = max(parallel_max_batch, int(bsz))
+                        decode_npu_ms += st["npu_kernel_us"] / 1000.0
+                        pos += 1
+                    else:
+                        with self._step_lock:
+                            logits, st = self._forward_tokens_batch([next_id], pos, state, compute_logits=True)
+                        decode_npu_ms += st["npu_kernel_us"] / 1000.0
+                        pos += 1
 
             decode_ms = (time.perf_counter() - t_decode0) * 1000.0
             gen_count = len(generated_ids)
@@ -1311,5 +1726,8 @@ class GenericNpuEngine:
                     "decode_ms": round(decode_ms, 2),
                     "decode_tok_per_s": round(gen_count / max(decode_ms / 1000.0, 1e-6), 3),
                     "decode_npu_kernel_ms": round(decode_npu_ms, 2),
+                    "parallel_max_batch": parallel_max_batch,
+                    "mtp_drafted": mtp_drafted,
+                    "mtp_accepted": mtp_accepted,
                 },
             }
