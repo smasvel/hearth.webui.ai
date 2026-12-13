@@ -343,6 +343,11 @@ class Qwen4Tokenizer:
         env = SandboxedEnvironment(undefined=jinja2.ChainableUndefined)
         env.globals["raise_exception"] = _raise
         env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
+        # HF chat templates (e.g. Inkling-2) pass `sort_keys=` / `ensure_ascii=` to `| tojson`,
+        # which Jinja2's built-in `do_tojson` does not accept.
+        env.filters["tojson"] = lambda val, **kw: json.dumps(
+            val, ensure_ascii=kw.pop("ensure_ascii", False), **kw
+        )
         norm: list[dict[str, Any]] = []
         for msg in messages:
             m = dict(msg)

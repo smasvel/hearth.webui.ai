@@ -624,10 +624,17 @@ def chat_completions():
 @app.route("/<path:path>", methods=["GET", "POST"])
 def passthrough(path):
     """Everything else (/v1/models, /api/v0/*, /v1/embeddings, etc.) — unmodified proxy."""
-    upstream = requests.request(
-        request.method, f"{LMSTUDIO_BASE}/{path}", params=request.args,
-        data=request.get_data(), headers=_forward_headers(request.headers), timeout=30,
-    )
+    try:
+        upstream = requests.request(
+            request.method, f"{LMSTUDIO_BASE}/{path}", params=request.args,
+            data=request.get_data(), headers=_forward_headers(request.headers), timeout=30,
+        )
+    except requests.RequestException as exc:
+        return Response(
+            json.dumps({"error": {"message": f"LM Studio upstream unreachable: {exc}", "type": "server_error"}}),
+            status=502,
+            content_type="application/json",
+        )
     return Response(
         upstream.content, status=upstream.status_code,
         content_type=upstream.headers.get("content-type", "application/octet-stream"),

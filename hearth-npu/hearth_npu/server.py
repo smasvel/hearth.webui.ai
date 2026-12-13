@@ -593,6 +593,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                         status = "ok"
                 except Exception as exc:
                     status = "error"
+                    log.error("chat stream error id=%s model=%s: %s", req_id, model_id, exc)
                     err_chunk = {"error": {"message": str(exc), "type": "server_error"}}
                     yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
                 finally:
@@ -682,6 +683,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
             return jsonify({"error": {"message": str(exc), "type": "invalid_request_error"}}), 400
         except Exception as exc:
             status = "error"
+            log.error("chat error id=%s model=%s: %s", req_id, model_id, exc)
             return jsonify({"error": {"message": str(exc), "type": "server_error"}}), 503
         finally:
             gen.close()
