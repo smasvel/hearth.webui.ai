@@ -4063,6 +4063,69 @@ int hearth_q8nx_gemm_f32(const uint8_t *w_q8nx,
     }
 }
 
+int hearth_nvfp4_gemm_f32(const uint8_t *w_nvfp4,
+                          int out_dim,
+                          int in_dim,
+                          const float *x_flat,
+                          int M,
+                          float tensor_scale,
+                          float *y_flat) {
+    if (!w_nvfp4 || !x_flat || !y_flat || out_dim <= 0 || in_dim <= 0 || (in_dim % 64) != 0 || M <= 0) {
+        return -1;
+    }
+    static constexpr float kFp4[16] = {
+        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+        0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f
+    };
+    static const float *kUe4m3 = []() {
+        static float lut[256];
+        for (int x = 0; x < 256; ++x) {
+            if (x == 0 || x == 0x7F) {
+                lut[x] = 0.0f;
+            } else {
+                const int exp = (x >> 3) & 0xF;
+                const int man = x & 0x7;
+                const float raw = (exp == 0)
+                    ? std::ldexp(static_cast<float>(man), -9)
+                    : std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+                lut[x] = raw * 0.5f;
+            }
+        }
+        return lut;
+    }();
+    const int nb_row = in_dim / 64;
+    const size_t row_bytes = static_cast<size_t>(nb_row) * 36u;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12)
+#endif
+    for (int r = 0; r < out_dim; ++r) {
+        const uint8_t *row_ptr = w_nvfp4 + static_cast<size_t>(r) * row_bytes;
+        for (int m = 0; m < M; ++m) {
+            const float *xm = x_flat + static_cast<size_t>(m) * in_dim;
+            float acc = 0.0f;
+            for (int b = 0; b < nb_row; ++b) {
+                const uint8_t *blk = row_ptr + static_cast<size_t>(b) * 36u;
+                const uint8_t *qs = blk + 4;
+                const float *xb = xm + b * 64;
+                for (int s = 0; s < 4; ++s) {
+                    const float d = kUe4m3[blk[s]];
+                    if (d == 0.0f) continue;
+                    const uint8_t *qsub = qs + s * 8;
+                    const float *xs = xb + s * 16;
+                    float sub_acc = 0.0f;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t byte = qsub[j];
+                        sub_acc += kFp4[byte & 0x0F] * xs[j] + kFp4[byte >> 4] * xs[j + 8];
+                    }
+                    acc += sub_acc * d;
+                }
+            }
+            y_flat[static_cast<size_t>(m) * out_dim + r] = acc * tensor_scale;
+        }
+    }
+    return 0;
+}
+
 int hearth_q8nx_gemm_hetero_f32(hearth_npu_pool *pool,
                                 const uint8_t *w_q8nx,
                                 int rb,
@@ -4569,5 +4632,24 @@ int hearth_deltanet_batch_f32(float *S_flat,
         return -1;
     }
 }
-
+    static constexpr float kFp4[16] = {
+        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+        0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f
+    };
+    static const float *kUe4m3 = []() {
+        static float lut[256];
+        for (int x = 0; x < 256; ++x) {
+            if (x == 0 || x == 0x7F) {
+                lut[x] = 0.0f;
+            } else {
+                const int exp = (x >> 3) & 0xF;
+                const int man = x & 0x7;
+                const float raw = (exp == 0)
+                    ? std::ldexp(static_cast<float>(man), -9)
+                    : std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+                lut[x] = raw * 0.5f;
+            }
+        }
+        return lut;
+    }();
 }  // extern "C"

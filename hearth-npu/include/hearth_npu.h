@@ -282,6 +282,15 @@ int hearth_q8nx_gemm_f32(const uint8_t *w_q8nx,
                          float *y_flat,
                          int out_dim);
 
+// OpenMP-parallel fused NVFP4 (GGML type 40) GEMM: y[M, out_dim] = scale * x[M, in_dim] @ W_nvfp4^T
+int hearth_nvfp4_gemm_f32(const uint8_t *w_nvfp4,
+                          int out_dim,
+                          int in_dim,
+                          const float *x_flat,
+                          int M,
+                          float tensor_scale,
+                          float *y_flat);
+
 int hearth_q8nx_gemm_hetero_f32(hearth_npu_pool *pool,
                                 const uint8_t *w_q8nx,
                                 int rb,

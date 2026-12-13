@@ -46,7 +46,24 @@ _IQ4NL_KVALUES = np.array(
     [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
     dtype=np.float32,
 )
-_SUPPORTED_GGML_TYPES = frozenset({0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23, 30})
+_FP4_KVALUES = np.array(
+    [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
+    dtype=np.float32,
+)
+_UE4M3_LUT = np.array(
+    [
+        0.0
+        if (x == 0 or x == 0x7F)
+        else (
+            math.ldexp(float(x & 0x7), -9) * 0.5
+            if ((x >> 3) & 0xF) == 0
+            else math.ldexp(1.0 + float(x & 0x7) / 8.0, ((x >> 3) & 0xF) - 7) * 0.5
+        )
+        for x in range(256)
+    ],
+    dtype=np.float32,
+)
+_SUPPORTED_GGML_TYPES = frozenset({0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23, 30, 39, 40})
 
 
 class HearthNpuConversionError(RuntimeError):
@@ -272,6 +289,25 @@ def dequant_ggml_to_f32(raw: bytes, ggml_type: int, nelems: int) -> np.ndarray:
             dl = d * ls[:, None]
             out[:, ib, :16] = _IQ4NL_KVALUES[qs[:, ib, :] & 0x0F] * dl
             out[:, ib, 16:] = _IQ4NL_KVALUES[qs[:, ib, :] >> 4] * dl
+        return out.reshape(nelems)
+    if ggml_type == 39:  # MXFP4 (32 elems, 17 bytes: 1 E8M0 + 16 nibbles)
+        nb = nelems // 32
+        b = np.frombuffer(raw, dtype=np.uint8, count=nb * 17).reshape(nb, 17)
+        e = b[:, 0].astype(np.int32)
+        d = np.where(e >= 2, np.ldexp(np.float32(0.5), e - 127), np.float32(0.0)).astype(np.float32)[:, None]
+        qs = b[:, 1:17]
+        out = np.empty((nb, 32), dtype=np.float32)
+        out[:, :16] = _FP4_KVALUES[qs & 0x0F] * d
+        out[:, 16:] = _FP4_KVALUES[qs >> 4] * d
+        return out.reshape(nelems)
+    if ggml_type == 40:  # NVFP4 (64 elems, 36 bytes: 4 UE4M3 scales + 32 nibbles)
+        nb = nelems // 64
+        b = np.frombuffer(raw, dtype=np.uint8, count=nb * 36).reshape(nb, 36)
+        d = _UE4M3_LUT[b[:, 0:4]]  # (nb, 4)
+        qs = b[:, 4:36].reshape(nb, 4, 8)
+        out = np.empty((nb, 4, 16), dtype=np.float32)
+        out[:, :, :8] = _FP4_KVALUES[qs & 0x0F] * d[:, :, None]
+        out[:, :, 8:] = _FP4_KVALUES[qs >> 4] * d[:, :, None]
         return out.reshape(nelems)
     tname = q4conv.GGML_TYPE_INFO.get(ggml_type, (f"type_{ggml_type}",))[0]
     raise HearthNpuConversionError(f"Unsupported GGML quantization type: {tname} ({ggml_type})")
@@ -547,6 +583,11 @@ def _classify_gguf(ss: q4conv.GgufShardSet) -> tuple[str, bool, str]:
         return arch, False, f"Non-chat architecture ({arch})."
     if arch == "qwen4exp":
         return "qwen4exp", True, "Full Qwen4-35B-A3B XDNA2 M7 NPU pipeline (Q4_K MoE + Q8NX + PLE sidecar)."
+    if arch in ("inkling2", "inkling2_loop"):
+        has_exps = "blk.0.ffn_gate_up_exps.weight" in ss.tensors and "blk.0.ffn_down_exps.weight" in ss.tensors
+        if has_exps and "token_embd.weight" in ss.tensors and "output.weight" in ss.tensors:
+            return "inkling2_loop", True, "Inkling-2 looped MoE + Attention-Residuals + ShortConv; converts dense weights to Q8NX and streams NVFP4/Q5_K experts."
+        return arch, False, "Incomplete Inkling-2 tensor layout."
     if arch == "qwen35":
         has_qkv = "blk.0.attn_qkv.weight" in ss.tensors or "blk.0.attn_q.weight" in ss.tensors
         has_ffn = "blk.0.ffn_down.weight" in ss.tensors
@@ -911,6 +952,206 @@ def _convert_qwen4_via_script(
     return {"model": {"id": output_dir.name, "architecture": "qwen4exp", "size_gb": size_gb}}
 
 
+def _convert_inkling2_gguf(
+    ss: q4conv.GgufShardSet,
+    output_dir: Path,
+    *,
+    overwrite: bool = False,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Stream-convert an `inkling2` / `inkling2_loop` GGUF into Hearth-NPU Q4NX.
+
+    - 2D dense linear weights (`attn_q/k/v/gate/output/rel`, `output.weight`) are packed into Q8NX.
+    - 3D MoE expert weights (`ffn_gate_up_exps.weight`, `ffn_down_exps.weight`) are streamed
+      directly as raw GGML byte arrays (`U8`) with per-tensor `expert_ggml_types` metadata,
+      preserving native NVFP4/Q5_K compactness (~16.6 GB total) with zero requantization loss.
+    - Norms, ShortConv taps, Attention-Residual queries, loop controllers, and scales are F32.
+    """
+    t0 = time.perf_counter()
+    output_dir = Path(output_dir).expanduser().resolve()
+    q4nx_path = output_dir / "model.q4nx"
+    if q4nx_path.exists() and not overwrite:
+        raise HearthNpuConversionError(f"Output model already exists at {output_dir}. Enable Overwrite to replace it.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    def emit(phase: str, percent: float, detail: str, done: int = 0, total: int = 0) -> None:
+        if progress_cb:
+            progress_cb({
+                "phase": phase,
+                "percent": round(min(100.0, max(0.0, percent)), 1),
+                "detail": detail,
+                "done_tensors": done,
+                "total_tensors": total,
+            })
+
+    def check_cancel() -> None:
+        if cancel_event and cancel_event.is_set():
+            raise HearthNpuConversionError("Conversion cancelled by user.")
+
+    emit("tokenizer", 2.0, "Extracting Inkling-2 tokenizer from GGUF metadata…")
+    tok_data = extract_gguf_tokenizer(ss.shards[0])
+    (output_dir / "tokenizer.json").write_text(json.dumps(tok_data, ensure_ascii=False), encoding="utf-8")
+    check_cancel()
+
+    n_phys = int(ss.arch_field("block_count") or 0)
+    hidden_size = int(ss.arch_field("embedding_length") or 0)
+    max_ctx = int(ss.arch_field("context_length") or 1048576)
+    rms_eps = float(ss.arch_field("attention.layer_norm_rms_epsilon") or 1e-6)
+    head_counts = ss.arch_field("attention.head_count")
+    kv_counts = ss.arch_field("attention.head_count_kv")
+    head_dim = int(ss.arch_field("attention.key_length") or 128)
+    swa_pattern = ss.arch_field("attention.sliding_window_pattern")
+    if isinstance(head_counts, int):
+        head_counts = [head_counts] * n_phys
+    if isinstance(kv_counts, int):
+        kv_counts = [kv_counts] * n_phys
+    if not isinstance(swa_pattern, list):
+        swa_pattern = [True] * n_phys
+
+    all_names = sorted(ss.tensors.keys())
+    total_steps = len(all_names)
+    done_steps = 0
+    true_shapes: dict[str, list[int]] = {}
+    expert_ggml_types: dict[str, int] = {}
+
+    q8nx_2d_suffixes = {
+        "attn_q.weight", "attn_k.weight", "attn_v.weight",
+        "attn_gate.weight", "attn_output.weight", "attn_rel.weight",
+    }
+
+    writer = _NumpySafetensorsWriter(
+        q4nx_path,
+        metadata={
+            "format": "hearth_npu_q4nx",
+            "model_type": "inkling2_loop",
+            "source_architecture": str(ss.architecture or "inkling2_loop"),
+            "source_gguf": ss.shards[0].name,
+        },
+    )
+    try:
+        for gguf_name in all_names:
+            check_cancel()
+            entry = ss.tensors[gguf_name]
+            if gguf_name == "token_embd.weight":
+                emb_f32 = _read_f32_tensor(ss, gguf_name)
+                writer.add_bf16_from_f32("model.embed_tokens.weight", emb_f32)
+                true_shapes["model.embed_tokens.weight"] = [int(emb_f32.shape[0]), int(emb_f32.shape[1])]
+            elif gguf_name == "token_embd_norm.weight":
+                writer.add("model.embed_norm.weight", _read_f32_tensor(ss, gguf_name).astype(np.float32))
+            elif gguf_name == "output.weight":
+                lm_f32 = _read_f32_tensor(ss, gguf_name)
+                true_shapes["lm_head.weight"] = [int(lm_f32.shape[0]), int(lm_f32.shape[1])]
+                writer.add("lm_head.weight", pack_q8nx_np(lm_f32))
+            elif gguf_name == "output_norm.weight":
+                writer.add("model.norm.weight", _read_f32_tensor(ss, gguf_name).astype(np.float32))
+            elif gguf_name == "output_res_query.weight":
+                writer.add("model.output_res_query.weight", _read_f32_tensor(ss, gguf_name).astype(np.float32))
+            else:
+                m = re.match(r"^blk\.(\d+)\.(.+)$", gguf_name)
+                if not m:
+                    done_steps += 1
+                    continue
+                layer_idx, suffix = int(m.group(1)), m.group(2)
+                out_key = f"model.layers.{layer_idx}.{suffix}"
+                if len(entry.shape) == 3 and suffix.endswith("_exps.weight"):
+                    # Stream raw GGML expert bytes: GGUF shape is (in_dim, out_dim, n_expert).
+                    in_dim, out_dim, n_exp = int(entry.shape[0]), int(entry.shape[1]), int(entry.shape[2])
+                    raw = ss.read_tensor_bytes(gguf_name)
+                    row_bytes = len(raw) // (n_exp * out_dim)
+                    arr_u8 = np.frombuffer(raw, dtype=np.uint8, count=len(raw)).reshape(n_exp, out_dim, row_bytes)
+                    writer.add(out_key, arr_u8)
+                    true_shapes[out_key] = [n_exp, out_dim, in_dim]
+                    expert_ggml_types[out_key] = int(entry.ggml_type)
+                elif len(entry.shape) == 2 and suffix in q8nx_2d_suffixes:
+                    arr_f32 = _read_f32_tensor(ss, gguf_name)
+                    true_shapes[out_key] = [int(arr_f32.shape[0]), int(arr_f32.shape[1])]
+                    writer.add(out_key, pack_q8nx_np(arr_f32))
+                else:
+                    arr_f32 = _read_f32_tensor(ss, gguf_name)
+                    writer.add(out_key, arr_f32.astype(np.float32))
+            done_steps += 1
+            if done_steps % 16 == 0 or done_steps == total_steps:
+                pct = 5.0 + 90.0 * (done_steps / max(1, total_steps))
+                emit("converting", pct, f"Converted {done_steps}/{total_steps} Inkling-2 tensors…", done_steps, total_steps)
+
+        emit("finalizing", 96.0, "Writing Inkling-2 model.q4nx archive…", total_steps, total_steps)
+        writer.finalize()
+    except Exception:
+        writer.cleanup()
+        raise
+
+    is_loop = str(ss.architecture or "").strip().lower() == "inkling2_loop"
+    config: dict[str, Any] = {
+        "architectures": ["Inkling2LoopForCausalLM"],
+        "model_type": "inkling2_loop",
+        "source_architecture": str(ss.architecture or "inkling2_loop"),
+        "model_name": output_dir.name,
+        "hidden_size": hidden_size,
+        "num_hidden_layers": n_phys,
+        "num_attention_heads": int(head_counts[0]),
+        "num_key_value_heads": int(kv_counts[0]),
+        "head_counts": [int(x) for x in head_counts],
+        "kv_head_counts": [int(x) for x in kv_counts],
+        "head_dim": head_dim,
+        "vocab_size": int(ss.arch_field("vocab_size") or len(tok_data.get("vocab", []))),
+        "vocab_size_unpadded": int(ss.arch_field("vocab_size_unpadded") or len(tok_data.get("vocab", []))),
+        "max_position_embeddings": max_ctx,
+        "recommended_context_length": min(65536, max_ctx),
+        "rms_norm_eps": rms_eps,
+        "sliding_window": int(ss.arch_field("attention.sliding_window") or 1024),
+        "sliding_window_pattern": [bool(x) for x in swa_pattern],
+        "n_relative": int(ss.arch_field("attention.relative_length") or 16),
+        "n_relative_extent": int(ss.arch_field("attention.relative_extent") or 1024),
+        "qk_clip": float(ss.arch_field("attention.qk_clip") or 22.6274166),
+        "relative_clip": float(ss.arch_field("attention.relative_clip") or 8.0),
+        "log_scale_floor": int(ss.arch_field("attention.log_scale_floor") or 8192),
+        "log_scale_alpha": float(ss.arch_field("attention.log_scale_alpha") or 0.1),
+        "attn_res_block_size": int(ss.arch_field("attn_res.block_size") or 6),
+        "shortconv_l_cache": int(ss.arch_field("shortconv.l_cache") or 4),
+        "situ_beta": float(ss.arch_field("activation.situ_beta") or 4.0),
+        "situ_linear_beta": float(ss.arch_field("activation.situ_linear_beta") or 25.0),
+        "expert_count": int(ss.arch_field("expert_count") or 128),
+        "expert_used_count": int(ss.arch_field("expert_used_count") or 8),
+        "expert_feed_forward_length": int(ss.arch_field("expert_feed_forward_length") or 1152),
+        "expert_weights_scale": float(ss.arch_field("expert_weights_scale") or 8.0),
+        "final_logit_softcapping": float(ss.arch_field("final_logit_softcapping") or 0.0),
+        "loop_start": int(ss.arch_field("loop.start") or 0) if is_loop else 0,
+        "loop_end": int(ss.arch_field("loop.end") or 0) if is_loop else 0,
+        "loop_count": int(ss.arch_field("loop.count") or 1) if is_loop else 1,
+        "loop_gate_rank": int(ss.arch_field("loop.gate_rank") or 64) if is_loop else 0,
+        "bos_token_id": tok_data.get("bos_token_id"),
+        "eos_token_id": tok_data.get("eos_token_id"),
+        "true_shapes": true_shapes,
+        "expert_ggml_types": expert_ggml_types,
+        "npu_target": {
+            "platform": "aie2p",
+            "columns": 8,
+            "q4nx_row_block_size": 32,
+            "q4nx_col_block_size": 256,
+            "keep_block_in_2D": True,
+        },
+    }
+    (output_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+    manifest = {
+        "converter": "hearth_npu_converter",
+        "converted_at": time.time(),
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+        "source_gguf": str(ss.shards[0]),
+        "shard_count": len(ss.shards),
+        "model": {
+            "id": output_dir.name,
+            "architecture": "inkling2_loop",
+            "source_architecture": ss.architecture,
+            "size_gb": round(q4nx_path.stat().st_size / (1024 ** 3), 2),
+        },
+    }
+    (output_dir / "npu_conversion_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    emit("done", 100.0, f"Converted {output_dir.name} ({manifest['model']['size_gb']} GB) in {manifest['elapsed_s']}s.", total_steps, total_steps)
+    return manifest
+
+
 def convert_gguf_to_hearth_npu(
     source_path: str | Path,
     output_dir: str | Path,
@@ -930,6 +1171,10 @@ def convert_gguf_to_hearth_npu(
     if target_arch == "qwen4exp":
         return _convert_qwen4_via_script(
             src, out, overwrite=overwrite, progress_cb=progress_cb, cancel_event=cancel_event
+        )
+    if target_arch == "inkling2_loop":
+        return _convert_inkling2_gguf(
+            ss, out, overwrite=overwrite, progress_cb=progress_cb, cancel_event=cancel_event
         )
     return _convert_generic_gguf(
         ss, target_arch, out, overwrite=overwrite, progress_cb=progress_cb, cancel_event=cancel_event

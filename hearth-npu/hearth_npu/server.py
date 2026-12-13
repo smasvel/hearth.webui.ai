@@ -31,12 +31,13 @@ from flask import Flask, Response, jsonify, request, stream_with_context
 
 from hearth_npu import __version__
 from hearth_npu.generic_engine import GenericNpuEngine
+from hearth_npu.inkling2_engine import Inkling2NpuEngine
 from hearth_npu.qwen4_engine import Qwen4AutoregressiveEngine
 from hearth_npu.qwen4_layer import run_qwen4_layer_step, verify_qwen4_moe_block
 from hearth_npu.runtime import NpuGemmEngine, discover_q4nx_models
 from hearth_npu.tool_parser import StreamingToolCallParser, extract_tool_calls_and_reasoning
 
-SUPPORTED_ARCHITECTURES = frozenset({"qwen4exp", "qwen35", "dense_transformer"})
+SUPPORTED_ARCHITECTURES = frozenset({"qwen4exp", "qwen35", "dense_transformer", "inkling2_loop"})
 
 
 def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask:
@@ -162,6 +163,8 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
             arch = model_entry.get("architecture")
             if arch == "qwen4exp":
                 runner = Qwen4AutoregressiveEngine(npu, model_dir=Path(model_entry["path"]))
+            elif arch == "inkling2_loop":
+                runner = Inkling2NpuEngine(npu, model_dir=Path(model_entry["path"]))
             else:
                 runner = GenericNpuEngine(npu, model_dir=Path(model_entry["path"]))
             qwen4_runners[mid] = runner

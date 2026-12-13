@@ -362,7 +362,9 @@ class Qwen4Tokenizer:
             norm.append(m)
         bos = self.decoder[self.bos_token_id] if self.bos_token_id is not None else ""
         eos = self.decoder[self.eos_token_id] if self.eos_token_id is not None else ""
-        text = env.from_string(self.chat_template).render(
+        # Strip HF training-only `{% generation %}` / `{% endgeneration %}` tags (no-op at inference).
+        cleaned_template = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", self.chat_template)
+        text = env.from_string(cleaned_template).render(
             messages=norm,
             tools=tools,
             tool_choice=tool_choice,

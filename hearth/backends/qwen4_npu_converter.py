@@ -83,6 +83,7 @@ GGML_TYPE_INFO: dict[int, tuple[str, int, int]] = {
     29: ("IQ1_M", 256, 56),
     30: ("BF16", 1, 2),
     39: ("MXFP4", 32, 17),
+    40: ("NVFP4", 64, 36),
 }
 
 _GGUF_FIXED_SCALAR_SIZES = {

@@ -186,7 +186,7 @@ def _local_q4nx_entries() -> list[dict]:
                 except ValueError:
                     cfg = {}
             arch = str(cfg.get("model_type") or "").strip()
-            if arch not in {"qwen4exp", "qwen35", "dense_transformer"}:
+            if arch not in {"qwen4exp", "qwen35", "dense_transformer", "inkling2_loop"}:
                 continue
             ple_path = entry / "ple_table.safetensors"
             size_bytes = q4nx.stat().st_size + (ple_path.stat().st_size if ple_path.is_file() else 0)
@@ -220,7 +220,7 @@ def list_models() -> list[dict]:
         raw_id = str(item["id"]).strip()
         meta = item.get("hearth_npu") if isinstance(item.get("hearth_npu"), dict) else {}
         arch = str(meta.get("architecture") or "").strip()
-        if arch and arch not in {"qwen4exp", "qwen35", "dense_transformer"}:
+        if arch and arch not in {"qwen4exp", "qwen35", "dense_transformer", "inkling2_loop"}:
             continue
         seen_raw_ids.add(raw_id)
         full_id = f"{_ID_PREFIX}{raw_id}"
