@@ -4082,14 +4082,274 @@ int hearth_q8nx_gemm_hetero_f32(hearth_npu_pool *pool,
     if (!w_q8nx || !x_flat || !y_flat || rb <= 0 || kc <= 0 || M <= 0 || in_dim < kc * 256 || out_dim < rb * 32) {
         return -1;
     }
-    // Use heterogeneous 32-core AIE2P NPU + 11-core Zen 5 VNNI whenever K=2048 (`kc == 8`)
-    // and rows are a multiple of 1024 (`rb % 32 == 0`):
+    // Use heterogeneous 32-core AIE2P NPU + 11-core Zen 5 VNNI whenever K >= 2048 (`kc >= 8`):
     //   - M == 1 decode: `q8nx_1024_m7` for rb >= 128 (4+ tiles, e.g. qkv/ffn_gate/ffn_up/lm_head)
     //   - M >= 4 prefill: weight-stationary `q8nx_gemm_m16_m7` for rb >= 64 (2+ tiles)
-    const bool use_m1_npu = (pool != nullptr && kc == 8 && in_dim == kHidden && (rb % 32) == 0 && M == 1 && rb >= 128 && out_dim == rb * 32);
-    const bool use_m16_npu = (pool != nullptr && kc == 8 && in_dim == kHidden && (rb % 32) == 0 && M >= 4 && rb >= 64);
+    // For `kc == 8` (K=2048), tiles are contiguous and use the direct zero-gather steal path.
+    // For `kc > 8` (e.g. Ornith-9B K=4096/12288, Muse-30B K=6656/19968), non-contiguous gather
+    // + clflushopt DMA contends with Zen 5 VNNI on unified DDR5 (-35% vs 12-core VNNI), so
+    // wide-K NPU tiling is opt-in via HEARTH_NPU_WIDE_K_NPU=1.
+    static const bool kWideKNpu = []() {
+        const char *env = std::getenv("HEARTH_NPU_WIDE_K_NPU");
+        return env != nullptr && env[0] == '1';
+    }();
+    const bool kc_ok = (kc == 8 && in_dim == kHidden && (rb % 32) == 0) || (kWideKNpu && kc > 8);
+    const bool use_m1_npu = (pool != nullptr && kc_ok && M == 1 && rb >= 128 && out_dim == rb * 32);
+    const bool use_m16_npu = (pool != nullptr && kc_ok && M >= 4 && rb >= 64);
     if (!use_m1_npu && !use_m16_npu) {
         return hearth_q8nx_gemm_f32(w_q8nx, rb, kc, x_flat, in_dim, M, y_flat, out_dim);
+    }
+
+    // Fast arbitrary-kc heterogeneous path (`kc > 8` or `rb % 32 != 0`)
+    if (kc > 8 || (rb % 32) != 0) {
+        try {
+            static PersistentNpuWorker g_generic_npu_worker_wide;
+            const int n_k_slices = kc / 8;
+            const int rem_kc = kc % 8;
+            const int full_k_dim = kc * 256;
+            const int xs_stride = kc * 8;
+            constexpr size_t kSubWBytes = 8 * kQ8nxChunkBytes;  // 8 K-chunks = 2048 cols for 1 row-block
+
+            alignas(64) uint64_t range_u64 = static_cast<uint64_t>(static_cast<uint32_t>(rb)) << 32;
+            auto *range_atom = reinterpret_cast<std::atomic<uint64_t> *>(&range_u64);
+            auto claim_front_32 = [&](uint32_t &out_tile_idx) -> bool {
+                uint64_t cur = range_atom->load(std::memory_order_relaxed);
+                while (true) {
+                    const uint32_t lo = static_cast<uint32_t>(cur & 0xFFFFFFFFull);
+                    const uint32_t hi = static_cast<uint32_t>(cur >> 32);
+                    if (hi < lo + 32u) return false;
+                    const uint64_t next = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo + 32u);
+                    if (range_atom->compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                        out_tile_idx = lo / 32u;
+                        return true;
+                    }
+                }
+            };
+
+            uint32_t tiles_claimed = 0;
+            hearth_npu_run_stats npu_st_acc{};
+            int worker_rc = 0;
+            char worker_err[256] = {0};
+
+            if (use_m1_npu) {
+                std::vector<uint8_t> x_q16_slices(static_cast<size_t>(n_k_slices) * 4352u);
+                for (int ks = 0; ks < n_k_slices; ++ks) {
+                    pack_x_q8nx_m7_i16(x_flat + static_cast<size_t>(ks) * kHidden,
+                                       x_q16_slices.data() + static_cast<size_t>(ks) * 4352u);
+                }
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                std::vector<int16_t> xq(static_cast<size_t>(full_k_dim));
+                std::vector<float> xs(static_cast<size_t>(xs_stride));
+                quantize_x_i16_sum(x_flat, kc, xq.data(), xs.data(), nullptr);
+#endif
+                g_generic_npu_worker_wide.start([&]() {
+                    const void *w_ptrs[32];
+                    uint16_t tile_out_bf16[1024];
+                    void *out_ptrs[32];
+                    for (uint32_t rbi = 0; rbi < 32u; ++rbi) out_ptrs[rbi] = tile_out_bf16 + rbi * 32u;
+                    float tile_acc[1024];
+                    uint32_t t = 0;
+                    while (claim_front_32(t)) {
+                        const uint32_t r_base = t * 32u;
+                        std::memset(tile_acc, 0, sizeof(tile_acc));
+                        for (int ks = 0; ks < n_k_slices; ++ks) {
+                            for (uint32_t rbi = 0; rbi < 32u; ++rbi) {
+                                w_ptrs[rbi] = w_q8nx + (static_cast<size_t>(r_base + rbi) * kc + static_cast<size_t>(ks) * 8u) * kQ8nxChunkBytes;
+                            }
+                            hearth_npu_run_stats st{};
+                            int rc = hearth_npu_pool_exec_grouped_ptrs(
+                                pool, "q8nx_1024_m7",
+                                x_q16_slices.data() + static_cast<size_t>(ks) * 4352u,
+                                w_ptrs, kSubWBytes, 32,
+                                out_ptrs, 32u * sizeof(uint16_t), 1,
+                                &st, worker_err, sizeof(worker_err));
+                            if (rc != 0) { worker_rc = rc; return; }
+                            npu_st_acc.kernel_us += st.kernel_us;
+                            npu_st_acc.total_us += st.total_us;
+                            npu_st_acc.tiles += st.tiles;
+                            float slice_f32[1024];
+                            bf16_to_f32_vec(tile_out_bf16, slice_f32, 1024);
+                            for (int i = 0; i < 1024; ++i) tile_acc[i] += slice_f32[i];
+                        }
+                        std::memcpy(y_flat + static_cast<size_t>(r_base) * 32u, tile_acc, sizeof(tile_acc));
+                        ++tiles_claimed;
+                    }
+                });
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(11)
+#endif
+                {
+                    uint32_t r0 = 0, r1 = 0;
+                    while (claim_back_rb(*range_atom, 4, r0, r1)) {
+                        for (uint32_t r = r0; r < r1; ++r) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                            q8nx_rb_eval_vnni(w_q8nx, static_cast<int>(r), kc, xq.data(), xs.data(), y_flat + r * 32);
+#else
+                            q8nx_rb_eval_cpu(w_q8nx, static_cast<int>(r), kc, x_flat, y_flat + r * 32);
+#endif
+                        }
+                    }
+                }
+                g_generic_npu_worker_wide.wait();
+                if (worker_rc != 0) {
+                    return hearth_q8nx_gemm_f32(w_q8nx, rb, kc, x_flat, in_dim, M, y_flat, out_dim);
+                }
+                if (tiles_claimed > 0) {
+                    if (rem_kc > 0) {
+                        const uint32_t npu_rbs = tiles_claimed * 32u;
+                        const int k_rem_off = kc - rem_kc;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (npu_rbs >= 32)
+#endif
+                        for (uint32_t r = 0; r < npu_rbs; ++r) {
+                            const uint8_t *w_rem = w_q8nx + (static_cast<size_t>(r) * kc + k_rem_off) * kQ8nxChunkBytes;
+                            alignas(64) float rem32[32];
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                            q8nx_rb_eval_vnni(w_rem, 0, rem_kc, xq.data() + k_rem_off * 256, xs.data() + k_rem_off * 8, rem32);
+#else
+                            q8nx_rb_eval_cpu(w_rem, 0, rem_kc, x_flat + k_rem_off * 256, rem32);
+#endif
+                            float *dst = y_flat + static_cast<size_t>(r) * 32u;
+                            for (int i = 0; i < 32; ++i) dst[i] += rem32[i];
+                        }
+                    }
+                    if (out_npu_stats) *out_npu_stats = npu_st_acc;
+                }
+                return 0;
+            }
+
+            // Batched M >= 4 arbitrary-kc NPU (`q8nx_gemm_m16_m7`) + 11-core Zen 5 VNNI!
+            const uint32_t num_subs = static_cast<uint32_t>((M + 15) / 16);
+            std::vector<uint8_t> in0_slices(static_cast<size_t>(n_k_slices) * num_subs * 36864u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (static_cast<uint32_t>(n_k_slices) * num_subs >= 2)
+#endif
+            for (uint32_t kss = 0; kss < static_cast<uint32_t>(n_k_slices) * num_subs; ++kss) {
+                const int ks = static_cast<int>(kss / num_subs);
+                const uint32_t s = kss % num_subs;
+                const int m0 = static_cast<int>(s * 16);
+                const int sub_m = std::min(16, M - m0);
+                std::vector<float> x_sub(static_cast<size_t>(sub_m) * kHidden);
+                for (int m = 0; m < sub_m; ++m) {
+                    std::memcpy(x_sub.data() + static_cast<size_t>(m) * kHidden,
+                                x_flat + static_cast<size_t>(m0 + m) * in_dim + static_cast<size_t>(ks) * kHidden,
+                                kHidden * sizeof(float));
+                }
+                pack_x_q8nx_m16_i8(x_sub.data(), sub_m,
+                                   in0_slices.data() + static_cast<size_t>(kss) * 36864u);
+            }
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            std::vector<int16_t> XQ(static_cast<size_t>(M) * full_k_dim);
+            std::vector<float> XS(static_cast<size_t>(M) * xs_stride);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (M >= 8)
+#endif
+            for (int m = 0; m < M; ++m) {
+                quantize_x_i16_sum(x_flat + static_cast<size_t>(m) * in_dim, kc,
+                                   XQ.data() + static_cast<size_t>(m) * full_k_dim,
+                                   XS.data() + static_cast<size_t>(m) * xs_stride, nullptr);
+            }
+#endif
+            g_generic_npu_worker_wide.start([&]() {
+                const void *w_ptrs[32];
+                std::vector<uint16_t> sub_bf16(16u * 1024u);
+                void *out_ptrs[32];
+                for (uint32_t rbi = 0; rbi < 32u; ++rbi) out_ptrs[rbi] = sub_bf16.data() + static_cast<size_t>(rbi) * 16u * 32u;
+                std::vector<float> tile_acc(static_cast<size_t>(M) * 1024u);
+                uint32_t t = 0;
+                while (claim_front_32(t)) {
+                    const uint32_t r_base = t * 32u;
+                    std::fill(tile_acc.begin(), tile_acc.end(), 0.0f);
+                    for (int ks = 0; ks < n_k_slices; ++ks) {
+                        for (uint32_t rbi = 0; rbi < 32u; ++rbi) {
+                            w_ptrs[rbi] = w_q8nx + (static_cast<size_t>(r_base + rbi) * kc + static_cast<size_t>(ks) * 8u) * kQ8nxChunkBytes;
+                        }
+                        for (uint32_t s = 0; s < num_subs; ++s) {
+                            const int m0 = static_cast<int>(s * 16);
+                            const int sub_m = std::min(16, M - m0);
+                            const uint8_t *in0_ptr = in0_slices.data() + (static_cast<size_t>(ks) * num_subs + s) * 36864u;
+                            hearth_npu_run_stats st{};
+                            int rc = hearth_npu_pool_exec_grouped_ptrs(
+                                pool, "q8nx_gemm_m16_m7", in0_ptr,
+                                w_ptrs, kSubWBytes, 32,
+                                out_ptrs, 16u * 32u * sizeof(uint16_t), 1,
+                                &st, worker_err, sizeof(worker_err));
+                            if (rc != 0) { worker_rc = rc; return; }
+                            npu_st_acc.kernel_us += st.kernel_us;
+                            npu_st_acc.total_us += st.total_us;
+                            npu_st_acc.tiles += st.tiles;
+                            for (int rbi = 0; rbi < 32; ++rbi) {
+                                const uint16_t *src_rb = sub_bf16.data() + static_cast<size_t>(rbi) * 16u * 32u;
+                                for (int m = 0; m < sub_m; ++m) {
+                                    alignas(64) float tmp32[32];
+                                    bf16_to_f32_vec(src_rb + m * 32, tmp32, 32);
+                                    float *dst = tile_acc.data() + static_cast<size_t>(m0 + m) * 1024u + rbi * 32;
+                                    for (int i = 0; i < 32; ++i) dst[i] += tmp32[i];
+                                }
+                            }
+                        }
+                    }
+                    const int row_base = static_cast<int>(r_base) * 32;
+                    for (int m = 0; m < M; ++m) {
+                        std::memcpy(y_flat + static_cast<size_t>(m) * out_dim + row_base,
+                                    tile_acc.data() + static_cast<size_t>(m) * 1024u,
+                                    1024u * sizeof(float));
+                    }
+                    ++tiles_claimed;
+                }
+            });
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(11)
+#endif
+            {
+                uint32_t r0 = 0, r1 = 0;
+                while (claim_back_rb(*range_atom, 4, r0, r1)) {
+                    for (uint32_t r = r0; r < r1; ++r) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                        q8nx_gemm_rb_vnni(w_q8nx, static_cast<int>(r), kc, XQ.data(), full_k_dim, XS.data(), xs_stride,
+                                          M, y_flat, out_dim);
+#else
+                        q8nx_gemm_rb_cpu(w_q8nx, static_cast<int>(r), kc, x_flat, in_dim, M, y_flat, out_dim);
+#endif
+                    }
+                }
+            }
+            g_generic_npu_worker_wide.wait();
+            if (worker_rc != 0) {
+                return hearth_q8nx_gemm_f32(w_q8nx, rb, kc, x_flat, in_dim, M, y_flat, out_dim);
+            }
+            if (tiles_claimed > 0) {
+                if (rem_kc > 0) {
+                    const uint32_t npu_rbs = tiles_claimed * 32u;
+                    const int k_rem_off = kc - rem_kc;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(12) if (npu_rbs >= 32)
+#endif
+                    for (uint32_t r = 0; r < npu_rbs; ++r) {
+                        const uint8_t *w_rem = w_q8nx + (static_cast<size_t>(r) * kc + k_rem_off) * kQ8nxChunkBytes;
+                        std::vector<float> rem_y(static_cast<size_t>(M) * 32u);
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                        q8nx_gemm_rb_vnni(w_rem, 0, rem_kc, XQ.data() + k_rem_off * 256, full_k_dim,
+                                          XS.data() + k_rem_off * 8, xs_stride, M, rem_y.data(), 32);
+#else
+                        q8nx_gemm_rb_cpu(w_rem, 0, rem_kc, x_flat + k_rem_off * 256, in_dim, M, rem_y.data(), 32);
+#endif
+                        for (int m = 0; m < M; ++m) {
+                            float *dst = y_flat + static_cast<size_t>(m) * out_dim + static_cast<size_t>(r) * 32u;
+                            const float *src = rem_y.data() + static_cast<size_t>(m) * 32u;
+                            for (int i = 0; i < 32; ++i) dst[i] += src[i];
+                        }
+                    }
+                }
+                if (out_npu_stats) *out_npu_stats = npu_st_acc;
+            }
+            return 0;
+        } catch (...) {
+            return hearth_q8nx_gemm_f32(w_q8nx, rb, kc, x_flat, in_dim, M, y_flat, out_dim);
+        }
     }
 
     try {

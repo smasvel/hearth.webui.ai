@@ -118,7 +118,7 @@ def discover_q4nx_models(models_dir: Path | None = None) -> list[dict[str, Any]]
             raw_max_ctx = cfg.get("max_position_embeddings") or cfg.get("max_context_length")
             max_ctx = int(raw_max_ctx) if isinstance(raw_max_ctx, int) and not isinstance(raw_max_ctx, bool) and raw_max_ctx > 0 else None
             raw_rec_ctx = cfg.get("recommended_context_length")
-            rec_ctx = int(raw_rec_ctx) if isinstance(raw_rec_ctx, int) and not isinstance(raw_rec_ctx, bool) and raw_rec_ctx > 0 else 32768
+            rec_ctx = int(raw_rec_ctx) if isinstance(raw_rec_ctx, int) and not isinstance(raw_rec_ctx, bool) and raw_rec_ctx > 0 else 65536
             if max_ctx is not None:
                 rec_ctx = min(rec_ctx, max_ctx)
             found.append({

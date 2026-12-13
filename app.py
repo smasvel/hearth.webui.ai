@@ -5410,12 +5410,51 @@ def _unload_reasoning_models_before_load(requested: str, *, npu_lock_held: bool 
         ("FastFlowLM", fastflowlm.list_models, fastflowlm.unload_model),
         ("Hearth-NPU", hearth_npu.list_models, hearth_npu.unload_model),
     )
+    def _is_connection_refused(exc: BaseException) -> bool:
+        cur: BaseException | None = exc
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, ConnectionRefusedError):
+                return True
+            msg = str(cur).lower()
+            if "connection refused" in msg or "errno 111" in msg:
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False
+
+    def _owns_requested(label: str) -> bool:
+        if label == "LM Studio":
+            return not any(fn(requested) for fn in (
+                lemonade.owns_model, vllm.owns_model, kobold.owns_model,
+                q38rocm.owns_model, llamacpp.owns_model, fastflowlm.owns_model,
+                hearth_npu.owns_model,
+            ))
+        owner_map = {
+            "Lemonade": lemonade.owns_model,
+            "vLLM": vllm.owns_model,
+            "KoboldCPP": kobold.owns_model,
+            "q38rocm": q38rocm.owns_model,
+            "llama.cpp": llamacpp.owns_model,
+            "FastFlowLM": fastflowlm.owns_model,
+            "Hearth-NPU": hearth_npu.owns_model,
+        }
+        fn = owner_map.get(label)
+        return bool(fn and fn(requested))
+
     inventories = []
     for label, list_models, unload_model in backends:
         try:
             models = list_models()
         except Exception as exc:
-            raise RuntimeError(f"Could not verify loaded models in {label}: {exc}") from exc
+            # An unrelated backend whose daemon isn't listening at all (Connection refused)
+            # cannot hold any model in RAM; don't let a crashed/stopped sibling service
+            # (e.g. OOM-killed LM Studio) block loading models in healthy backends like Hearth-NPU.
+            if not _owns_requested(label) and _is_connection_refused(exc):
+                app.logger.warning("Skipping offline backend %s during model handoff: %s", label, exc)
+                models = []
+            else:
+                raise RuntimeError(f"Could not verify loaded models in {label}: {exc}") from exc
         inventories.append((label, models, unload_model))
 
     # Loading an embedding or media helper must not evict the active reasoning model.

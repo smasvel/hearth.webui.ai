@@ -2,7 +2,7 @@
 
 Supports:
   - `qwen35`: Hybrid 3:1 Gated DeltaNet + Full GQA dense transformers (e.g. Qwen3.8-2B, Ternary-Bonsai-2-27B)
-  - `dense_transformer`: Standard RMSNorm + RoPE GQA + SwiGLU dense transformers (Llama, Qwen2/3, Mistral, Gemma, Phi, Granite, etc.)
+  - `dense_transformer`: Standard RMSNorm + RoPE GQA + SwiGLU dense transformers (Llama, Qwen2/3, Mistral, Gemma, Phi, Granite, etc.), including per-head sigmoid gated attention (`attn_gate`, e.g. Muse-Glimmer)
 
 Uses batched M=256 AVX-512 VNNI Q8NX GEMM (`hearth_q8nx_gemm_f32`) and head-outer OpenMP
 DeltaNet recurrence (`hearth_deltanet_batch_f32`) from `libhearth_npu.so`, paired with an
@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import ctypes
 import json
+import mmap
 import os
 from pathlib import Path
+import struct
 import threading
 import time
 from typing import Any, Iterator
 
 import numpy as np
 from ml_dtypes import bfloat16
-from safetensors import safe_open
 
 from hearth_npu.qwen4_engine import (
     _MAX_RAM_PREFIX_SLOTS,
@@ -39,10 +40,113 @@ from hearth_npu.tokenizer import Qwen4Tokenizer
 
 _GENERIC_DISK_CHECKPOINT_STRIDE = 2048
 
+_ST_DTYPE_MAP: dict[str, np.dtype] = {
+    "F32": np.dtype("<f4"),
+    "F16": np.dtype("<f2"),
+    "BF16": np.dtype(bfloat16),
+    "I8": np.dtype("i1"),
+    "U8": np.dtype("u1"),
+    "I16": np.dtype("<i2"),
+    "U16": np.dtype("<u2"),
+    "I32": np.dtype("<i4"),
+    "I64": np.dtype("<i8"),
+}
 
-def _rms_norm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+_NORM_ROPE_ARCHES = frozenset({
+    "muse-glimmer",
+    "muse-spark",
+    "llama",
+    "mistral",
+    "mistral3",
+    "mistral4",
+    "deepseek",
+    "deepseek2",
+    "deepseek32",
+    "granite",
+    "granite_moe",
+    "granite_hybrid",
+    "cohere2",
+    "command-r",
+    "baichuan",
+    "internlm2",
+    "minicpm",
+    "olmo",
+    "chatglm",
+    "smollm3",
+})
+
+
+class _MmapSafetensors:
+    """True zero-copy read-only mmap view over a safetensors/Q4NX archive.
+
+    Rust `safetensors.safe_open(..., framework="numpy").get_tensor()` copies every
+    tensor into a new Python `bytes` object on every call (200 ms+ per 140 MB tensor,
+    triggering multi-GB/token copies once any RAM cache cap is exceeded). Memory-mapping
+    the file directly and slicing with `np.frombuffer(..., offset=...)` yields C-contiguous
+    views in <1 us with zero heap copies and lets the OS page cache stream weights directly
+    into C++ AVX-512 VNNI / XDNA2 kernels.
+    """
+
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        self._fh = open(self.path, "rb")
+        try:
+            self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+            if len(self._mm) < 8:
+                raise ValueError(f"Safetensors archive too small: {self.path}")
+            header_len = struct.unpack_from("<Q", self._mm, 0)[0]
+            if 8 + header_len > len(self._mm):
+                raise ValueError(f"Invalid safetensors header length in {self.path}")
+            raw_hdr = json.loads(self._mm[8 : 8 + header_len].decode("utf-8"))
+            self._data_base = 8 + header_len
+            self._entries: dict[str, tuple[np.dtype, tuple[int, ...], int, int]] = {}
+            self._views: dict[str, np.ndarray] = {}
+            for key, meta in raw_hdr.items():
+                if key == "__metadata__" or not isinstance(meta, dict):
+                    continue
+                dt_name = str(meta.get("dtype", ""))
+                np_dt = _ST_DTYPE_MAP.get(dt_name)
+                if np_dt is None:
+                    raise ValueError(f"Unsupported safetensors dtype {dt_name!r} for tensor {key!r}")
+                shape = tuple(int(s) for s in meta["shape"])
+                start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+                self._entries[key] = (np_dt, shape, self._data_base + start, end - start)
+        except Exception:
+            self.close()
+            raise
+
+    def keys(self) -> list[str]:
+        return list(self._entries.keys())
+
+    def get_tensor(self, key: str) -> np.ndarray:
+        view = self._views.get(key)
+        if view is not None:
+            return view
+        np_dt, shape, offset, nbytes = self._entries[key]
+        count = nbytes // np_dt.itemsize
+        arr = np.frombuffer(self._mm, dtype=np_dt, count=count, offset=offset).reshape(shape)
+        self._views[key] = arr
+        return arr
+
+    def close(self) -> None:
+        self._views.clear()
+        mm = getattr(self, "_mm", None)
+        if mm is not None:
+            self._mm = None
+            try:
+                mm.close()
+            except BufferError:
+                pass
+        fh = getattr(self, "_fh", None)
+        if fh is not None:
+            self._fh = None
+            fh.close()
+
+
+def _rms_norm(x: np.ndarray, w: np.ndarray | None, eps: float) -> np.ndarray:
     ms = np.mean(x * x, axis=-1, keepdims=True)
-    return (x / np.sqrt(ms + eps)) * w
+    y = x / np.sqrt(ms + eps)
+    return y * w if w is not None else y
 
 
 def _silu(x: np.ndarray) -> np.ndarray:
@@ -64,8 +168,29 @@ def _l2_norm_rows(x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
     return x / nrm
 
 
-def _apply_rope_batch(x: np.ndarray, start_pos: int, rope_dim: int, theta: float) -> np.ndarray:
-    """Apply rotary embeddings on the first `rope_dim` channels of `x` (`(M, n_heads, head_dim)`)."""
+def _infer_rope_type(cfg: dict[str, Any]) -> str:
+    explicit = str(cfg.get("rope_type") or "").strip().lower()
+    if explicit in ("norm", "neox"):
+        return explicit
+    src = str(cfg.get("source_architecture") or cfg.get("model_type") or "").strip().lower()
+    if src in _NORM_ROPE_ARCHES:
+        return "norm"
+    return "neox"
+
+
+def _apply_rope_batch(
+    x: np.ndarray,
+    start_pos: int,
+    rope_dim: int,
+    theta: float,
+    *,
+    rope_type: str = "neox",
+) -> np.ndarray:
+    """Apply rotary embeddings on the first `rope_dim` channels of `x` (`(M, n_heads, head_dim)`).
+
+    `rope_type="neox"`: split-half pairs `(i, i + rope_dim/2)` (Qwen, Gemma, Phi).
+    `rope_type="norm"`: interleaved consecutive pairs `(2i, 2i + 1)` (Llama, Mistral, Muse-Glimmer, DeepSeek).
+    """
     half = rope_dim // 2
     if half <= 0:
         return x
@@ -76,10 +201,16 @@ def _apply_rope_batch(x: np.ndarray, start_pos: int, rope_dim: int, theta: float
     angles = positions * freqs[None, :]  # (M, half)
     c = np.cos(angles)[:, None, :]
     s = np.sin(angles)[:, None, :]
-    x0 = out[:, :, :half]
-    x1 = out[:, :, half:rope_dim]
-    out[:, :, :half] = x0 * c - x1 * s
-    out[:, :, half:rope_dim] = x0 * s + x1 * c
+    if rope_type == "norm":
+        x0 = x[:, :, 0:rope_dim:2]
+        x1 = x[:, :, 1:rope_dim:2]
+        out[:, :, 0:rope_dim:2] = x0 * c - x1 * s
+        out[:, :, 1:rope_dim:2] = x0 * s + x1 * c
+    else:
+        x0 = x[:, :, :half]
+        x1 = x[:, :, half:rope_dim]
+        out[:, :, :half] = x0 * c - x1 * s
+        out[:, :, half:rope_dim] = x0 * s + x1 * c
     return out
 
 
@@ -196,8 +327,13 @@ def _gqa_attention_batch(
     kv_entry: dict[str, Any],
     *,
     q_gate: np.ndarray | None = None,
+    window: int | None = None,
 ) -> np.ndarray:
-    """Vectorized causal GQA attention across M tokens (`q`: `(M, n_heads, head_dim)`)."""
+    """Vectorized causal GQA attention across M tokens (`q`: `(M, n_heads, head_dim)`).
+
+    `window`: sliding-window size for local layers (Gemma-style); keys older than
+    `query_pos - window + 1` are masked out in addition to the causal mask.
+    """
     m, n_heads, head_dim = q.shape
     n_kv = k_new.shape[1]
     t_base = int(kv_entry["len"])
@@ -210,10 +346,14 @@ def _gqa_attention_batch(
     out_heads = np.empty((m, n_heads, head_dim), dtype=np.float32)
 
     causal_mask = None
+    k_pos = np.arange(t_end, dtype=np.int32)[None, :]
     if m > 1:
         q_pos = np.arange(t_base, t_base + m, dtype=np.int32)[:, None]
-        k_pos = np.arange(t_end, dtype=np.int32)[None, :]
         causal_mask = k_pos > q_pos  # (M, T)
+    if window is not None and window > 0:
+        q_pos_abs = np.arange(t_base, t_base + m, dtype=np.int32)[:, None]
+        too_old = k_pos < (q_pos_abs - window + 1)
+        causal_mask = too_old if causal_mask is None else (causal_mask | too_old)
 
     for kh in range(n_kv):
         h0 = kh * rep
@@ -311,7 +451,7 @@ class GenericNpuEngine:
     def recommended_context_length(self) -> int:
         cfg = self._read_config_meta()
         raw = cfg.get("recommended_context_length")
-        rec = int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 512 else 32768
+        rec = int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 512 else 65536
         return min(rec, self.max_context_length)
 
     @property
@@ -339,7 +479,7 @@ class GenericNpuEngine:
             if self._tokenizer is None:
                 self._tokenizer = Qwen4Tokenizer(self.tok_path)
             if self._sf is None:
-                self._sf = safe_open(str(self.q4nx_path), framework="numpy", device="cpu")
+                self._sf = _MmapSafetensors(self.q4nx_path)
                 self._available_keys = set(self._sf.keys())
                 self._true_shapes = cfg.get("true_shapes") or {}
                 self._weights_cache.clear()
@@ -367,10 +507,13 @@ class GenericNpuEngine:
     def close(self) -> None:
         self._cancel_event.set()
         with self._lock:
-            self._sf = None
             self._weights_cache.clear()
             self._f32_cache.clear()
             self._weights_cache_bytes = 0
+            sf = self._sf
+            self._sf = None
+            if sf is not None:
+                sf.close()
             self._available_keys.clear()
             self._prefix_tokens.clear()
             self._prefix_states.clear()
@@ -379,24 +522,18 @@ class GenericNpuEngine:
             self._loaded_context_length = None
 
     def _get_tensor(self, key: str) -> np.ndarray:
-        cached = self._weights_cache.get(key)
-        if cached is not None:
-            return cached
         assert self._sf is not None
-        arr = np.ascontiguousarray(self._sf.get_tensor(key))
-        if (
-            key != "model.embed_tokens.weight"
-            and self._weights_cache_bytes + arr.nbytes <= self._weights_cache_limit_bytes
-        ):
-            self._weights_cache[key] = arr
-            self._weights_cache_bytes += arr.nbytes
-        return arr
+        return self._sf.get_tensor(key)
 
     def _get_f32(self, key: str) -> np.ndarray:
         cached = self._f32_cache.get(key)
         if cached is not None:
             return cached
-        arr = np.ascontiguousarray(self._get_tensor(key), dtype=np.float32)
+        raw = self._get_tensor(key)
+        if raw.dtype == np.float32 and raw.flags.c_contiguous:
+            arr = raw
+        else:
+            arr = np.ascontiguousarray(raw, dtype=np.float32)
         if arr.nbytes <= 8 * 1024 * 1024:
             self._f32_cache[key] = arr
         return arr
@@ -518,9 +655,11 @@ class GenericNpuEngine:
             q = _l2_norm_rows(q) * np.float32(1.0 / np.sqrt(float(k_dim)))
             k = _l2_norm_rows(k)
             if n_vh > n_kh and (n_vh % n_kh) == 0:
+                # GGUF qwen35 / ggml_gated_delta_net indexes q/k via `iv1 % n_kh`
+                # (tiled `[0..n_kh-1, 0..n_kh-1]`), NOT interleaved `[0,0, 1,1, ...]`.
                 rep = n_vh // n_kh
-                q = np.repeat(q, rep, axis=1)
-                k = np.repeat(k, rep, axis=1)
+                q = np.tile(q, (1, rep, 1))
+                k = np.tile(k, (1, rep, 1))
             q = np.ascontiguousarray(q, dtype=np.float32)
             k = np.ascontiguousarray(k, dtype=np.float32)
 
@@ -643,11 +782,32 @@ class GenericNpuEngine:
         if f"{p}.attn_k_norm.weight" in self._available_keys:
             k = _rms_norm(k, self._get_f32(f"{p}.attn_k_norm.weight"), eps)
 
-        q = _apply_rope_batch(q, start_pos, rope_dim, rope_theta)
-        k = _apply_rope_batch(k, start_pos, rope_dim, rope_theta)
+        # Sliding-window pattern (Gemma / Muse-Glimmer): every `pattern`-th layer is global,
+        # the rest use local SWA. Muse-Glimmer also drops RoPE (NoPE) on global layers.
+        source_arch = str(cfg.get("source_architecture") or "").strip().lower()
+        sw = int(cfg.get("sliding_window", 0) or 0)
+        pattern = int(cfg.get("sliding_window_pattern", 0) or 0)
+        is_global_layer = sw > 0 and pattern > 0 and ((layer + 1) % pattern) == 0
+        window = sw if (sw > 0 and pattern > 0 and not is_global_layer) else None
+        nope_global = bool(cfg.get("nope_global_layers", source_arch == "muse-glimmer"))
+        if not (nope_global and is_global_layer):
+            rope_type = _infer_rope_type(cfg)
+            q = _apply_rope_batch(q, start_pos, rope_dim, rope_theta, rope_type=rope_type)
+            k = _apply_rope_batch(k, start_pos, rope_dim, rope_theta, rope_type=rope_type)
 
-        attn_flat = _gqa_attention_batch(q, k, v, state["kv"][layer], q_gate=None)
+        # Gated attention (e.g. muse-glimmer): a per-head sigmoid gate projected from
+        # the same normalized input as Q/K/V, applied to the attention output before
+        # o_proj. Without it the residual stream is wrong and decode degenerates.
+        q_gate = None
+        if f"{p}.attn_gate.weight" in self._available_keys:
+            gate = self._linear_batch(xn, f"{p}.attn_gate.weight", stats_acc)
+            q_gate = gate.reshape(m, n_heads, head_dim)
+        attn_flat = _gqa_attention_batch(q, k, v, state["kv"][layer], q_gate=q_gate, window=window)
         attn_out = self._linear_batch(attn_flat, f"{p}.attn_output.weight", stats_acc)
+        post_eps = float(cfg.get("post_norm_eps") or (1e-8 if source_arch == "muse-glimmer" else eps))
+        # Sandwich norm on the attention branch before the residual add.
+        if f"{p}.post_attention_norm.weight" in self._available_keys:
+            attn_out = _rms_norm(attn_out, self._get_f32(f"{p}.post_attention_norm.weight"), post_eps)
         x = x + attn_out
 
         norm_key = f"{p}.ffn_norm.weight" if f"{p}.ffn_norm.weight" in self._available_keys else f"{p}.post_attention_norm.weight"
@@ -655,6 +815,9 @@ class GenericNpuEngine:
         gate = self._linear_batch(xf, f"{p}.ffn_gate.weight", stats_acc)
         up = self._linear_batch(xf, f"{p}.ffn_up.weight", stats_acc)
         down = self._linear_batch(_silu(gate) * up, f"{p}.ffn_down.weight", stats_acc)
+        # Sandwich norm on the FFN branch before the residual add.
+        if f"{p}.post_ffw_norm.weight" in self._available_keys:
+            down = _rms_norm(down, self._get_f32(f"{p}.post_ffw_norm.weight"), post_eps)
         return x + down
 
     def _new_state(self) -> dict[str, Any]:
@@ -688,16 +851,25 @@ class GenericNpuEngine:
     ) -> tuple[np.ndarray | None, dict[str, float]]:
         assert self._sf is not None
         cfg = self._config
-        emb_sl = self._sf.get_slice("model.embed_tokens.weight")
-        vocab_n = emb_sl.get_shape()[0]
+        emb_tbl = self._sf.get_tensor("model.embed_tokens.weight")
+        vocab_n = emb_tbl.shape[0]
         m = len(token_ids)
         if m == 1:
             tid = int(token_ids[0]) % vocab_n
-            x = np.ascontiguousarray(emb_sl[tid, :], dtype=np.float32)[None, :]
+            x = np.ascontiguousarray(emb_tbl[tid, :], dtype=np.float32)[None, :]
         else:
-            x = np.empty((m, emb_sl.get_shape()[1]), dtype=np.float32)
-            for i, raw_tid in enumerate(token_ids):
-                x[i] = emb_sl[int(raw_tid) % vocab_n, :]
+            idx = np.fromiter((int(raw_tid) % vocab_n for raw_tid in token_ids), dtype=np.int64, count=m)
+            x = np.ascontiguousarray(emb_tbl[idx, :], dtype=np.float32)
+        source_arch = str(cfg.get("source_architecture") or "").strip().lower()
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        if bool(cfg.get("embed_rms_norm", source_arch == "muse-glimmer")):
+            # Muse-Glimmer applies unweighted unit RMSNorm to token embeddings (NO sqrt(d) scale).
+            x = _rms_norm(x, None, eps)
+        else:
+            # Gemma-family models scale embeddings by sqrt(hidden_size) at the input.
+            emb_scale = float(cfg.get("embedding_scale", 1.0) or 1.0)
+            if emb_scale != 1.0:
+                x = x * np.float32(emb_scale)
 
         stats_acc = {"npu_kernel_us": 0.0, "npu_total_us": 0.0, "npu_dispatches": 0.0}
         n_layers = int(cfg["num_hidden_layers"])
@@ -712,6 +884,13 @@ class GenericNpuEngine:
             eps = float(cfg.get("rms_norm_eps", 1e-6))
             x_last = _rms_norm(x[-1:, :], self._get_f32("model.norm.weight"), eps)
             logits = self._linear_batch(x_last, "lm_head.weight", stats_acc)[0]
+            # Gemma-family output head: explicit logit scale, then tanh softcapping.
+            logit_scale = float(cfg.get("logit_scale", 1.0) or 1.0)
+            if logit_scale != 1.0:
+                logits = logits * np.float32(logit_scale)
+            softcap = float(cfg.get("final_logit_softcapping", 0.0) or 0.0)
+            if softcap > 0:
+                logits = np.float32(softcap) * np.tanh(logits / np.float32(softcap))
         return logits, stats_acc
 
     def _choose_ram_prefix_slot(
@@ -790,7 +969,7 @@ class GenericNpuEngine:
         with self._lock:
             self._cancel_event.clear()
             if not self.is_loaded:
-                self._sf = safe_open(str(self.q4nx_path), framework="numpy", device="cpu")
+                self._sf = _MmapSafetensors(self.q4nx_path)
                 self._available_keys = set(self._sf.keys())
                 self._config = self._read_config_meta()
                 self._true_shapes = self._config.get("true_shapes") or {}
@@ -806,14 +985,26 @@ class GenericNpuEngine:
 
             assert self._tokenizer is not None
             tok = self._tokenizer
-            prompt_ids = tok.format_chat(
-                messages,
-                enable_thinking=enable_thinking,
-                tools=tools,
-                tool_choice=tool_choice,
-            )
+            prompt_ids = None
+            if tok.im_start_id is None and tok.chat_template:
+                # Non-ChatML model: render its native template (correct turn markers,
+                # system preamble, and generation prompt) instead of Qwen4's format.
+                native_tools = tools if (tools and tool_choice != "none") else None
+                prompt_ids = tok.render_native_chat(
+                    messages,
+                    tools=native_tools,
+                    tool_choice=tool_choice,
+                    enable_thinking=enable_thinking,
+                )
             if not prompt_ids:
-                prompt_ids = [tok.im_start_id]
+                prompt_ids = tok.format_chat(
+                    messages,
+                    enable_thinking=enable_thinking,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                )
+            if not prompt_ids:
+                prompt_ids = [tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id]
 
             ctx_limit = self._loaded_context_length or self.recommended_context_length
             if len(prompt_ids) >= ctx_limit:
@@ -1008,6 +1199,52 @@ class GenericNpuEngine:
             decode_npu_ms = 0.0
             pos = total_prompt
 
+            is_muse_protocol = (
+                str(self._config.get("source_architecture") or "").strip().lower() == "muse-glimmer"
+                or ("<|message|>" in tok.encoder and "<|eom|>" in tok.encoder)
+            )
+            keep_special_tokens = (
+                frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>", "<|start|>", "<|message|>", "<|eom|>"})
+                if is_muse_protocol
+                else frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>"})
+            )
+
+            def _normalize_muse_stream(raw: str) -> str:
+                # Convert Muse-Glimmer's ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`
+                # into standard `<think>...</think>` + visible response text so Hearth's UI and
+                # OpenAI streaming parser display reasoning and final answers cleanly.
+                out = raw
+                if out.startswith(" to=self<|message|>"):
+                    out = "<think>" + out[len(" to=self<|message|>"):]
+                elif out.startswith("to=self<|message|>"):
+                    out = "<think>" + out[len("to=self<|message|>"):]
+                elif out.startswith(" to=user<|message|>"):
+                    out = out[len(" to=user<|message|>"):]
+                elif out.startswith("to=user<|message|>"):
+                    out = out[len("to=user<|message|>"):]
+                elif out in (" ", " to", " to=", " to=self", " to=user", "to", "to=", "to=self", "to=user"):
+                    return ""
+                out = out.replace("<|eom|><|start|>assistant to=user<|message|>", "</think>")
+                out = out.replace("<|eom|><|start|>assistant to=self<|message|>", "\n")
+                out = out.replace("<|eom|><|start|>assistant", "</think>")
+                out = out.replace("<|eom|>", "</think>")
+                # Hide incomplete trailing Muse transition prefixes until resolved.
+                for partial in (
+                    "<|start|>assistant to=user<|message|>",
+                    "<|start|>assistant to=user",
+                    "<|start|>assistant to=",
+                    "<|start|>assistant to",
+                    "<|start|>assistant",
+                    "<|start|>",
+                ):
+                    if out.endswith(partial):
+                        out = out[: -len(partial)]
+                        break
+                out = out.replace("<|start|>assistant to=user<|message|>", "")
+                out = out.replace("<|message|>", "")
+                out = out.replace("<|start|>", "")
+                return out
+
             if not cancelled:
                 for step in range(effective_max_tokens):
                     if self._cancel_event.is_set():
@@ -1032,11 +1269,15 @@ class GenericNpuEngine:
                     full_text = tok.decode(
                         generated_ids,
                         skip_special=True,
-                        keep_special=frozenset({"<tool_call>", "</tool_call>", "<think>", "</think>"}),
+                        keep_special=keep_special_tokens,
                     )
-                    delta = full_text[len(prev_text):]
-                    prev_text = full_text
-                    yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
+                    if is_muse_protocol:
+                        full_text = _normalize_muse_stream(full_text)
+                    delta = full_text[len(prev_text):] if len(full_text) >= len(prev_text) else ""
+                    if len(full_text) >= len(prev_text):
+                        prev_text = full_text
+                    if delta:
+                        yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
                     if self._cancel_event.is_set():
                         finish_reason = "cancelled"
                         break

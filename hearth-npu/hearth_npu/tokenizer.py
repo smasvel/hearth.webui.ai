@@ -47,10 +47,18 @@ class Qwen4Tokenizer:
         self.im_end_id: int | None = self.encoder.get("<|im_end|>")
         self.eot_id: int | None = self.encoder.get("<|endoftext|>")
         self.stop_token_ids: set[int] = {self.eos_token_id}
-        for stop_tok in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "</s>"):
+        for stop_tok in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "</s>", "<|eot|>"):
             sid = self.encoder.get(stop_tok)
             if sid is not None:
                 self.stop_token_ids.add(sid)
+
+        # Native HF Jinja chat template (copied from GGUF metadata by the converter).
+        # Models whose turn markers are not ChatML (e.g. Muse-Glimmer's
+        # <|start|>/<|message|>/<|eot|>) must be rendered with their own template.
+        ct = data.get("chat_template") or ""
+        if isinstance(ct, list):
+            ct = next((e.get("template", "") for e in ct if isinstance(e, dict) and e.get("template")), "")
+        self.chat_template: str = ct if isinstance(ct, str) else ""
 
         self.bpe_ranks: dict[tuple[str, str], int] = {}
         for rank, merge in enumerate(data.get("merges", [])):
@@ -308,6 +316,76 @@ class Qwen4Tokenizer:
                     )
                 )
         return ids
+
+    def render_native_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        enable_thinking: bool = False,
+        add_generation_prompt: bool = True,
+    ) -> list[int] | None:
+        """Render the model's own Jinja chat template and tokenize the result.
+
+        Returns None when no native template is stored. Tool-call arguments are
+        normalized from JSON strings to dicts, as HF chat templates expect.
+        """
+        if not self.chat_template:
+            return None
+        import jinja2
+        from jinja2.sandbox import SandboxedEnvironment
+        from datetime import datetime
+
+        def _raise(msg: str):
+            raise ValueError(msg)
+
+        env = SandboxedEnvironment(undefined=jinja2.ChainableUndefined)
+        env.globals["raise_exception"] = _raise
+        env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
+        norm: list[dict[str, Any]] = []
+        for msg in messages:
+            m = dict(msg)
+            if isinstance(m.get("tool_calls"), list):
+                tcs = []
+                for tc in m["tool_calls"]:
+                    tc = dict(tc)
+                    fn = dict(tc.get("function") or {})
+                    if isinstance(fn.get("arguments"), str):
+                        try:
+                            fn["arguments"] = json.loads(fn["arguments"])
+                        except ValueError:
+                            pass
+                    tc["function"] = fn
+                    tcs.append(tc)
+                m["tool_calls"] = tcs
+            norm.append(m)
+        bos = self.decoder[self.bos_token_id] if self.bos_token_id is not None else ""
+        eos = self.decoder[self.eos_token_id] if self.eos_token_id is not None else ""
+        text = env.from_string(self.chat_template).render(
+            messages=norm,
+            tools=tools,
+            tool_choice=tool_choice,
+            enable_thinking=enable_thinking,
+            reasoning_strength="high" if enable_thinking else "low",
+            add_generation_prompt=add_generation_prompt,
+            bos_token=bos,
+            eos_token=eos,
+            pad_token="",
+            date_string=datetime.now().strftime("%d %b %Y"),
+        )
+        # Muse-Glimmer turns end with `<|start|>assistant` and expect ` to=self<|message|>`
+        # (internal thinking) or ` to=user<|message|>` (direct reply). When thinking is off
+        # and no tools are active, prefill ` to=user<|message|>` to answer directly.
+        if (
+            add_generation_prompt
+            and not enable_thinking
+            and not tools
+            and text.endswith("<|start|>assistant")
+            and "<|message|>" in self.encoder
+        ):
+            text = text + " to=user<|message|>"
+        return self.encode(text, allow_special=True)
 
     def format_chat(
         self,

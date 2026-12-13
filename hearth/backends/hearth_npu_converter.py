@@ -786,7 +786,15 @@ def _convert_generic_gguf(
         writer.cleanup()
         raise
 
-    config = {
+    src_arch = (ss.architecture or target_arch).strip().lower()
+    norm_rope_arches = {
+        "muse-glimmer", "muse-spark", "llama", "mistral", "mistral3", "mistral4",
+        "deepseek", "deepseek2", "deepseek32", "granite", "granite_moe",
+        "granite_hybrid", "cohere2", "command-r", "baichuan", "internlm2",
+        "minicpm", "olmo", "chatglm", "smollm3",
+    }
+    rope_type = "norm" if src_arch in norm_rope_arches else "neox"
+    config: dict[str, Any] = {
         "architectures": ["Qwen35ForCausalLM" if target_arch == "qwen35" else "HearthDenseForCausalLM"],
         "model_type": target_arch,
         "source_architecture": ss.architecture or target_arch,
@@ -799,10 +807,11 @@ def _convert_generic_gguf(
         "intermediate_size": intermediate_size,
         "vocab_size": vocab_size,
         "max_position_embeddings": max_ctx,
-        "recommended_context_length": min(32768, max_ctx),
+        "recommended_context_length": min(65536, max_ctx),
         "rms_norm_eps": rms_eps,
         "rope_theta": rope_theta,
         "rope_dim": rope_dim,
+        "rope_type": rope_type,
         "full_attention_interval": full_attn_interval,
         "linear_conv_kernel_dim": conv_kernel,
         "linear_inner_size": ssm_inner,
@@ -822,6 +831,24 @@ def _convert_generic_gguf(
             "keep_block_in_2D": True,
         },
     }
+    sw = ss.arch_field("attention.sliding_window")
+    if isinstance(sw, (int, float)) and sw > 0:
+        config["sliding_window"] = int(sw)
+    sw_pat = ss.arch_field("attention.sliding_window_pattern")
+    if isinstance(sw_pat, (int, float)) and sw_pat > 0:
+        config["sliding_window_pattern"] = int(sw_pat)
+    softcap = ss.arch_field("final_logit_softcapping")
+    if isinstance(softcap, (int, float)) and softcap > 0:
+        config["final_logit_softcapping"] = float(softcap)
+    logit_scale = ss.arch_field("logit_scale")
+    if isinstance(logit_scale, (int, float)) and logit_scale > 0:
+        config["logit_scale"] = float(logit_scale)
+    if src_arch == "muse-glimmer":
+        config["embed_rms_norm"] = True
+        config["nope_global_layers"] = True
+        config["post_norm_eps"] = 1e-8
+    elif src_arch in ("gemma", "gemma2", "gemma3"):
+        config["embedding_scale"] = float(math.sqrt(hidden_size))
     (output_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
 
     manifest = {

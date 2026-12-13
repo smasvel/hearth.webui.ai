@@ -296,6 +296,8 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         models = discover_q4nx_models(models_dir)
         data = []
         for m in models:
+            if m.get("architecture") not in SUPPORTED_ARCHITECTURES:
+                continue
             runner = qwen4_runners.get(m["id"])
             is_loaded = bool(runner is not None and runner.is_loaded)
             loaded_ctx = runner.loaded_context_length if is_loaded and runner is not None else None

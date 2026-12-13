@@ -363,6 +363,39 @@ class HearthNpuTests(unittest.TestCase):
             self.assertTrue(disk2.has_key(key_b))
             self.assertFalse(disk2.has_key(key_a2))
 
+    def test_generic_engine_rope_norm_vs_neox_and_mmap_zero_copy(self):
+        import json as _json
+        import struct
+        import tempfile
+        from hearth_npu.generic_engine import _MmapSafetensors, _apply_rope_batch, _infer_rope_type
+
+        self.assertEqual(_infer_rope_type({"source_architecture": "muse-glimmer"}), "norm")
+        self.assertEqual(_infer_rope_type({"source_architecture": "llama"}), "norm")
+        self.assertEqual(_infer_rope_type({"source_architecture": "qwen35"}), "neox")
+
+        x = np.array([[[1.0, 2.0, 3.0, 4.0]]], dtype=np.float32)
+        y_neox = _apply_rope_batch(x, start_pos=1, rope_dim=4, theta=10000.0, rope_type="neox")
+        y_norm = _apply_rope_batch(x, start_pos=1, rope_dim=4, theta=10000.0, rope_type="norm")
+        c0, s0 = float(np.cos(1.0)), float(np.sin(1.0))
+        self.assertAlmostEqual(float(y_norm[0, 0, 0]), 1.0 * c0 - 2.0 * s0, places=5)
+        self.assertAlmostEqual(float(y_norm[0, 0, 1]), 1.0 * s0 + 2.0 * c0, places=5)
+        self.assertAlmostEqual(float(y_neox[0, 0, 0]), 1.0 * c0 - 3.0 * s0, places=5)
+        self.assertAlmostEqual(float(y_neox[0, 0, 2]), 1.0 * s0 + 3.0 * c0, places=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = Path(tmp) / "tiny.safetensors"
+            arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+            raw = arr.tobytes()
+            hdr = _json.dumps({"w": {"dtype": "F32", "shape": [3, 4], "data_offsets": [0, len(raw)]}}).encode("utf-8")
+            st_path.write_bytes(struct.pack("<Q", len(hdr)) + hdr + raw)
+            mm = _MmapSafetensors(st_path)
+            try:
+                v = mm.get_tensor("w")
+                self.assertFalse(v.flags.owndata)
+                self.assertTrue(np.array_equal(v, arr))
+            finally:
+                mm.close()
+
     def test_live_npu_execution_when_memlock_permits(self):
         ml = memlock_status()
         if not ml["ok"]:

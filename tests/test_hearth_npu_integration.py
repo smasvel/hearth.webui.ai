@@ -712,6 +712,29 @@ class HearthNpuIntegrationTests(unittest.TestCase):
         self.assertIn("Actual output:", res["detail"])
         self.assertIn("Reasoning:", res["detail"])
 
+    def test_handoff_skips_unrelated_offline_backend_on_connection_refused(self):
+        import app as webui_app
+
+        with (
+            mock.patch.object(webui_app.lms, "list_models", side_effect=webui_app.lms.LMStudioError(
+                "Could not reach LM Studio server at http://localhost:1234: [Errno 111] Connection refused"
+            )),
+            mock.patch.object(webui_app.lemonade, "list_models", return_value=[]),
+            mock.patch.object(webui_app.vllm, "list_models", return_value=[]),
+            mock.patch.object(webui_app.kobold, "list_models", return_value=[]),
+            mock.patch.object(webui_app.q38rocm, "list_models", return_value=[]),
+            mock.patch.object(webui_app.llamacpp, "list_models", return_value=[]),
+            mock.patch.object(webui_app.fastflowlm, "list_models", return_value=[]),
+            mock.patch.object(webui_app.hearth_npu, "list_models", return_value=[
+                {"id": "hearth-npu/Muse-Glimmer-30B-UD-Q4_K_XL-NPU2", "state": "not-loaded", "type": "llm", "size_gb": 28.7}
+            ]),
+        ):
+            unloaded = webui_app._unload_reasoning_models_before_load("hearth-npu/Muse-Glimmer-30B-UD-Q4_K_XL-NPU2")
+            self.assertEqual(unloaded, [])
+            # Loading a model owned by the offline backend itself must still raise.
+            with self.assertRaises(RuntimeError):
+                webui_app._unload_reasoning_models_before_load("qwen3-8b")
+
 
 if __name__ == "__main__":
     unittest.main()

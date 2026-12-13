@@ -66,7 +66,7 @@ _UPSTREAM_BACKEND = {
 _LABELS = {"lmstudio": "LM Studio", "lemonade": "Ryzen AI NPU", "vllm": "vLLM", "kobold": "KoboldCPP", "fastflowlm": "FastFlowLM", "llamacpp": "llama.cpp", "hearth_npu": "Hearth-NPU", "q38rocm": "Q38-ROCm"}
 # FastFlowLM matches flm.service and stays below the NPU kernel limit, including
 # runtime padding. Lemonade uses its own context configuration.
-_CTX = {"lmstudio": 32768, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192, "llamacpp": 16384, "hearth_npu": 32768}
+_CTX = {"lmstudio": 65536, "lemonade": 65536, "vllm": 8192, "kobold": 8192, "q38rocm": 262144, "fastflowlm": 8192, "llamacpp": 65536, "hearth_npu": 65536}
 _OUT = {"lmstudio": 8192, "lemonade": 8192, "vllm": 4096, "kobold": 4096, "fastflowlm": 4096, "llamacpp": 4096, "hearth_npu": 8192, "q38rocm": 8192}
 # Small fast LM Studio distill dedicated to OpenCode compaction summaries, so they
 # never run on the (possibly NPU-slow) session model. Provisioned by first-time
@@ -212,7 +212,9 @@ def configured_load_context(
         if support_model:
             ctx = 4096
         else:
-            ctx = _pos(default) or _CTX.get(backend, 8192)
+            ctx = _pos(default) or _CTX.get(backend, 65536)
+    if support_model and _pos(explicit) is None:
+        ctx = min(ctx, 4096)
     cap = _pos(max_context)
     if cap is not None and ctx > cap:
         ctx = cap
