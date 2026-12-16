@@ -440,7 +440,8 @@ def apply_host_size_limits(results: list[dict], profile: HostProfile | None = No
         size_gb = r.get("size_gb")
         if not isinstance(size_gb, (int, float)) or size_gb <= 0:
             continue
-        if r.get("format") == "GGUF":
+        fmt = r.get("format")
+        if fmt in ("GGUF", "MLX"):
             r["max_load_gb"] = max_load
             if size_gb > max_load:
                 r["supported"] = False
@@ -448,13 +449,13 @@ def apply_host_size_limits(results: list[dict], profile: HostProfile | None = No
                 r["supported_backends"] = []
                 r["default_backend"] = None
                 r["support_reason"] = (
-                    f"GGUF size ({size_gb:.1f} GB) exceeds this device's max loading size "
+                    f"{fmt} size ({size_gb:.1f} GB) exceeds this device's max loading size "
                     f"({max_load:.1f} GB on {host.os_label}, {host.gpu_label})."
                 )
                 r["compatibility"] = r["support_reason"]
             elif size_gb > comfortable_load:
                 r["support_reason"] = (
-                    f"{r.get('support_reason', 'Supported GGUF model.')} "
+                    f"{r.get('support_reason', f'Supported {fmt} model.')} "
                     f"(Tight fit: {size_gb:.1f} GB uses mmap/swap within {max_load:.1f} GB max loading size.)"
                 )
     return results

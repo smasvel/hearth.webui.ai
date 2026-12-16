@@ -130,7 +130,14 @@ def group_hf_tree_shards(entries: list[dict]) -> list[dict]:
             continue
         path = str(entry.get("path") or "").strip()
         low = path.lower()
-        if not low.endswith(".gguf") or "mmproj" in low:
+        leaf_low = Path(path).name.lower()
+        if (
+            not low.endswith(".gguf")
+            or "mmproj" in low
+            or leaf_low.startswith(("dflash-", "dflash_", "draft-", "draft_"))
+            or "-dflash-" in leaf_low
+            or "-draft-" in leaf_low
+        ):
             continue
         size = int(entry.get("size") or (entry.get("lfs") or {}).get("size") or 0)
         p = Path(path)

@@ -490,5 +490,103 @@ class DownloadSearchApiTests(unittest.TestCase):
         self.assertNotIn("~/.continue/config.yaml", html)
 
 
+class LMStudioDirectFallbackDownloadTests(unittest.TestCase):
+    def test_mlx_detection_handles_quant_suffixes(self):
+        from hearth.backends import lmstudio_client as lms
+
+        self.assertTrue(lms._is_mlx_target("https://huggingface.co/exa-quants/Muse-Glimmer-30B-assistant-MLX-6bit"))
+        self.assertTrue(lms._is_mlx_target("mlx-community/Llama-3.2-3B-Instruct-4bit"))
+        self.assertTrue(lms._is_mlx_target("owner/model-mlx"))
+        self.assertFalse(lms._is_mlx_target("https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF"))
+
+    def test_direct_hf_mlx_fallback_when_lms_missing(self):
+        from hearth.backends import lmstudio_client as lms
+
+        tree_resp = MagicMock()
+        tree_resp.status_code = 200
+        tree_resp.json.return_value = [
+            {"type": "file", "path": ".gitattributes", "size": 10},
+            {"type": "file", "path": "config.json", "size": 12},
+            {"type": "file", "path": "model.safetensors", "size": 16},
+        ]
+
+        def fake_get(url, **kwargs):
+            if "/api/models/" in url:
+                return tree_resp
+            data = b'{"ok": true}' if url.endswith("config.json") else b"0123456789abcdef"
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {"Content-Length": str(len(data))}
+            resp.iter_content.return_value = [data]
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch.object(lms, "LMS_CLI", "/nonexistent/lms"),
+                patch.object(lms, "LMSTUDIO_MODELS_DIR", td),
+                patch.object(lms.requests, "get", side_effect=fake_get),
+            ):
+                lines = list(
+                    lms.search_and_download(
+                        "https://huggingface.co/exa-quants/Muse-Glimmer-30B-assistant-MLX-6bit"
+                    )
+                )
+            repo_dir = Path(td) / "exa-quants" / "Muse-Glimmer-30B-assistant-MLX-6bit"
+            self.assertEqual((repo_dir / "config.json").read_bytes(), b'{"ok": true}')
+            self.assertEqual((repo_dir / "model.safetensors").read_bytes(), b"0123456789abcdef")
+            self.assertFalse((repo_dir / ".gitattributes").exists())
+            self.assertTrue(any("Saved 2 file(s)" in ln for ln in lines))
+
+    def test_fuzzy_query_still_requires_lms_when_missing(self):
+        from hearth.backends import lmstudio_client as lms
+
+        with patch.object(lms, "LMS_CLI", "/nonexistent/lms"):
+            with self.assertRaises(lms.LMStudioError) as ctx:
+                list(lms.search_and_download("llama 3"))
+        self.assertIn("lms", str(ctx.exception))
+
+    def test_apply_host_size_limits_checks_mlx_models(self):
+        mac_8gb = build_host_profile(
+            os_name="macos", arch="arm64", gpu_vendor="apple", has_metal=True, ram_gb=8.0,
+        )
+        cards = [
+            {"id": "mlx-community/Small-3B-MLX-4bit", "format": "MLX", "supported": True, "size_gb": 2.1, "supported_backends": ["lmstudio"]},
+            {"id": "exa-quants/Muse-Glimmer-30B-assistant-MLX-6bit", "format": "MLX", "supported": True, "size_gb": 22.5, "supported_backends": ["lmstudio"]},
+        ]
+        hf_search.apply_host_size_limits(cards, profile=mac_8gb)
+        self.assertTrue(cards[0]["supported"])
+        self.assertFalse(cards[1]["supported"])
+        self.assertIn("MLX size", cards[1]["support_reason"])
+
+    def test_local_disk_list_and_delete_when_lms_missing(self):
+        from hearth.backends import lmstudio_client as lms
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mlx_dir = root / "exa-quants" / "Small-MLX-4bit"
+            mlx_dir.mkdir(parents=True)
+            (mlx_dir / "model.safetensors").write_bytes(b"12345678")
+            gguf_dir = root / "unsloth" / "Only-GGUF"
+            gguf_dir.mkdir(parents=True)
+            (gguf_dir / "model-Q4_K_M.gguf").write_bytes(b"GGUF")
+
+            with (
+                patch.object(lms, "LMS_CLI", "/nonexistent/lms"),
+                patch.object(lms, "LMSTUDIO_MODELS_DIR", td),
+            ):
+                entries = lms.list_local_models()
+                self.assertEqual([e["id"] for e in entries], ["exa-quants/Small-MLX-4bit"])
+                self.assertFalse(entries[0]["loadable"])
+                self.assertTrue(entries[0]["deletable"])
+
+                lms.delete_model("exa-quants/Small-MLX-4bit")
+                self.assertFalse(mlx_dir.exists())
+                self.assertEqual(lms.list_local_models(), [])
+                # GGUF folder untouched.
+                self.assertTrue(gguf_dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

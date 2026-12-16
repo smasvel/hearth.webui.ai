@@ -20,6 +20,7 @@ from typing import Any, Iterator
 import numpy as np
 
 from hearth_npu.generic_engine import _MmapSafetensors, _kv_append, _rms_norm, _sigmoid
+from hearth_npu.gguf_direct import DirectGgufStore, inspect_gguf_model
 from hearth_npu.qwen4_engine import sample_next_token
 from hearth_npu.runtime import NpuGemmEngine
 from hearth_npu.tokenizer import Qwen4Tokenizer
@@ -102,19 +103,31 @@ def _l2_clip(x: np.ndarray, scale: np.ndarray | None, threshold: float) -> np.nd
 
 
 class Inkling2NpuEngine:
-    """Autoregressive Hearth-NPU engine for `inkling2` / `inkling2_loop` models."""
+    """Autoregressive Hearth-NPU engine for `inkling2` / `inkling2_loop` models
+    (loads both direct `.gguf` files and pre-converted `.q4nx` packages)."""
 
-    def __init__(self, npu_engine: NpuGemmEngine, *, model_dir: Path | str):
+    def __init__(
+        self,
+        npu_engine: NpuGemmEngine,
+        *,
+        model_dir: Path | str | None = None,
+        gguf_path: Path | str | None = None,
+    ):
         self.npu = npu_engine
-        self.model_dir = Path(model_dir)
+        self.gguf_path: Path | None = Path(gguf_path).expanduser().resolve() if gguf_path is not None else None
+        if self.gguf_path is not None:
+            self.model_dir = Path(model_dir) if model_dir is not None else self.gguf_path.parent
+        else:
+            assert model_dir is not None, "Either model_dir or gguf_path must be provided"
+            self.model_dir = Path(model_dir)
         self.q4nx_path = self.model_dir / "model.q4nx"
         self.cfg_path = self.model_dir / "config.json"
         self.tok_path = self.model_dir / "tokenizer.json"
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._cancel_event = threading.Event()
         self._config: dict[str, Any] = {}
         self._tokenizer: Qwen4Tokenizer | None = None
-        self._sf: _MmapSafetensors | None = None
+        self._sf: Any = None
         self._loaded_context_length: int | None = None
         self._available_keys: set[str] = set()
         self._true_shapes: dict[str, list[int]] = {}
@@ -122,6 +135,8 @@ class Inkling2NpuEngine:
 
     @property
     def is_ready(self) -> bool:
+        if self.gguf_path is not None:
+            return self.gguf_path.is_file()
         return self.q4nx_path.is_file() and self.cfg_path.is_file() and self.tok_path.is_file()
 
     @property
@@ -129,11 +144,20 @@ class Inkling2NpuEngine:
         return self._sf is not None
 
     def _read_config_meta(self) -> dict[str, Any]:
-        if not self._config and self.cfg_path.is_file():
-            try:
-                self._config = json.loads(self.cfg_path.read_text(encoding="utf-8"))
-            except ValueError:
-                self._config = {}
+        if not self._config:
+            if self.gguf_path is not None:
+                info = inspect_gguf_model(self.gguf_path) or {}
+                self._config = {
+                    "model_type": "inkling2_loop",
+                    "source_architecture": info.get("source_architecture") or "inkling2_loop",
+                    "max_position_embeddings": info.get("max_context_length"),
+                    "recommended_context_length": info.get("recommended_context_length"),
+                }
+            elif self.cfg_path.is_file():
+                try:
+                    self._config = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    self._config = {}
         return self._config
 
     @property
@@ -160,13 +184,24 @@ class Inkling2NpuEngine:
             max_ctx = self.max_context_length
             target_ctx = int(context_length) if context_length is not None else self.recommended_context_length
             target_ctx = max(512, min(target_ctx, max_ctx))
-            if self._tokenizer is None:
-                self._tokenizer = Qwen4Tokenizer(self.tok_path)
             if self._sf is None:
-                self._sf = _MmapSafetensors(self.q4nx_path)
+                if self.gguf_path is not None:
+                    store = DirectGgufStore(self.gguf_path, target_arch="inkling2_loop")
+                    self._sf = store
+                    self._config = store.config
+                    self._true_shapes = store.true_shapes
+                    self._expert_types = {k: int(v) for k, v in store.expert_ggml_types.items()}
+                    if self._tokenizer is None:
+                        self._tokenizer = Qwen4Tokenizer(store.tokenizer_data)
+                else:
+                    if self._tokenizer is None:
+                        self._tokenizer = Qwen4Tokenizer(self.tok_path)
+                    self._sf = _MmapSafetensors(self.q4nx_path)
+                    self._true_shapes = cfg.get("true_shapes") or {}
+                    self._expert_types = {k: int(v) for k, v in (cfg.get("expert_ggml_types") or {}).items()}
                 self._available_keys = set(self._sf.keys())
-                self._true_shapes = cfg.get("true_shapes") or {}
-                self._expert_types = {k: int(v) for k, v in (cfg.get("expert_ggml_types") or {}).items()}
+            elif self._tokenizer is None and self.gguf_path is None:
+                self._tokenizer = Qwen4Tokenizer(self.tok_path)
             self._loaded_context_length = target_ctx
             return {
                 "loaded": True,
@@ -487,11 +522,15 @@ class Inkling2NpuEngine:
     def _forward_tokens(self, token_ids: list[int], start_pos: int, state: dict[str, Any], *, compute_logits: bool) -> np.ndarray | None:
         cfg = self._config
         eps = float(cfg.get("rms_norm_eps", 1e-6))
-        emb_tbl = self._t("model.embed_tokens.weight")
-        vocab_n = emb_tbl.shape[0]
+        if hasattr(self._sf, "get_embedding_rows"):
+            cur = self._sf.get_embedding_rows(token_ids)
+        else:
+            emb_tbl = self._t("model.embed_tokens.weight")
+            vocab_n = emb_tbl.shape[0]
+            m = len(token_ids)
+            idx = np.fromiter((int(t) % vocab_n for t in token_ids), dtype=np.int64, count=m)
+            cur = np.ascontiguousarray(emb_tbl[idx, :], dtype=np.float32)
         m = len(token_ids)
-        idx = np.fromiter((int(t) % vocab_n for t in token_ids), dtype=np.int64, count=m)
-        cur = np.ascontiguousarray(emb_tbl[idx, :], dtype=np.float32)
         cur = _rms_norm(cur, self._t("model.embed_norm.weight"), eps)
 
         positions = np.arange(start_pos, start_pos + m, dtype=np.float32)

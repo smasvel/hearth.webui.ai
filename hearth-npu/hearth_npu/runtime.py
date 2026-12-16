@@ -124,6 +124,8 @@ def discover_q4nx_models(models_dir: Path | None = None) -> list[dict[str, Any]]
             found.append({
                 "id": entry.name,
                 "path": str(entry),
+                "format": "q4nx",
+                "gguf_path": None,
                 "model_q4nx": str(q4nx),
                 "ple_sidecar": str(ple_path) if ple_path.is_file() else None,
                 "size_gb": round(size_bytes / (1024 ** 3), 2),
@@ -136,6 +138,77 @@ def discover_q4nx_models(models_dir: Path | None = None) -> list[dict[str, Any]]
                 "has_manifest": bool(manifest),
             })
     return found
+
+
+def default_gguf_dirs() -> list[Path]:
+    """Default local directories scanned for directly loadable `.gguf` models."""
+    raw = (os.environ.get("HEARTH_NPU_GGUF_DIRS") or "").strip()
+    dirs: list[Path] = []
+    if raw:
+        for part in raw.split(os.pathsep):
+            if part.strip():
+                p = Path(part.strip()).expanduser()
+                if p not in dirs:
+                    dirs.append(p)
+        return dirs
+    for candidate in (
+        DEFAULT_HEARTH_MODELS_DIR,
+        Path.home() / ".lmstudio" / "models",
+        Path.home() / ".cache" / "huggingface" / "hub",
+    ):
+        if candidate not in dirs:
+            dirs.append(candidate)
+    return dirs
+
+
+def discover_gguf_models(gguf_dirs: list[Path | str] | Path | str | None = None) -> list[dict[str, Any]]:
+    """Scan local directories for `.gguf` models supported directly by Hearth-NPU without conversion."""
+    from hearth_npu.gguf_direct import inspect_gguf_model, is_auxiliary_gguf, is_secondary_shard
+
+    if gguf_dirs is None:
+        search_dirs = default_gguf_dirs()
+    elif isinstance(gguf_dirs, (str, Path)):
+        search_dirs = [Path(gguf_dirs).expanduser()]
+    else:
+        search_dirs = [Path(d).expanduser() for d in gguf_dirs]
+
+    found: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for root in search_dirs:
+        if not root.is_dir():
+            continue
+        try:
+            candidates = sorted(root.rglob("*.gguf"))
+        except OSError:
+            continue
+        for path in candidates:
+            if not path.is_file() or is_auxiliary_gguf(path) or is_secondary_shard(path.name):
+                continue
+            info = inspect_gguf_model(path)
+            if not info or info["id"] in seen_ids:
+                continue
+            seen_ids.add(info["id"])
+            found.append(info)
+    return found
+
+
+def discover_models(
+    models_dir: Path | str | None = None,
+    gguf_dirs: list[Path | str] | Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return both pre-converted Q4NX models and directly loadable `.gguf` models."""
+    q4nx = discover_q4nx_models(Path(models_dir) if models_dir is not None else None)
+    seen = {m["id"] for m in q4nx}
+    # When an explicit models_dir is given without explicit gguf_dirs (e.g. unit tests),
+    # also scan models_dir itself for `.gguf` files rather than leaking host-home GGUFs.
+    effective_gguf_dirs = gguf_dirs if gguf_dirs is not None else ([models_dir] if models_dir is not None else None)
+    ggufs = discover_gguf_models(effective_gguf_dirs)
+    out = list(q4nx)
+    for item in ggufs:
+        if item["id"] not in seen:
+            seen.add(item["id"])
+            out.append(item)
+    return out
 
 
 def dequant_flm_q4k_matrix(raw_blocks: np.ndarray) -> np.ndarray:

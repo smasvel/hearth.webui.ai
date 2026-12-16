@@ -512,7 +512,8 @@
       const deleteBtn = document.createElement("button");
       deleteBtn.textContent = "Delete";
       deleteBtn.className = "danger";
-      deleteBtn.title = "Remove from disk permanently";
+      deleteBtn.disabled = loaded && m.backend === "llamacpp";
+      deleteBtn.title = deleteBtn.disabled ? "Unload the model before deleting it." : "Remove from disk permanently";
       deleteBtn.onclick = () => deleteModel(m.id);
       actions.appendChild(deleteBtn);
     }
@@ -678,10 +679,9 @@
   }
 
   async function deleteModel(identifier) {
-    const ok = window.confirm(
-      `Permanently delete "${identifier}" from disk? This frees up storage (and memory, if it's ` +
-        `loaded) but can't be undone — you'd need to re-download it.`
-    );
+    const model = models.find((m) => m.id === identifier);
+    const parts = model?.part_count > 1 ? ` and all ${model.part_count} file parts` : "";
+    const ok = window.confirm(`Permanently delete "${identifier}"${parts} from disk? This cannot be undone.`);
     if (!ok) return;
     try {
       const res = await fetch("/api/models/delete", {

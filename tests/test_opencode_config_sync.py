@@ -34,6 +34,16 @@ class CompactionForWindowTests(unittest.TestCase):
 
 
 class SyncConfigTests(unittest.TestCase):
+    def test_mtx_advertises_openai_tool_capability(self):
+        with patch.object(help_data.llamacpp, "uses_mtx", return_value=True):
+            cfg = json.loads(help_data.build_opencode_config(
+                "localhost", "{test_token}", help_data._DEFAULT_PORTS,
+                {"llamacpp": ["llamacpp/tiny"]}, {}, network_label="Local"))
+        provider = cfg["provider"]["llamacpp"]
+        self.assertIn("Hearth-MTX", provider["name"])
+        self.assertTrue(provider["models"]["llamacpp/tiny"]["capabilities"]["tools"])
+
+
     def _run(self, existing, generated, raw_text=None, seed_backups=0):
         """Run the sync against a temp config; return (stdout, written dict or None,
         list of backup file names). seed_backups pre-creates that many older
@@ -246,16 +256,17 @@ class SyncConfigTests(unittest.TestCase):
         self.assertEqual(provider['models'][MODEL]['limit']['context'], 65536)
 
     def test_split_shard_models_collapse_to_single_model_in_opencode_config_and_sync(self):
-        cfg = json.loads(help_data.build_opencode_config(
-            '203.0.113.10', '{from_test_user}', help_data._DEFAULT_PORTS,
-            {'llamacpp': [
-                'llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003',
-                'llamacpp/Qwen4-35B-A3B-Q4_K_M-00002-of-00003',
-                'llamacpp/Qwen4-35B-A3B-Q4_K_M-00003-of-00003',
-            ]},
-            {'llamacpp': ['llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003']},
-            ctx_by_model={('llamacpp', 'llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003'): 65536},
-        ))
+        with patch.object(help_data.llamacpp, 'uses_mtx', return_value=False):
+            cfg = json.loads(help_data.build_opencode_config(
+                '203.0.113.10', '{from_test_user}', help_data._DEFAULT_PORTS,
+                {'llamacpp': [
+                    'llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003',
+                    'llamacpp/Qwen4-35B-A3B-Q4_K_M-00002-of-00003',
+                    'llamacpp/Qwen4-35B-A3B-Q4_K_M-00003-of-00003',
+                ]},
+                {'llamacpp': ['llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003']},
+                ctx_by_model={('llamacpp', 'llamacpp/Qwen4-35B-A3B-Q4_K_M-00001-of-00003'): 65536},
+            ))
         llama_models = cfg['provider']['llamacpp']['models']
         self.assertEqual(list(llama_models.keys()), ['llamacpp/Qwen4-35B-A3B-Q4_K_M'])
         self.assertEqual(llama_models['llamacpp/Qwen4-35B-A3B-Q4_K_M']['name'], 'Qwen4-35B-A3B-Q4_K_M - llama.cpp')

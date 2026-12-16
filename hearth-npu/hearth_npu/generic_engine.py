@@ -26,6 +26,7 @@ from typing import Any, Iterator
 import numpy as np
 from ml_dtypes import bfloat16
 
+from hearth_npu.gguf_direct import DirectGgufStore, inspect_gguf_model, strip_shard_suffix
 from hearth_npu.qwen4_engine import (
     _MAX_RAM_PREFIX_SLOTS,
     _MIN_DISK_CACHE_TOKENS,
@@ -379,18 +380,27 @@ def _gqa_attention_batch(
 
 
 class GenericNpuEngine:
-    """Autoregressive XDNA2 + AVX-512 VNNI engine for `qwen35` and `dense_transformer` Q4NX models."""
+    """Autoregressive XDNA2 + AVX-512 VNNI engine for `qwen35` and `dense_transformer` models
+    (loads both direct `.gguf` files and pre-converted `.q4nx` packages)."""
 
     def __init__(
         self,
         npu_engine: NpuGemmEngine,
         *,
-        model_dir: Path | str,
+        model_dir: Path | str | None = None,
+        gguf_path: Path | str | None = None,
         prefix_cache_dir: Path | str | None = None,
         prefix_cache_max_bytes: int | None = None,
     ):
         self.npu = npu_engine
-        self.model_dir = Path(model_dir)
+        self.gguf_path: Path | None = Path(gguf_path).expanduser().resolve() if gguf_path is not None else None
+        if self.gguf_path is not None:
+            self.model_dir = Path(model_dir) if model_dir is not None else self.gguf_path.parent
+            model_cache_name = strip_shard_suffix(self.gguf_path.name)
+        else:
+            assert model_dir is not None, "Either model_dir or gguf_path must be provided"
+            self.model_dir = Path(model_dir)
+            model_cache_name = self.model_dir.name
         self.q4nx_path = self.model_dir / "model.q4nx"
         self.cfg_path = self.model_dir / "config.json"
         self.tok_path = (
@@ -426,13 +436,15 @@ class GenericNpuEngine:
         cache_dir = (
             Path(prefix_cache_dir).expanduser()
             if prefix_cache_dir is not None
-            else (_default_prefix_cache_root() / self.model_dir.name)
+            else (_default_prefix_cache_root() / model_cache_name)
         )
         max_bytes = _default_prefix_cache_max_bytes() if prefix_cache_max_bytes is None else int(prefix_cache_max_bytes)
         self._disk_cache = _PrefixDiskCache(cache_dir, max_bytes=max_bytes, enabled=disk_enabled)
 
     @property
     def is_ready(self) -> bool:
+        if self.gguf_path is not None:
+            return self.gguf_path.is_file()
         return self.q4nx_path.is_file() and self.cfg_path.is_file() and self.tok_path.is_file()
 
     @property
@@ -440,11 +452,20 @@ class GenericNpuEngine:
         return self._sf is not None
 
     def _read_config_meta(self) -> dict[str, Any]:
-        if not self._config and self.cfg_path.is_file():
-            try:
-                self._config = json.loads(self.cfg_path.read_text(encoding="utf-8"))
-            except ValueError:
-                self._config = {}
+        if not self._config:
+            if self.gguf_path is not None:
+                info = inspect_gguf_model(self.gguf_path) or {}
+                self._config = {
+                    "model_type": info.get("architecture") or "dense_transformer",
+                    "source_architecture": info.get("source_architecture") or "",
+                    "max_position_embeddings": info.get("max_context_length"),
+                    "recommended_context_length": info.get("recommended_context_length"),
+                }
+            elif self.cfg_path.is_file():
+                try:
+                    self._config = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    self._config = {}
         return self._config
 
     @property
@@ -484,12 +505,21 @@ class GenericNpuEngine:
             else:
                 target_ctx = self.recommended_context_length
 
-            if self._tokenizer is None:
-                self._tokenizer = Qwen4Tokenizer(self.tok_path)
             if self._sf is None:
-                self._sf = _MmapSafetensors(self.q4nx_path)
+                if self.gguf_path is not None:
+                    store = DirectGgufStore(self.gguf_path)
+                    self._sf = store
+                    self._config = store.config
+                    cfg = self._config
+                    self._true_shapes = store.true_shapes
+                    if self._tokenizer is None:
+                        self._tokenizer = Qwen4Tokenizer(store.tokenizer_data)
+                else:
+                    if self._tokenizer is None:
+                        self._tokenizer = Qwen4Tokenizer(self.tok_path)
+                    self._sf = _MmapSafetensors(self.q4nx_path)
+                    self._true_shapes = cfg.get("true_shapes") or {}
                 self._available_keys = set(self._sf.keys())
-                self._true_shapes = cfg.get("true_shapes") or {}
                 self._weights_cache.clear()
                 self._f32_cache.clear()
                 self._weights_cache_bytes = 0
@@ -499,6 +529,8 @@ class GenericNpuEngine:
                     self.npu.ensure_slot("q8nx_gemm_m16_m7")
                 except Exception:
                     pass
+            elif self._tokenizer is None and self.gguf_path is None:
+                self._tokenizer = Qwen4Tokenizer(self.tok_path)
             self._loaded_context_length = target_ctx
             return {
                 "loaded": True,
@@ -862,15 +894,18 @@ class GenericNpuEngine:
     def _embed_tokens(self, token_ids: list[int]) -> np.ndarray:
         assert self._sf is not None
         cfg = self._config
-        emb_tbl = self._sf.get_tensor("model.embed_tokens.weight")
-        vocab_n = emb_tbl.shape[0]
-        m = len(token_ids)
-        if m == 1:
-            tid = int(token_ids[0]) % vocab_n
-            x = np.ascontiguousarray(emb_tbl[tid, :], dtype=np.float32)[None, :]
+        if hasattr(self._sf, "get_embedding_rows"):
+            x = self._sf.get_embedding_rows(token_ids)
         else:
-            idx = np.fromiter((int(raw_tid) % vocab_n for raw_tid in token_ids), dtype=np.int64, count=m)
-            x = np.ascontiguousarray(emb_tbl[idx, :], dtype=np.float32)
+            emb_tbl = self._sf.get_tensor("model.embed_tokens.weight")
+            vocab_n = emb_tbl.shape[0]
+            m = len(token_ids)
+            if m == 1:
+                tid = int(token_ids[0]) % vocab_n
+                x = np.ascontiguousarray(emb_tbl[tid, :], dtype=np.float32)[None, :]
+            else:
+                idx = np.fromiter((int(raw_tid) % vocab_n for raw_tid in token_ids), dtype=np.int64, count=m)
+                x = np.ascontiguousarray(emb_tbl[idx, :], dtype=np.float32)
         source_arch = str(cfg.get("source_architecture") or "").strip().lower()
         eps = float(cfg.get("rms_norm_eps", 1e-6))
         if bool(cfg.get("embed_rms_norm", source_arch == "muse-glimmer")):
@@ -1286,12 +1321,20 @@ class GenericNpuEngine:
         with self._lock:
             self._cancel_event.clear()
             if not self.is_loaded:
-                self._sf = _MmapSafetensors(self.q4nx_path)
+                if self.gguf_path is not None:
+                    store = DirectGgufStore(self.gguf_path)
+                    self._sf = store
+                    self._config = store.config
+                    self._true_shapes = store.true_shapes
+                    if self._tokenizer is None:
+                        self._tokenizer = Qwen4Tokenizer(store.tokenizer_data)
+                else:
+                    self._sf = _MmapSafetensors(self.q4nx_path)
+                    self._config = self._read_config_meta()
+                    self._true_shapes = self._config.get("true_shapes") or {}
+                    if self._tokenizer is None:
+                        self._tokenizer = Qwen4Tokenizer(self.tok_path)
                 self._available_keys = set(self._sf.keys())
-                self._config = self._read_config_meta()
-                self._true_shapes = self._config.get("true_shapes") or {}
-                if self._tokenizer is None:
-                    self._tokenizer = Qwen4Tokenizer(self.tok_path)
                 try:
                     self.npu.ensure_pool()
                     self.npu.ensure_slot("q8nx_1024_m7")

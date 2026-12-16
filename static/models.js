@@ -216,7 +216,9 @@
     const isBusy = m.id === busyModelId || m.download_state === "downloading";
     const size = fmtSize(m.size_gb);
     const partsLabel = m.part_count && m.part_count > 1 ? `${m.part_count} file parts` : "";
-    const backendLabel = loaded && m.backend !== "opencode" ? LABEL[m.backend] || m.backend : "";
+    const backendLabel = loaded && m.backend !== "opencode"
+      ? (m.native_mlx ? "Hearth MLX" : (LABEL[m.backend] || m.backend))
+      : "";
     const metaParts = [backendLabel, m.publisher, m.quantization, m.type, partsLabel, size].filter(Boolean);
     const meta = metaParts.map(esc).join(" · ");
     const c = document.createElement("div");
@@ -235,9 +237,10 @@
               ? `<span class="badge not-loaded">download failed</span>`
               : `<span class="badge not-loaded">model files missing</span>`
       : null;
+    const unavailableLabel = m.unavailable_badge || (m.backend === "lmstudio" ? "on disk · LM Studio offline" : "converted · kernels pending");
     const badge = isBusy && !isWanVideoModel
       ? `<span class="badge loading">${esc(busyLabel)}…</span>`
-      : wanBadge || `<span class="badge ${loaded ? "loaded" : "not-loaded"}">${managedAutomatically ? (loaded ? "loaded · ready" : "service unavailable") : (loaded ? "loaded" : (downloadIncomplete ? "download incomplete" : (unavailable ? "converted · kernels pending" : "not loaded")))}</span>`;
+      : wanBadge || `<span class="badge ${loaded ? "loaded" : "not-loaded"}">${managedAutomatically ? (loaded ? "loaded · ready" : "service unavailable") : (loaded ? "loaded" : (downloadIncomplete ? "download incomplete" : (unavailable ? esc(unavailableLabel) : "not loaded")))}</span>`;
     c.innerHTML =
       `<div class="model-card2-main">
         <div class="model-card2-name" title="${esc(m.id)}">${esc(m.id)}</div>
@@ -427,7 +430,10 @@
       actions.appendChild(btn("Load", "primary", () => loadModel(m.id, cardCtxInput), isBusy));
     }
     if (!managedAutomatically && !externallyManaged && m.type !== "embeddings" && m.deletable !== false) {
-      actions.appendChild(btn("Delete", "danger", () => deleteModel(m.id), isBusy));
+      const needsUnload = loaded && m.backend === "llamacpp";
+      const remove = btn("Delete", "danger", () => deleteModel(m.id), isBusy || needsUnload);
+      if (needsUnload) remove.title = "Unload the model before deleting it.";
+      actions.appendChild(remove);
     }
     if (["lemonade", "lmstudio", "q38rocm", "llamacpp", "hearth_npu"].includes(m.backend) && !NON_CHAT.includes(m.type) && m.type !== "embedding") {
       const thinkingLabel = document.createElement("label");
@@ -554,7 +560,13 @@
     // FastFlowLM) never disappear from the page when their model is loaded.
     const sections = [
       { label: "Loaded models", list: matching.filter(isLoadedLocal) },
-      ...ordered.map((g) => ({ label: g.label, list: matching.filter((m) => m.backend === g.key) })),
+      ...ordered.map((g) => {
+        const list = matching.filter((m) => m.backend === g.key);
+        const label = g.key === "lmstudio" && list.length && list.every((m) => m.native_mlx)
+          ? "Hearth MLX (Local)"
+          : g.label;
+        return { label, list };
+      }),
     ];
     for (const { label, list } of sections) {
       if (!list.length) continue;
@@ -737,10 +749,8 @@
   async function deleteModel(id) {
     if (busy || window.hearthModelTests?.isRunning()) return;
     const m = models.find((mm) => mm.id === id);
-    const lines = [`Permanently delete "${id}" from disk? Frees storage (and memory if loaded), but you'd need to re-download it.`];
-    // Each backend's delete_model() unloads first if this is the one currently being served
-    // (confirmed by reading vllm_client/kobold_client/fastflowlm_client directly) — for the
-    // on-demand three that means stopping the whole service too, same as a plain Unload does.
+    const parts = m?.part_count > 1 ? ` and all ${m.part_count} file parts` : "";
+    const lines = [`Permanently delete "${id}"${parts} from disk? This cannot be undone.`];
     if (m?.state === "loaded" && ON_DEMAND_BACKENDS.has(m.backend)) {
       lines.push(`It's currently loaded, so this also stops ${LABEL[m.backend] || m.backend}'s service first.`);
     }

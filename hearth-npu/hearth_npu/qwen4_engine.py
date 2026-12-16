@@ -19,6 +19,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 from safetensors import safe_open
 
+from hearth_npu.gguf_direct import DirectGgufStore, inspect_gguf_model, strip_shard_suffix
 from hearth_npu.qwen4_layer import (
     LazyPleTable,
     Qwen4DeltaNetState,
@@ -371,17 +372,24 @@ class Qwen4AutoregressiveEngine:
         npu_engine: NpuGemmEngine,
         *,
         model_dir: Path | str | None = None,
+        gguf_path: Path | str | None = None,
         prefer_cpp: bool = True,
         prefix_cache_dir: Path | str | None = None,
         prefix_cache_max_bytes: int | None = None,
     ):
         self.npu = npu_engine
-        self.model_dir = Path(model_dir) if model_dir else (DEFAULT_MODELS_DIR / "Qwen4-35B-A3B-NPU2")
+        self.gguf_path: Path | None = Path(gguf_path).expanduser().resolve() if gguf_path is not None else None
+        if self.gguf_path is not None:
+            self.model_dir = Path(model_dir) if model_dir is not None else self.gguf_path.parent
+            model_cache_name = strip_shard_suffix(self.gguf_path.name)
+        else:
+            self.model_dir = Path(model_dir) if model_dir else (DEFAULT_MODELS_DIR / "Qwen4-35B-A3B-NPU2")
+            model_cache_name = self.model_dir.name
         self.q4nx_path = self.model_dir / "model.q4nx"
         self.ple_path = self.model_dir / "ple_table.safetensors"
         self.tok_path = self.model_dir / "qwen4_tokenizer.json"
         self.cfg_path = self.model_dir / "config.json"
-        self.prefer_cpp = prefer_cpp
+        self.prefer_cpp = prefer_cpp and self.gguf_path is None
 
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
@@ -408,7 +416,7 @@ class Qwen4AutoregressiveEngine:
         cache_dir = (
             Path(prefix_cache_dir).expanduser()
             if prefix_cache_dir is not None
-            else (_default_prefix_cache_root() / self.model_dir.name)
+            else (_default_prefix_cache_root() / model_cache_name)
         )
         max_bytes = _default_prefix_cache_max_bytes() if prefix_cache_max_bytes is None else int(prefix_cache_max_bytes)
         self._disk_cache = _PrefixDiskCache(cache_dir, max_bytes=max_bytes, enabled=disk_enabled)
@@ -423,6 +431,8 @@ class Qwen4AutoregressiveEngine:
 
     @property
     def is_ready(self) -> bool:
+        if self.gguf_path is not None:
+            return self.gguf_path.is_file()
         return self.q4nx_path.is_file() and self.tok_path.is_file()
 
     @property
@@ -430,11 +440,20 @@ class Qwen4AutoregressiveEngine:
         return self._cpp_ctx is not None or self._sf is not None
 
     def _read_config_meta(self) -> dict[str, Any]:
-        if not self._config and self.cfg_path.is_file():
-            try:
-                self._config = json.loads(self.cfg_path.read_text(encoding="utf-8"))
-            except ValueError:
-                self._config = {}
+        if not self._config:
+            if self.gguf_path is not None:
+                info = inspect_gguf_model(self.gguf_path) or {}
+                self._config = {
+                    "model_type": "qwen4exp",
+                    "num_hidden_layers": info.get("num_hidden_layers") or 40,
+                    "max_position_embeddings": info.get("max_context_length"),
+                    "recommended_context_length": info.get("recommended_context_length"),
+                }
+            elif self.cfg_path.is_file():
+                try:
+                    self._config = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    self._config = {}
         return self._config
 
     @property
@@ -497,6 +516,12 @@ class Qwen4AutoregressiveEngine:
     def _ensure_tokenizer_and_config(self) -> None:
         if self._tokenizer is not None:
             return
+        if self.gguf_path is not None:
+            if self._sf is None:
+                self._sf = DirectGgufStore(self.gguf_path, target_arch="qwen4exp")
+            self._config = self._sf.config
+            self._tokenizer = Qwen4Tokenizer(self._sf.tokenizer_data)
+            return
         if not self.q4nx_path.is_file():
             raise FileNotFoundError(f"Qwen4 model.q4nx not found at {self.q4nx_path}")
         if not self.tok_path.is_file():
@@ -526,14 +551,30 @@ class Qwen4AutoregressiveEngine:
         return True
 
     def _ensure_python_loaded(self) -> None:
-        if self._sf is not None:
-            return
-        self._sf = safe_open(str(self.q4nx_path), framework="numpy", device="cpu")
-        if self.ple_path.is_file():
-            self._ple = LazyPleTable(self.ple_path)
-        self._output_hc_norm = _load_bf16_f32(self._sf, "model.qwen4_hc.output_hc_norm.weight")
-        self._output_hc_down = _load_bf16_f32(self._sf, "model.qwen4_hc.output_hc_down.weight")
-        self._output_hc_up = _load_bf16_f32(self._sf, "model.qwen4_hc.output_hc_up.weight")
+        if self.gguf_path is not None:
+            if self._sf is None:
+                self._sf = DirectGgufStore(self.gguf_path, target_arch="qwen4exp")
+            if self._ple is None:
+                ple_loc = self._sf.ple_location()
+                if ple_loc is not None:
+                    self._ple = LazyPleTable.from_gguf(
+                        ple_loc["path"],
+                        data_start=ple_loc["data_start"],
+                        data_nbytes=ple_loc["data_nbytes"],
+                        embed_dim=ple_loc["embed_dim"],
+                        num_buckets=ple_loc["num_buckets"],
+                        ple_cfg=ple_loc["ple_cfg"],
+                    )
+        else:
+            if self._sf is not None:
+                return
+            self._sf = safe_open(str(self.q4nx_path), framework="numpy", device="cpu")
+            if self.ple_path.is_file():
+                self._ple = LazyPleTable(self.ple_path)
+        if self._output_hc_norm is None:
+            self._output_hc_norm = _load_bf16_f32(self._sf, "model.qwen4_hc.output_hc_norm.weight")
+            self._output_hc_down = _load_bf16_f32(self._sf, "model.qwen4_hc.output_hc_down.weight")
+            self._output_hc_up = _load_bf16_f32(self._sf, "model.qwen4_hc.output_hc_up.weight")
 
     @property
     def tokenizer(self) -> Qwen4Tokenizer:
@@ -569,7 +610,12 @@ class Qwen4AutoregressiveEngine:
             if self._ple is not None:
                 self._ple.close()
                 self._ple = None
+            if self._sf is not None and hasattr(self._sf, "close"):
+                self._sf.close()
             self._sf = None
+            self._output_hc_norm = None
+            self._output_hc_down = None
+            self._output_hc_up = None
             self._lm_head_w = None
             self._loaded_context_length = None
 

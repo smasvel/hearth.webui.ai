@@ -126,6 +126,42 @@ class LazyPleTable:
         self.heads_per_ngram: int = int(self.ple_cfg.get("heads_per_ngram", 8))
         self._fp = self.path.open("rb")
 
+    @classmethod
+    def from_gguf(
+        cls,
+        shard_path: Path | str,
+        *,
+        data_start: int,
+        data_nbytes: int,
+        embed_dim: int,
+        num_buckets: int,
+        ple_cfg: dict[str, Any] | None = None,
+    ) -> "LazyPleTable":
+        """Open Qwen4's IQ4_NL PLE table directly inside a `.gguf` shard (zero conversion)."""
+        obj = cls.__new__(cls)
+        obj.path = Path(shard_path)
+        if not obj.path.is_file():
+            raise FileNotFoundError(f"GGUF shard for PLE table not found: {obj.path}")
+        obj.data_start = int(data_start)
+        obj.data_nbytes = int(data_nbytes)
+        obj.embed_dim = int(embed_dim)
+        obj.num_buckets = int(num_buckets)
+        obj.blocks_per_row = obj.embed_dim // 32
+        obj.row_bytes = obj.blocks_per_row * 18
+        if obj.num_buckets * obj.row_bytes != obj.data_nbytes:
+            raise ValueError(
+                f"Direct GGUF PLE table byte size mismatch: {obj.num_buckets}*{obj.row_bytes} != {obj.data_nbytes}"
+            )
+        obj.ple_cfg = dict(ple_cfg or {})
+        obj.multipliers = [int(v) for v in obj.ple_cfg.get("layer_multipliers", [23703573157769, 20109073645365, 8052911324071])]
+        obj.head_offsets = [int(v) for v in obj.ple_cfg.get("head_offsets", [])]
+        obj.head_vocab_sizes = [int(v) for v in obj.ple_cfg.get("head_vocab_sizes", [])]
+        obj.eos_token_id = int(obj.ple_cfg.get("eos_token_id", 248044))
+        obj.ngram_size = int(obj.ple_cfg.get("ngram_size", 3))
+        obj.heads_per_ngram = int(obj.ple_cfg.get("heads_per_ngram", 8))
+        obj._fp = obj.path.open("rb")
+        return obj
+
     def close(self) -> None:
         if self._fp and not self._fp.closed:
             self._fp.close()

@@ -561,11 +561,11 @@ def _download_worker_freeform(key: str, query: str, backend: str) -> None:
         # downloads never reach this path (api_download_model routes backend="vllm"
         # to _download_worker_structured instead — see vllm.download_model()'s
         # docstring for why it now yields structured progress dicts, not text lines).
-        downloaders = {
-            "lemonade": lemonade.search_and_download,
-        }
-        downloader = downloaders.get(backend, lms.search_and_download)
-        for line in downloader(query):
+        if backend == "lemonade":
+            stream = lemonade.search_and_download(query)
+        else:
+            stream = lms.search_and_download(query, cancelled=lambda: _download_cancelled(key))
+        for line in stream:
             with _active_downloads_lock:
                 if key in _cancelled_downloads:
                     return
@@ -2754,6 +2754,10 @@ def _abort_backend_request(backend: str | None, model_id: str | None = None) -> 
     be = _normalize_live_backend(backend, model_id)
     if be == "hearth_npu":
         return bool(hearth_npu.cancel_active(model_id))
+    if be == "llamacpp":
+        return llamacpp.cancel_active(model_id)
+    if be == "lmstudio":
+        return lms.cancel_active(model_id)
     if be == "kobold":
         try:
             resp = requests.post(f"{kobold.base_url()}/api/extra/abort", timeout=3)
@@ -3251,7 +3255,7 @@ def api_list_models():
     try:
         models = list(lms.list_models())
     except lms.LMStudioError:
-        models = []
+        models = list(lms.list_local_models())
     for m in models:
         m["backend"] = "lmstudio"
         m["enable_thinking"] = _lmstudio_model_thinking_overrides().get(m.get("id"), True)
@@ -3597,7 +3601,8 @@ def api_set_model_context():
     if value < 512:
         return jsonify({"error": "context_length must be at least 512"}), 400
     try:
-        entry = next((m for m in clients[backend].list_models() if m.get("id") == model_id), None)
+        list_fn = lms.list_models_or_local if backend == "lmstudio" else clients[backend].list_models
+        entry = next((m for m in list_fn() if m.get("id") == model_id), None)
     except Exception as exc:
         return jsonify({"error": f"Could not read the {backend} model list: {exc}"}), 502
     if entry is None:
@@ -3642,7 +3647,7 @@ def api_set_max_model_contexts():
     updated, skipped, failures = [], [], []
     for backend, client in clients.items():
         try:
-            inventory = client.list_models()
+            inventory = lms.list_models_or_local() if backend == "lmstudio" else client.list_models()
         except Exception as exc:
             failures.append({"backend": backend, "error": str(exc)})
             continue
@@ -5450,7 +5455,16 @@ def _unload_reasoning_models_before_load(requested: str, *, npu_lock_held: bool 
             # An unrelated backend whose daemon isn't listening at all (Connection refused)
             # cannot hold any model in RAM; don't let a crashed/stopped sibling service
             # (e.g. OOM-killed LM Studio) block loading models in healthy backends like Hearth-NPU.
-            if not _owns_requested(label) and _is_connection_refused(exc):
+            # When LM Studio is offline on Apple Silicon, also inspect Hearth's built-in local
+            # MLX runner so loaded local MLX models are evicted cleanly during cross-backend handoffs.
+            if label == "LM Studio" and _is_connection_refused(exc):
+                if lms.uses_local_mlx(requested) or not _owns_requested(label):
+                    if not _owns_requested(label):
+                        app.logger.warning("Skipping offline backend %s during model handoff: %s", label, exc)
+                    models = lms.list_local_models()
+                else:
+                    raise RuntimeError(f"Could not verify loaded models in {label}: {exc}") from exc
+            elif not _owns_requested(label) and _is_connection_refused(exc):
                 app.logger.warning("Skipping offline backend %s during model handoff: %s", label, exc)
                 models = []
             else:
@@ -5527,6 +5541,8 @@ def _model_load_size_gb(requested: str) -> float | None:
             models = vllm.list_models()
         elif kobold.owns_model(requested):
             models = kobold.list_models()
+        elif llamacpp.owns_model(requested):
+            models = llamacpp.list_models()
         elif q38rocm.owns_model(requested):
             models = q38rocm.list_models()
         elif lemonade.owns_model(requested):
@@ -5870,7 +5886,7 @@ def api_load_model():
         # Lemonade lists this model, so it must not fall through to LM Studio. A failed
         # list_models() snapshot (Lemonade busy) is the usual cause of the miss.
         return jsonify({"error": "Lemonade is busy and didn't return '{}' in its catalog. Try the load again in a moment.".format(model_key)}), 503
-    if not _lemonade_reachable:
+    if not _lemonade_reachable and not lms.owns_model(model_key):
         recorded = None
         try:
             recorded = model_metadata_store.downloaded_backend(model_key)
@@ -5907,7 +5923,7 @@ def api_load_model():
             # (engine still releasing GPU buffers from a previous model). Retry every
             # load, not only when another model was unloaded, so a transient failure
             # does not require the user to click Load again.
-            attempts = 3
+            attempts = 1 if lms.uses_local_mlx(model_key) else 3
             last_exc: lms.LMStudioError | None = None
             try:
                 parallel_override = int(str(body.get("parallel")).strip())
@@ -6551,7 +6567,7 @@ def _clean_partial_download_files(backend: str, model_id: str) -> tuple[int, int
         if backend == "lmstudio":
             model_dir = Path.home() / ".lmstudio" / "models" / owner / name
             if model_dir.is_dir():
-                candidates.extend(model_dir.glob("*.part"))
+                candidates.extend(model_dir.rglob("*.part"))
         if backend in ("vllm", "kobold", "lemonade"):
             cache_dirs = (
                 Path.home() / ".cache" / "huggingface" / "hub",
@@ -9050,7 +9066,7 @@ def _restore_default_model() -> None:
             else:
                 if not any(
                     entry.get("id") == model and entry.get("state") == "loaded"
-                    for entry in lms.list_models()
+                    for entry in lms.list_models_or_local()
                 ):
                     lms.load_model(model, context_length=(
                         _saved_model_context("lmstudio", model) or 32768))

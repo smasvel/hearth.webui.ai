@@ -18,10 +18,27 @@ another load, regardless of which backend or model is asking, or why memory is a
 
 from __future__ import annotations
 
+import sys
+
 import psutil
 
 _MIN_AVAILABLE_GB = 1.0
 _MODEL_LOAD_HEADROOM_GB = 1.0
+
+
+def _available_ram_gb() -> float:
+    vm = psutil.virtual_memory()
+    available_gb = vm.available / 1e9
+    if sys.platform == "darwin":
+        wired = getattr(vm, "wired", None)
+        total = getattr(vm, "total", None)
+        if isinstance(wired, (int, float)) and isinstance(total, (int, float)) and total > 0:
+            # macOS holds file-backed and purgeable caches in 'active' and reclaims
+            # or compresses them on demand for unified-memory allocations. Estimate
+            # usable headroom from non-wired RAM minus a 1.0 GB OS reserve.
+            reclaimable_gb = max(0.0, (total - wired) / 1e9 - 1.0)
+            return max(available_gb, reclaimable_gb)
+    return available_gb
 
 
 def check_available_memory(model_size_gb: float | None = None) -> str | None:
@@ -32,7 +49,7 @@ def check_available_memory(model_size_gb: float | None = None) -> str | None:
     pressure does. Deliberately checked right before the actual load call (after any
     same-backend eviction, e.g. app.py's _free_npu_except), so freed memory from that
     eviction counts toward the available figure."""
-    available_gb = psutil.virtual_memory().available / 1e9
+    available_gb = _available_ram_gb()
     required_gb = (_MIN_AVAILABLE_GB if model_size_gb is None else
                    max(_MIN_AVAILABLE_GB, float(model_size_gb) + _MODEL_LOAD_HEADROOM_GB))
     if available_gb >= required_gb:

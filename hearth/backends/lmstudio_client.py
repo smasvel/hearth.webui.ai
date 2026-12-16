@@ -14,7 +14,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from urllib.parse import urlsplit
+
 import requests
+from hearth.backends import local_mlx_client
 from hearth.models import model_test_profiles
 
 from hearth.core import compute_placement
@@ -43,7 +46,11 @@ DEFAULT_LOAD_PARALLEL = 1
 DEFAULT_OUTPUT_TOKENS = 8192
 
 _DEFAULT_BASE_URL = "http://localhost:1234"
-LMS_CLI = shutil.which("lms") or os.path.expanduser("~/.lmstudio/bin/lms")
+_DEFAULT_LMS_CLI = os.path.expanduser("~/.lmstudio/bin/lms")
+LMS_CLI = shutil.which("lms") or _DEFAULT_LMS_CLI
+_MLX_NAME_RE = re.compile(r"(?:^|[/._-])mlx(?:[/._-]|$)", re.IGNORECASE)
+_REPO_ID_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SKIP_REPO_FILES = {".gitattributes", ".gitignore", ".ds_store"}
 EMBEDDING_MODEL_ID = os.environ.get("LMSTUDIO_EMBEDDING_MODEL_ID", "text-embedding-nomic-embed-text-v1.5")
 LMSTUDIO_MODELS_DIR = os.path.realpath(os.path.expanduser("~/.lmstudio/models"))
 LMSTUDIO_MODEL_INDEX_CACHE = os.path.expanduser("~/.lmstudio/.internal/model-index-cache.json")
@@ -104,14 +111,17 @@ class LMStudioError(RuntimeError):
 
 
 def _run_lms(args: list[str], timeout: int = 120) -> str:
-    if not (os.path.isfile(LMS_CLI) and os.access(LMS_CLI, os.X_OK)):
+    cli = _resolve_lms_cli()
+    if local_mlx_client.is_loaded(identifier):
+        local_mlx_client.unload_model(identifier)
+    if not cli:
         raise LMStudioError(
             "The 'lms' CLI was not found. Install LM Studio and make sure "
             "'lms' is on PATH (or reachable at ~/.lmstudio/bin/lms)."
         )
     try:
         result = subprocess.run(
-            [LMS_CLI, *args], capture_output=True, text=True, timeout=timeout
+            [cli, *args], capture_output=True, text=True, timeout=timeout
         )
     except subprocess.TimeoutExpired as exc:
         raise LMStudioError(f"'lms {' '.join(args)}' timed out") from exc
@@ -154,12 +164,101 @@ def list_models() -> list[dict]:
     return models
 
 
+def _local_model_dir(model_id: str) -> Path | None:
+    """Resolve an `<owner>/<repo>` id strictly inside LMSTUDIO_MODELS_DIR, or None."""
+    repo = _extract_hf_repo(model_id)
+    if not repo or repo != (model_id or "").strip():
+        return None
+    root_real = os.path.realpath(LMSTUDIO_MODELS_DIR)
+    folder = os.path.realpath(os.path.join(root_real, *repo.split("/", 1)))
+    if not folder.startswith(root_real + os.sep):
+        return None
+    path = Path(folder)
+    return path if path.is_dir() else None
+
+
+def uses_local_mlx(model_key: str) -> bool:
+    """True when `model_key` should be loaded through Hearth's built-in Apple Silicon MLX runner."""
+    if local_mlx_client.is_loaded(model_key):
+        return True
+    if _resolve_lms_cli() is not None:
+        return False
+    repo_dir = _local_model_dir(model_key)
+    if repo_dir is None:
+        return False
+    info = local_mlx_client.inspect_local_repo(model_key, repo_dir)
+    return bool(info and info.get("loadable"))
+
+
+def list_local_models() -> list[dict]:
+    """Scan LMSTUDIO_MODELS_DIR on disk for downloaded non-GGUF (MLX / LookAtMyQuant /
+    safetensors) models so they remain visible, loadable (on Apple Silicon via Hearth's
+    built-in MLX runner), and deletable on the Models page even when LM Studio is not
+    installed or running. GGUF models in the same directory are already surfaced by
+    llama.cpp / Hearth-MTX."""
+    root = Path(LMSTUDIO_MODELS_DIR)
+    if not root.is_dir():
+        return []
+    active = local_mlx_client.active_model_info()
+    active_id = (active or {}).get("model")
+    models: list[dict] = []
+    try:
+        owners = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except OSError:
+        return []
+    for owner_dir in owners:
+        try:
+            repos = sorted(p for p in owner_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
+        except OSError:
+            continue
+        for repo_dir in repos:
+            model_id = f"{owner_dir.name}/{repo_dir.name}"
+            info = local_mlx_client.inspect_local_repo(model_id, repo_dir)
+            if not info:
+                continue
+            is_loaded = bool(active_id and active_id == model_id)
+            loadable = bool(info.get("loadable"))
+            entry: dict = {
+                "id": model_id,
+                "type": "llm",
+                "publisher": owner_dir.name,
+                "state": "loaded" if is_loaded else "not-loaded",
+                "size_gb": info["size_gb"],
+                "load_size_gb": info["load_size_gb"],
+                "max_context_length": info["max_context_length"],
+                "compatibility_type": info["compatibility_type"],
+                "quantization": info["quantization"],
+                "loadable": loadable,
+                "download_incomplete": bool(info.get("download_incomplete")),
+                "load_error": info.get("load_error"),
+                "unavailable_badge": info.get("unavailable_badge"),
+                "context_editable": loadable,
+                "deletable": True,
+                "testable": loadable,
+                "native_mlx": loadable,
+            }
+            if is_loaded and isinstance((active or {}).get("context_length"), int):
+                entry["loaded_context_length"] = active["context_length"]
+            models.append(entry)
+    return models
+
+
+def list_models_or_local() -> list[dict]:
+    """Return live LM Studio models, falling back to local on-disk / Hearth MLX models."""
+    try:
+        return list_models()
+    except LMStudioError:
+        return list_local_models()
+
+
 def owns_model(model_id: str) -> bool:
-    """Check the installed catalog before restoring a saved default."""
+    """Check the installed catalog (or local on-disk Hearth MLX repos when LM Studio is offline)."""
+    if local_mlx_client.is_loaded(model_id):
+        return True
     try:
         return any(m.get("id") == model_id for m in list_models())
     except LMStudioError:
-        return False
+        return any(m.get("id") == model_id for m in list_local_models())
 
 
 def default_gpu_offload(model_key: str) -> str:
@@ -176,13 +275,23 @@ def default_gpu_offload(model_key: str) -> str:
 
 def model_size_gb(model_key: str) -> float | None:
     """Best-effort installed weight size for deciding whether a second model can fit."""
-    try:
-        catalog = json.loads(_run_lms(['ls', '--json'], timeout=15))
-    except (LMStudioError, OSError, ValueError, TypeError):
-        return None
-    model = next((entry for entry in catalog if entry.get('modelKey') == model_key), None)
-    size = (model or {}).get('sizeBytes')
-    return float(size) / 1e9 if isinstance(size, (int, float)) and size > 0 else None
+    if _resolve_lms_cli() is not None:
+        try:
+            catalog = json.loads(_run_lms(['ls', '--json'], timeout=15))
+        except (LMStudioError, OSError, ValueError, TypeError):
+            catalog = None
+        if isinstance(catalog, list):
+            model = next((entry for entry in catalog if entry.get('modelKey') == model_key), None)
+            size = (model or {}).get('sizeBytes')
+            if isinstance(size, (int, float)) and size > 0:
+                return float(size) / 1e9
+    repo_dir = _local_model_dir(model_key)
+    if repo_dir is not None:
+        info = local_mlx_client.inspect_local_repo(model_key, repo_dir)
+        size = (info or {}).get("load_size_gb") or (info or {}).get("size_gb")
+        if isinstance(size, (int, float)) and size > 0:
+            return float(size)
+    return None
 
 
 def downloaded_model_keys() -> set[str] | None:
@@ -204,6 +313,20 @@ def load_model(
     gpu: str | None = None,
     parallel: int | None = None,
 ) -> None:
+    if _resolve_lms_cli() is None:
+        repo_dir = _local_model_dir(model_key)
+        if repo_dir is not None:
+            info = local_mlx_client.inspect_local_repo(model_key, repo_dir)
+            if info and info.get("loadable"):
+                try:
+                    local_mlx_client.load_model(
+                        model_key, repo_dir, context_length=context_length,
+                    )
+                except local_mlx_client.LocalMlxError as exc:
+                    raise LMStudioError(str(exc)) from exc
+                return
+            if info and info.get("load_error"):
+                raise LMStudioError(str(info["load_error"]))
     installed = downloaded_model_keys()
     if installed is not None and model_key not in installed:
         raise LMStudioError(
@@ -233,7 +356,18 @@ def load_model(
 
 
 def unload_model(identifier: str) -> None:
+    if local_mlx_client.is_loaded(identifier):
+        local_mlx_client.unload_model(identifier)
+        return
+    if _resolve_lms_cli() is None:
+        if local_mlx_client.is_loaded():
+            local_mlx_client.unload_model(identifier)
+        return
     _run_lms(["unload", identifier], timeout=60)
+
+
+def cancel_active(model_id: str | None = None) -> bool:
+    return local_mlx_client.cancel_active(model_id)
 
 
 def _resolve_model_file(identifier: str, entry: dict) -> str:
@@ -328,6 +462,31 @@ def delete_model(identifier: str) -> None:
     download's folder often holds companion files a single-file delete would silently
     orphan - `mmproj-*.gguf` for vision models, `config.json` - both present for the
     Cold-Fusion/Fable-Fusion models removed that day."""
+    cli = _resolve_lms_cli()
+    if local_mlx_client.is_loaded(identifier):
+        local_mlx_client.unload_model(identifier)
+    if not cli:
+        # Direct-disk fallback for repos downloaded without the `lms` CLI: strictly
+        # require an exact `<owner>/<repo>` directory contained under LMSTUDIO_MODELS_DIR.
+        repo = _extract_hf_repo(identifier)
+        if not repo or repo != identifier.strip():
+            raise LMStudioError(
+                "The 'lms' CLI was not found and model identifier is not a local repo folder."
+            )
+        root_real = os.path.realpath(LMSTUDIO_MODELS_DIR)
+        folder = os.path.realpath(os.path.join(root_real, *repo.split("/", 1)))
+        if not folder.startswith(root_real + os.sep) or not os.path.isdir(folder):
+            raise LMStudioError(f"'{identifier}' was not found under {LMSTUDIO_MODELS_DIR}.")
+        shutil.rmtree(folder)
+        parent = os.path.dirname(folder)
+        if parent != root_real:
+            try:
+                if not os.listdir(parent):
+                    os.rmdir(parent)
+            except OSError:
+                pass
+        return
+
     try:
         raw = _run_lms(["ls", "--json"], timeout=15)
         catalog = json.loads(raw)
@@ -365,19 +524,210 @@ def delete_model(identifier: str) -> None:
     shutil.rmtree(folder)
 
 
-def search_and_download(query: str):
+def _resolve_lms_cli() -> str | None:
+    """Return an executable `lms` binary path, or None if LM Studio CLI is not installed."""
+    if LMS_CLI and os.path.isfile(LMS_CLI) and os.access(LMS_CLI, os.X_OK):
+        return LMS_CLI
+    if LMS_CLI == _DEFAULT_LMS_CLI:
+        found = shutil.which("lms")
+        if found and os.path.isfile(found) and os.access(found, os.X_OK):
+            return found
+    return None
+
+
+def _extract_hf_repo(query: str) -> str | None:
+    """Extract `owner/repo` from a Hugging Face URL or bare repo id, or None for fuzzy names."""
+    text = (query or "").strip()
+    if not text:
+        return None
+    if text.startswith(("http://", "https://")):
+        parsed = urlsplit(text)
+        if parsed.netloc.lower() in ("huggingface.co", "www.huggingface.co", "hf.co"):
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2 and parts[0] not in ("models", "datasets", "spaces", "docs"):
+                repo = f"{parts[0]}/{parts[1]}"
+                if _REPO_ID_RE.fullmatch(repo) and parts[0] not in (".", "..") and parts[1] not in (".", ".."):
+                    return repo
+        return None
+    if _REPO_ID_RE.fullmatch(text):
+        owner, _, name = text.partition("/")
+        if owner not in (".", "..") and name not in (".", ".."):
+            return text
+    return None
+
+
+def _is_mlx_target(target: str) -> bool:
+    return bool(_MLX_NAME_RE.search(target or ""))
+
+
+def _format_bytes(num: int) -> str:
+    if num >= 1024**3:
+        return f"{num / 1024**3:.2f} GB"
+    if num >= 1024**2:
+        return f"{num / 1024**2:.1f} MB"
+    if num >= 1024:
+        return f"{num / 1024:.0f} KB"
+    return f"{num} B"
+
+
+def _download_hf_repo_direct(repo: str, cancelled=None):
+    """Download a Hugging Face repo directly into LMSTUDIO_MODELS_DIR without requiring `lms`."""
+    tree_url = f"https://huggingface.co/api/models/{repo}/tree/main"
+    yield f"LM Studio 'lms' CLI not found — downloading {repo} directly from Hugging Face…"
+    try:
+        resp = requests.get(
+            tree_url,
+            params={"recursive": "true"},
+            headers=hf_auth.auth_headers(url=tree_url),
+            timeout=20,
+        )
+        if resp.status_code in (401, 403):
+            raise LMStudioError(
+                f"Hugging Face denied access to {repo} (HTTP {resp.status_code}). "
+                "Add or verify your Hugging Face token in Settings → Backends → Hugging Face "
+                "and accept the model license on huggingface.co."
+            )
+        if resp.status_code == 404:
+            raise LMStudioError(f"Hugging Face repository '{repo}' was not found (HTTP 404).")
+        resp.raise_for_status()
+        entries = resp.json()
+    except LMStudioError:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        raise LMStudioError(f"Could not list files for {repo} on Hugging Face: {exc}") from exc
+
+    if not isinstance(entries, list):
+        raise LMStudioError(f"Unexpected Hugging Face response while listing files for {repo}.")
+
+    files: list[tuple[str, int]] = []
+    has_gguf = False
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "file":
+            continue
+        rel = str(entry.get("path") or "").strip()
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            continue
+        if Path(rel).name.lower() in _SKIP_REPO_FILES:
+            continue
+        size = int(entry.get("size") or (entry.get("lfs") or {}).get("size") or 0)
+        if rel.lower().endswith(".gguf"):
+            has_gguf = True
+        files.append((rel, size))
+
+    if not files:
+        raise LMStudioError(f"No downloadable model files found in Hugging Face repository '{repo}'.")
+
+    # For GGUF repos (non-MLX), reuse llamacpp_client's quant picker + shard downloader
+    # so we download one balanced quantization instead of every quant in the repo.
+    if has_gguf and not _is_mlx_target(repo):
+        from hearth.backends import llamacpp_client as llamacpp
+
+        last_reported = None
+        try:
+            for ev in llamacpp.download_model(repo, cancelled=cancelled):
+                fname = ev.get("file") or repo
+                pct = ev.get("percent")
+                dl = int(ev.get("bytes_downloaded") or 0)
+                tot = int(ev.get("bytes_total") or 0)
+                idx = ev.get("file_index") or 1
+                total_files = ev.get("total_files") or 1
+                bucket = (fname, int(pct) if pct is not None else -1)
+                if bucket != last_reported:
+                    last_reported = bucket
+                    size_str = f"{_format_bytes(dl)} / {_format_bytes(tot)}" if tot else _format_bytes(dl)
+                    yield f"[{idx}/{total_files}] {fname}: {pct:.1f}% ({size_str})" if pct is not None else f"[{idx}/{total_files}] {fname}: {size_str}"
+        except llamacpp.LlamaCppError as exc:
+            raise LMStudioError(str(exc)) from exc
+        if not (cancelled and cancelled()):
+            yield f"Saved GGUF files to {Path(LMSTUDIO_MODELS_DIR) / repo}"
+        return
+
+    # MLX / safetensors repo: download every model file preserving directory layout.
+    target_dir = Path(LMSTUDIO_MODELS_DIR) / repo
+    target_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = target_dir.resolve()
+    total_files = len(files)
+    total_repo_bytes = sum(sz for _, sz in files)
+    yield f"Downloading {total_files} file(s) ({_format_bytes(total_repo_bytes)}) to {target_dir}"
+
+    for idx, (rel_path, expected_size) in enumerate(files, start=1):
+        if cancelled and cancelled():
+            return
+        dest = target_dir / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if root_resolved not in dest.resolve().parents:
+            raise LMStudioError(f"Refusing unsafe file path from repository: {rel_path}")
+        if dest.is_file() and (expected_size <= 0 or dest.stat().st_size == expected_size):
+            yield f"[{idx}/{total_files}] {rel_path}: already downloaded ({_format_bytes(dest.stat().st_size)})"
+            continue
+
+        file_url = f"https://huggingface.co/{repo}/resolve/main/{rel_path}"
+        part = dest.with_name(dest.name + ".part")
+        try:
+            with requests.get(
+                file_url,
+                headers=hf_auth.auth_headers(url=file_url),
+                stream=True,
+                timeout=(15, 120),
+            ) as fresp:
+                if fresp.status_code in (401, 403):
+                    part.unlink(missing_ok=True)
+                    raise LMStudioError(
+                        f"Hugging Face denied access to {rel_path} (HTTP {fresp.status_code}). "
+                        "Add or verify your Hugging Face token in Settings → Backends → Hugging Face "
+                        "and accept the model license on huggingface.co."
+                    )
+                fresp.raise_for_status()
+                total = int(fresp.headers.get("Content-Length") or expected_size or 0)
+                downloaded = 0
+                last_pct = -5
+                with part.open("wb") as fh:
+                    for chunk in fresp.iter_content(chunk_size=1 << 20):
+                        if cancelled and cancelled():
+                            part.unlink(missing_ok=True)
+                            return
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            pct_int = int(downloaded * 100 // total)
+                            if pct_int >= last_pct + 5 or pct_int == 100:
+                                last_pct = pct_int
+                                yield (
+                                    f"[{idx}/{total_files}] {rel_path}: "
+                                    f"{pct_int}% ({_format_bytes(downloaded)} / {_format_bytes(total)})"
+                                )
+            part.replace(dest)
+            if total == 0:
+                yield f"[{idx}/{total_files}] {rel_path}: 100% ({_format_bytes(downloaded)})"
+        except LMStudioError:
+            part.unlink(missing_ok=True)
+            raise
+        except (requests.RequestException, OSError) as exc:
+            part.unlink(missing_ok=True)
+            raise LMStudioError(f"Failed downloading {rel_path} from {repo}: {exc}") from exc
+
+    yield f"Saved {total_files} file(s) to {target_dir}"
+
+
+def search_and_download(query: str, cancelled=None):
     """Search LM Studio's catalog for `query` and download the best match.
 
-    `lms get` renders an animated terminal UI (spinners, carriage-return
-    redraws), so we strip ANSI escapes and collapse consecutive duplicate
-    lines into a readable progress log instead of trying to replicate the
-    TUI. `-y` auto-approves any staff-pick / variant selection prompts so
-    this never blocks waiting for interactive input.
+    Uses `lms get` when the LM Studio CLI is installed. When `lms` is missing
+    and `query` is a Hugging Face repo ID or URL, falls back to downloading
+    directly from Hugging Face into `~/.lmstudio/models/<owner>/<repo>/`.
     """
-    if not (os.path.isfile(LMS_CLI) and os.access(LMS_CLI, os.X_OK)):
+    cli = _resolve_lms_cli()
+    if not cli:
+        repo = _extract_hf_repo(query)
+        if repo:
+            yield from _download_hf_repo_direct(repo, cancelled=cancelled)
+            return
         raise LMStudioError(
             "The 'lms' CLI was not found. Install LM Studio and make sure "
-            "'lms' is on PATH (or reachable at ~/.lmstudio/bin/lms)."
+            "'lms' is on PATH (or reachable at ~/.lmstudio/bin/lms), or paste a "
+            "Hugging Face repository ID/URL (owner/repo) to download directly."
         )
 
     # Search cards carry exact Hugging Face repo ids (owner/repo). Passing those as a
@@ -386,12 +736,12 @@ def search_and_download(query: str):
     # own CLI help explicitly requires a *full URL* for direct Hugging Face downloads.
     # Convert exact repo ids here; free-form names without a slash keep fuzzy resolution.
     target = query.strip()
-    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target):
+    if _REPO_ID_RE.fullmatch(target):
         target = f"https://huggingface.co/{target}"
 
-    fmt_flag = "--mlx" if ("mlx-community/" in target.lower() or target.lower().endswith("-mlx")) else "--gguf"
+    fmt_flag = "--mlx" if _is_mlx_target(target) else "--gguf"
     proc = subprocess.Popen(
-        [LMS_CLI, "get", target, fmt_flag, "-y"],
+        [cli, "get", target, fmt_flag, "-y"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -449,12 +799,33 @@ def chat_stream(
     frequency_penalty: float | None = 0.3,
     tools: list[dict] | None = None,
     parallel_tool_calls: bool | None = None,
+    enable_thinking: bool | None = None,
+    chat_template_kwargs: dict | None = None,
+    **options,
 ):
-    """Yield raw SSE 'data: ...' lines proxied from LM Studio's chat endpoint.
+    """Yield raw SSE 'data: ...' lines proxied from LM Studio's chat endpoint, or
+    from Hearth's built-in Apple Silicon MLX runner when the model is loaded locally.
 
     frequency_penalty defaults on (mild, 0.3) — see lemonade_client.chat_stream()'s
     docstring for why (a real report of repetition-loop degeneration surfaced that
     neither backend was ever sent any repetition guard at all). Pass None to disable."""
+    if local_mlx_client.is_loaded(model):
+        try:
+            yield from local_mlx_client.chat_stream(
+                messages,
+                model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                frequency_penalty=frequency_penalty,
+                tools=tools,
+                parallel_tool_calls=parallel_tool_calls,
+                enable_thinking=enable_thinking,
+                chat_template_kwargs=chat_template_kwargs,
+                **options,
+            )
+            return
+        except local_mlx_client.LocalMlxError as exc:
+            raise LMStudioError(str(exc)) from exc
     payload = {
         "model": model,
         "messages": messages,
@@ -466,6 +837,10 @@ def chat_stream(
         payload["max_tokens"] = max_tokens
     if frequency_penalty:
         payload["frequency_penalty"] = frequency_penalty
+    if enable_thinking is not None:
+        payload["enable_thinking"] = enable_thinking
+    if chat_template_kwargs is not None:
+        payload["chat_template_kwargs"] = chat_template_kwargs
     if tools:
         payload["tools"] = tools
         if parallel_tool_calls is not None:

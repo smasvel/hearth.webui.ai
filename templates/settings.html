@@ -322,7 +322,7 @@
                 <div id="settings-backend-llamacpp" class="console-card settings-backend-panel"
                      role="tabpanel" data-backend-panel="llamacpp" hidden>
                   <div class="settings-card-head">
-                    <h2>llama.cpp (llama-server)</h2>
+                    <h2>GGUF runtime · llama.cpp or Hearth-MTX</h2>
                     <span class="settings-kind-badge">Local backend</span>
                   </div>
                   <p class="hint settings-card-intro">
@@ -345,9 +345,15 @@
                     <h3>Runtime paths</h3>
                     <div class="settings-field-grid">
                       <label class="settings-field">
-                        <span class="settings-field-label">llama-server binary</span>
-                        <input id="settings-llamacpp-binary" class="panel-input" type="text"
+                        <span class="settings-field-label">Runtime executable</span>
+                        <input list="gguf-runtime-options" id="settings-llamacpp-binary" class="panel-input" type="text"
                                placeholder="llama-server (from PATH)" autocomplete="off" spellcheck="false" />
+                        <datalist id="gguf-runtime-options">
+                          <option value="llama-server">llama.cpp</option>
+                          <option value="hearth-mtx">Hearth-MTX · managed service</option>
+                          <option value="hearth-mtx-api">Hearth-MTX · existing server</option>
+                        </datalist>
+                        <span class="hint">Use hearth-mtx-api with a running Hearth-MTX server at the base URL. Use hearth-mtx to launch it through systemd.</span>
                       </label>
                       <label class="settings-field">
                         <span class="settings-field-label">Model folders (OS path-separated)</span>

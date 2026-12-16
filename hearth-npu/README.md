@@ -1,6 +1,6 @@
 # Hearth-NPU
 
-Custom open-source **AMD Ryzen AI NPU2 (AIE2P / XDNA2)** kernel & OpenAI-compatible inference backend built to run Qwen4 (`qwen4exp`), Qwen3.5 (`qwen35`), and dense transformer (`dense_transformer`) Q4NX models directly on `/dev/accel/accel0` via **MLIR-AIE (IRON)**, **Peano (`llvm-aie`)**, and **XRT**.
+Custom open-source **AMD Ryzen AI NPU2 (AIE2P / XDNA2)** kernel & OpenAI-compatible inference backend built to run Qwen4 (`qwen4exp`), Qwen3.5 (`qwen35`), Inkling-2 (`inkling2_loop`), and dense transformer (`dense_transformer`) models directly from `.gguf` files (zero offline conversion) or pre-converted `.q4nx` packages on `/dev/accel/accel0` via **MLIR-AIE (IRON)**, **Peano (`llvm-aie`)**, and **XRT**.
 
 ## Architecture
 
@@ -12,7 +12,8 @@ Custom open-source **AMD Ryzen AI NPU2 (AIE2P / XDNA2)** kernel & OpenAI-compati
 | MLIR-AIE IRON Dataflow | `kernels/build_aie2p_multicore.py` | 16-core (`8×2`) & 32-core (`8×4`) MemTile `.split()`/`.join()` + 4D Shim DMA strided graphs lowered via `aiecc` to `.xclbin` + `insts_main_sequence.bin` |
 | AIE2P FLM `Q8NX` Host-Pre-Quantized & `M=16` `mmul<8,8,8>` | `kernels/q8nx_m7_tile.cc`, `kernels/q8nx_gemm_m16_m7_tile.cc`, `kernels/build_aie2p_m7.py` | 1-BD contiguous 32-core (`8×4`) host-pre-quantized `int16` GEMV (`q8nx_1024_m7`) + native `aie::mmul<8,8,8,int8,int8,acc32>` 512 MACs/cycle batched `M=16` GEMM (`q8nx_gemm_m16_m7`, `115 GFLOP/s`) |
 | C++20 Heterogeneous XRT Pool & 40-Layer Qwen4 Runner | `include/hearth_npu.h`, `src/npu_engine.cpp`, `src/qwen4_runner.cpp` | Max-perf XRT QoS (`gops=50000`, `dma_bandwidth=100`), zero-copy pre-staged weight BOs with 2-in-flight `xrt::run` pipelining, lock-free NPU + Zen 5 `AVX512_VNNI` (`vpdpwssd`) / `AVX512_BF16` work-stealing, 8-slot LRU RAM + persistent disk KV+DeltaNet+PLE prefix caching, live `prompt_progress`, and cooperative mid-prefill/decode cancellation |
-| OpenAI Backend Server, Generic Engine, Tool Parser & Tokenizer | `hearth_npu/runtime.py`, `hearth_npu/qwen4_engine.py`, `hearth_npu/generic_engine.py`, `hearth_npu/tokenizer.py`, `hearth_npu/tool_parser.py`, `hearth_npu/server.py` | Flask OpenAI-compatible server (`/v1/models`, `/v1/load`, `/v1/unload`, `/v1/cancel`, `/v1/npu/status`, streaming SSE & JSON `/v1/chat/completions`), native Qwen4/ChatML tool calling (OpenCode Build agent), multi-folder discovery (`~/.local/share/hearth-npu/models` + `~/.config/flm/models`), `Qwen4Engine` (`qwen4exp`), `GenericNpuEngine` (`qwen35` & `dense_transformer`), and multi-format BPE tokenizer |
+| Direct GGUF Store & On-Demand AIE2P Packer | `hearth_npu/gguf_direct.py` | Zero-copy mmap GGUF reader (single & split shards, all 17 GGML quant types), in-memory config/tokenizer extraction, on-demand `Q8NX`/`Q4_K` tile packing with bounded LRU RAM cache (`HEARTH_NPU_GGUF_RAM_CACHE_GB`), zero-RAM embedding/PLE row lookups, and zero-copy Inkling-2 MoE expert views |
+| OpenAI Backend Server, Generic/Inkling-2 Engines, Tool Parser & Tokenizer | `hearth_npu/runtime.py`, `hearth_npu/qwen4_engine.py`, `hearth_npu/generic_engine.py`, `hearth_npu/inkling2_engine.py`, `hearth_npu/tokenizer.py`, `hearth_npu/tool_parser.py`, `hearth_npu/server.py` | Flask OpenAI-compatible server (`/v1/models`, `/v1/load`, `/v1/unload`, `/v1/cancel`, `/v1/npu/status`, streaming SSE & JSON `/v1/chat/completions`), native Qwen4/ChatML tool calling (OpenCode Build agent), direct `.gguf` + `.q4nx` discovery (`~/.local/share/hearth-npu/models`, `~/.lmstudio/models`, `~/.cache/huggingface/hub`, `~/.config/flm/models`, `--gguf-dir`), `Qwen4Engine`, `GenericNpuEngine`, `Inkling2NpuEngine`, and multi-format BPE tokenizer |
 
 ## Build Kernels & C++ Host Engine
 
@@ -69,7 +70,7 @@ The Linux `amdxdna` driver allocates a 64 MiB `MAP_LOCKED` buffer when opening `
 
 ## Connect Hearth to `hearth-npu`
 
-Hearth includes native integration for Hearth-NPU on `http://127.0.0.1:52630` (behind `hearth-npu-shim.service` on `:13310` and Caddy on `:8450`). Discovered models in `~/.local/share/hearth-npu/models` and `~/.config/flm/models` appear in **Models → Hearth-NPU (XDNA2)** with configurable context length and thinking toggles, and local GGUF models can be converted directly from **Tools → Hearth-NPU Converter**. See `../deploy/FIRST_TIME_INSTALL.md` for full setup instructions.
+Hearth includes native integration for Hearth-NPU on `http://127.0.0.1:52630` (behind `hearth-npu-shim.service` on `:13310` and Caddy on `:8450`). Compatible `.gguf` files in `~/.local/share/hearth-npu/models`, `~/.lmstudio/models`, and `~/.cache/huggingface/hub` (or `--gguf-dir` / `HEARTH_NPU_GGUF_DIRS`) as well as pre-converted `.q4nx` packages appear automatically in **Models → Hearth-NPU (XDNA2)** with configurable context length and thinking toggles — no offline conversion step required. Optional Q4NX pre-conversion remains available in **Tools → Hearth-NPU Converter**. See `../deploy/FIRST_TIME_INSTALL.md` for full setup instructions.
 
 ## N-gram Speculative Decoding (single-request speedup)
 

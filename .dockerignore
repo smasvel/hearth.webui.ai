@@ -27,3 +27,4 @@ scratchpad_test
 *.key
 *.bak
 *.backup
+hearth-mtx/build

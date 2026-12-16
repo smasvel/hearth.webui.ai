@@ -29,13 +29,16 @@ _PRETOK_RE = re.compile(
 
 
 class Qwen4Tokenizer:
-    """Byte-level BPE tokenizer loaded from `qwen4_tokenizer.json` (extracted from GGUF metadata)."""
+    """Byte-level BPE tokenizer loaded from `tokenizer.json` or directly from GGUF metadata dict."""
 
-    def __init__(self, tokenizer_json: Path | str):
-        path = Path(tokenizer_json)
-        if not path.is_file():
-            raise FileNotFoundError(f"Qwen4 tokenizer file not found: {path}")
-        data = json.loads(path.read_text(encoding="utf-8"))
+    def __init__(self, tokenizer_json: Path | str | dict[str, Any]):
+        if isinstance(tokenizer_json, dict):
+            data = tokenizer_json
+        else:
+            path = Path(tokenizer_json)
+            if not path.is_file():
+                raise FileNotFoundError(f"Qwen4 tokenizer file not found: {path}")
+            data = json.loads(path.read_text(encoding="utf-8"))
         self.tokens: list[str] = data["tokens"]
         self.token_types: list[int] = data.get("token_type", [])
         self.encoder: dict[str, int] = {tok: i for i, tok in enumerate(self.tokens)}

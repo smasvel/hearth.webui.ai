@@ -23,7 +23,7 @@ from pathlib import Path
 
 import requests
 
-from hearth.backends import backend_broker_client, gguf_header, gguf_shards
+from hearth.backends import backend_broker_client, gguf_header, gguf_management, gguf_shards
 from hearth.core import compute_placement
 from hearth.integrations import hf_auth
 from hearth.storage import model_metadata_store, settings_store
@@ -69,7 +69,61 @@ def load_context_for(model_id: str, *, max_context: int | None = None) -> int:
 
 
 def binary_path() -> str:
-    return settings_store.get("llamacpp_binary") or "llama-server"
+    value = settings_store.get("llamacpp_binary") or "llama-server"
+    if value == "hearth-mtx":
+        return str(Path(__file__).resolve().parents[2] / "hearth-mtx" / "hearth-mtx")
+    return value
+
+
+def uses_mtx() -> bool:
+    return Path(binary_path()).name in ("hearth-mtx", "hearth-mtx-api")
+
+
+def external_mtx() -> bool:
+    return binary_path() == "hearth-mtx-api"
+
+
+def _mtx_inventory() -> list[dict]:
+    try:
+        response = requests.get(f"{base_url()}/v1/models", timeout=4)
+        response.raise_for_status()
+        entries = response.json().get("data", [])
+    except (requests.RequestException, ValueError):
+        return []
+    models = []
+    key = gguf_management.deletion_key()
+    for entry in entries:
+        if entry.get("owned_by") != "hearth-mtx":
+            continue
+        mid = _ID_PREFIX + entry["id"]
+        models.append({
+            **entry, "id": mid, "type": "llm", "publisher": "Hearth-MTX",
+            "configured_context_length": _saved_context(mid) or configured_context(),
+            "context_editable": True, "compatibility_type": "gguf",
+            "deletable": bool(key and entry.get("deletable") and entry.get("delete_challenge")), "lan_compatible": False,
+        })
+    return models
+
+
+def _mtx_control(action: str, model_id: str | None, context: int | None = None) -> None:
+    try:
+        response = requests.post(f"{base_url()}/v1/{action}",
+                                 json={"model": model_id, "context_length": context},
+                                 timeout=(5, 300))
+        if not response.ok:
+            raise LlamaCppError(f"Hearth-MTX {action} failed: {response.text[:400]}")
+    except requests.RequestException as exc:
+        raise LlamaCppError(f"Hearth-MTX {action} failed: {exc}") from exc
+
+
+def cancel_active(model_id: str | None = None) -> bool:
+    if not uses_mtx():
+        return False
+    try:
+        response = requests.post(f"{base_url()}/v1/cancel", json={"model": model_id}, timeout=4)
+        return response.ok and bool(response.json().get("cancelled"))
+    except (requests.RequestException, ValueError):
+        return False
 
 
 def _model_dirs() -> list[Path]:
@@ -152,6 +206,8 @@ def _loaded_path() -> Path | None:
 
 
 def request_model_id() -> str:
+    if external_mtx():
+        return next((m["id"] for m in _mtx_inventory() if m["state"] == "loaded"), "")
     path = _loaded_path()
     return _model_id(path) if path else _ID_PREFIX + "unknown"
 
@@ -210,6 +266,8 @@ def _catalog_downloaded(repo: str, filename: str) -> bool:
 
 
 def list_models() -> list[dict]:
+    if external_mtx():
+        return _mtx_inventory()
     served = _server_model()
     loaded = _loaded_path()
     loaded_context = (served or {}).get("meta", {}).get("n_ctx") if served else None
@@ -271,6 +329,8 @@ def _library_dir() -> str:
 def _gpu_layers(path: Path | None = None) -> str:
     """Automatically determine GPU layer offload from host hardware, binary capabilities,
     and model weight size (unless an explicit legacy override was saved)."""
+    if uses_mtx():
+        return "0"
     override = (settings_store.get("llamacpp_gpu_layers") or "").strip()
     if override:
         return override
@@ -297,6 +357,8 @@ def _systemctl(*args: str, timeout: int = 120) -> str:
 
 
 def load_model(model_id: str, context_length: int | None = None) -> None:
+    if external_mtx():
+        return _mtx_control("load", model_id, context_length or load_context_for(model_id))
     path = _path_for_id(model_id) if owns_model(model_id) else None
     if path is None:
         raise LlamaCppError(f"Unknown llama.cpp model: {model_id}")
@@ -329,6 +391,8 @@ def load_model(model_id: str, context_length: int | None = None) -> None:
 
 
 def unload_model(model_id: str | None = None) -> None:
+    if external_mtx():
+        return _mtx_control("unload", model_id)
     _systemctl("stop", timeout=60)
     if _server_model():
         raise LlamaCppError("llamacpp.service stopped, but the endpoint still serves a model.")
@@ -337,7 +401,7 @@ def unload_model(model_id: str | None = None) -> None:
 def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_penalty=None,
                 tools=None, **options):
     payload = {
-        "model": request_model_id(),
+        "model": model if external_mtx() else request_model_id(),
         "messages": messages,
         "temperature": temperature,
         "stream": True,
@@ -349,6 +413,10 @@ def chat_stream(messages, model, temperature=0.7, max_tokens=None, frequency_pen
         payload["frequency_penalty"] = frequency_penalty
     if tools:
         payload["tools"] = tools
+    if uses_mtx():
+        for key in ("top_k", "repetition_penalty", "ngram"):
+            if options.get(key) is not None:
+                payload[key] = options[key]
     for key in ("tool_choice", "parallel_tool_calls", "chat_template_kwargs", "enable_thinking",
                 "stop", "top_p", "presence_penalty", "seed", "repeat_penalty"):
         if options.get(key) is not None:
@@ -561,20 +629,30 @@ def download_model(model_id: str, cancelled=None):
 
 
 def delete_model(model_id: str) -> None:
+    if external_mtx():
+        entry = next((m for m in _mtx_inventory() if m["id"] == model_id), None)
+        if not entry or not entry["deletable"]:
+            raise LlamaCppError("Model unavailable or this Hearth-MTX server does not allow deletion.")
+        name = model_id.removeprefix(_ID_PREFIX)
+        key = gguf_management.deletion_key()
+        if not key:
+            raise LlamaCppError("Hearth-MTX deletion authorization unavailable.")
+        proof = gguf_management.signature(key, entry["delete_challenge"], name)
+        try:
+            response = requests.post(f"{base_url()}/v1/delete", json={"model":name},
+                                     headers={"X-Hearth-Delete":proof}, timeout=30, allow_redirects=False)
+            data = response.json()
+            if response.status_code != 200 or data.get("deleted") != name:
+                raise LlamaCppError(data.get("error", {}).get("message") or "Hearth-MTX deletion failed.")
+        except (requests.RequestException, ValueError) as exc:
+            raise LlamaCppError(f"Hearth-MTX deletion failed: {exc}") from exc
+        return
     path = _path_for_id(model_id) if owns_model(model_id) else None
     if path is None:
-        raise LlamaCppError(f"Unknown llama.cpp model: {model_id}")
+        raise LlamaCppError(f"Unknown GGUF model: {model_id}")
     if _loaded_path() == path and _server_model():
-        raise LlamaCppError("Unload this llama.cpp model before deleting it.")
-    if not any(_is_within(path, root) for root in _model_dirs()):
-        raise LlamaCppError("Refusing to delete a model outside the configured model folders.")
-    for target in _shard_group(path):
-        target.unlink()
-
-
-def _is_within(path: Path, root: Path) -> bool:
+        raise LlamaCppError("Unload this model before deleting it.")
     try:
-        path.resolve().relative_to(root.resolve())
-        return True
-    except (ValueError, OSError):
-        return False
+        gguf_management.delete_files(path, _model_dirs())
+    except (OSError, ValueError) as exc:
+        raise LlamaCppError(f"Could not delete GGUF model: {exc}") from exc

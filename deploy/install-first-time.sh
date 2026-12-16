@@ -3,7 +3,7 @@
 set -euo pipefail
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ ${1:-} == --help ]]; then
-  echo 'Usage: bash deploy/install-first-time.sh [--skip-browser] [--no-service] [--rebuild-agent-image] [--skip-backend-broker] [--skip-lmstudio-server] [--skip-hearth-npu] [--skip-model-download]'
+  echo 'Usage: bash deploy/install-first-time.sh [--skip-browser] [--no-service] [--rebuild-agent-image] [--skip-backend-broker] [--skip-lmstudio-server] [--skip-hearth-npu] [--skip-hearth-mtx] [--skip-model-download]'
   echo 'Lemonade and required media model downloads are mandatory; --skip-model-download skips only the optional initial chat model.'
   echo 'Additional options are passed to tools/first_time_setup.py (--help lists them).'
   exit 0
@@ -17,6 +17,7 @@ install_service=1
 install_backend_broker=1
 install_lmstudio_server=1
 install_hearth_npu=1
+install_hearth_mtx=1
 setup_args=()
 for argument in "$@"; do
   if [[ $argument == --skip-browser ]]; then
@@ -27,6 +28,8 @@ for argument in "$@"; do
     install_lmstudio_server=0
   elif [[ $argument == --skip-hearth-npu ]]; then
     install_hearth_npu=0
+  elif [[ $argument == --skip-hearth-mtx ]]; then
+    install_hearth_mtx=0
   else
     if [[ $argument == --no-service ]]; then install_service=0; fi
     setup_args+=("$argument")
@@ -81,6 +84,13 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -c 'import pypdf' || { echo 'PDF attachment support is unavailable: pypdf did not install.' >&2; exit 1; }
+if [[ $install_hearth_mtx -eq 1 && -f "$project_dir/hearth-mtx/build.sh" ]]; then
+  if command -v c++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1 || command -v g++ >/dev/null 2>&1; then
+    sh "$project_dir/hearth-mtx/build.sh" || echo 'Note: Hearth-MTX native kernel build skipped; run `sh hearth-mtx/build.sh` after installing build-essential.'
+  else
+    echo 'Note: C++ compiler not found; skipping optional Hearth-MTX native kernel build.'
+  fi
+fi
 if [[ $install_browser -eq 1 ]]; then
   if sudo -n true 2>/dev/null; then
     .venv/bin/python -m playwright install --with-deps chromium
@@ -118,7 +128,7 @@ fi
 # 127.0.0.1:13309 and `hearth-npu-shim.service` on 127.0.0.1:13310), keeping existing
 # customized `llamacpp.service` units intact and preparing the Hearth-NPU models folder.
 if [[ $install_service -eq 1 && -d /run/systemd/system ]]; then
-  mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/llamacpp" "$HOME/.local/share/hearth-npu/models"
+  mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/llamacpp" "$HOME/.local/share/hearth-npu/models" "$HOME/.lmstudio/models"
   if [[ ! -f "$HOME/.config/systemd/user/llamacpp.service" && -f "$project_dir/deploy/systemd/llamacpp.service" ]]; then
     cp "$project_dir/deploy/systemd/llamacpp.service" "$HOME/.config/systemd/user/llamacpp.service"
   fi

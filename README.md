@@ -12,7 +12,7 @@
 | Area | Capabilities |
 |---|---|
 | Chat | Streaming, saved conversations, remembered model selection, attachments, Markdown, inline charts, and HTML previews |
-| Model management | Device-aware OS/hardware compatibility checks, universal Hugging Face search (including encrypted Hugging Face credentials for gated/private repos), automatic tool-calling detection, multi-part GGUF downloads with aggregate progress, consistent `<short model name> - <backend>` labels, model upload, load/unload with Settings-enforced context windows, max/loaded context labels, per-model reasoning preferences, and **Tools → Hearth-NPU Converter** for converting local GGUF models to AMD XDNA2 Q4NX format |
+| Model management | Device-aware OS/hardware compatibility checks, universal Hugging Face search and direct downloads (including MLX, LookAtMyQuant, and multi-part GGUF repos without requiring the `lms` CLI, plus encrypted Hugging Face credentials for gated/private repos), native Apple Silicon MLX / LookAtMyQuant model loading without LM Studio, direct GGUF loading in Hearth-MTX and Hearth-NPU (no pre-conversion required), automatic tool-calling detection, consistent `<short model name> - <backend>` labels, model upload, load/unload with Settings-enforced context windows, max/loaded context labels, and per-model reasoning preferences |
 | Model evaluation | 4,600+ strictly unique, zero-clone executable model evaluations across 23 domains (compatibility, coding workflows, instruction formatting, reasoning, multi-language coding & 2,300 program solutions covering SQL and data read/write across Python, Java, Node.js, JavaScript, Groovy, C, C++, Embedded, .NET/C#, Ruby, and SQL, extraction & grounding, tool calling, safety/injection defense, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, multimodal image recognition & vision, software testing & QA, agentic workflows, and decision making), paginated & searchable test scenario catalog seeded via first-time SQL, pause/resume from interrupted or stopped runs, saved reports, and AI-assisted custom scenarios |
 | Coding agents | OpenCode tasks, live progress, workspace checkpoints, verification commands, schedules, and reusable skills |
 | Research and memory | AI-direct online research and DuckDuckGo-backed Playwright browser retrieval across chat and voice calls, searchable browse history, and cross-chat recall using local embeddings |
@@ -41,22 +41,26 @@ runtime or optional hosted provider.
 
 | Backend | Typical use | Notes |
 |---|---|---|
+| [Hearth-MTX](deploy/FIRST_TIME_INSTALL.md#hearth-mtx) | Independent GGUF inference with Apple Silicon Metal GPU decoding (single GPU command buffer per token, GPU-resident attention/recurrent state, Split-K Flash-Decoding) and packed C++ CPU kernels | Dense and MoE text models, dynamic `--models-dir` discovery, Qwen3.5 MTP, OpenCode Build tool calls, streaming reasoning, prefix caching, progress and cancellation |
+| [Hearth MLX (Apple Silicon)](deploy/FIRST_TIME_INSTALL.md#hearth-mlx-apple-silicon) | Direct local MLX and LookAtMyQuant model loading on Apple Silicon Macs without LM Studio | Managed on-demand subprocess (`mlx-lm` / `runtime_mlx`) for models under `~/.lmstudio/models`, streaming reasoning, and full memory release on unload |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | Local GGUF chat models (`llama-server`) | Single-model handling for multi-part GGUFs and live-log proxy shim |
 | [LM Studio](https://lmstudio.ai) | Local chat, GGUF, and Apple Silicon MLX models | CPU or GPU execution supported by the installed runtime |
 | [Lemonade](https://github.com/lemonade-sdk/lemonade) | Local chat, speech, image, and video models | Supports compatible CPU, GPU, and Ryzen AI NPU recipes |
 | [vLLM](https://github.com/vllm-project/vllm) | Local model serving | Connect Hearth to a configured vLLM OpenAI-compatible endpoint |
 | [KoboldCPP](https://github.com/LostRuins/koboldcpp) | Local GGUF chat models | CPU or GPU execution supported by the installed build |
 | [FastFlowLM](https://github.com/ROCm/FastFlowLM) | Ryzen AI NPU chat models | Runs as a separate host service |
-| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 Q4NX models (`qwen4exp`, `qwen35`, `dense_transformer`) | Source in `hearth-npu/`; discovers `~/.local/share/hearth-npu/models` and `~/.config/flm/models`; includes **Tools → Hearth-NPU Converter** for local GGUFs, native OpenAI tool calling (OpenCode Build agent), 8-slot LRU RAM + persistent disk KV+DeltaNet+PLE prefix caching, live `prompt_progress`, and cooperative `/v1/cancel`; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
+| Hearth-NPU | AMD XDNA2 (AIE2P) custom NPU + AVX-512 direct GGUF and Q4NX models (`qwen4exp`, `qwen35`, `dense_transformer`, `inkling2_loop`) | Source in `hearth-npu/`; loads compatible `.gguf` files directly from `~/.lmstudio/models`, `~/.cache/huggingface/hub`, and `~/.local/share/hearth-npu/models` with on-demand Q8NX/Q4K tile packing (no pre-conversion required), while retaining compatibility with pre-converted `.q4nx` packages; native OpenAI tool calling (OpenCode Build agent), 8-slot LRU RAM + persistent disk KV+DeltaNet+PLE prefix caching, live `prompt_progress`, and cooperative `/v1/cancel`; runs via `hearth-npu.service` (`:52630`) behind `hearth-npu-shim.service` (`:13310`) and Caddy (`:8450`) with configurable context length |
 | q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend served on `:8008` and Tailscale/LAN Caddy (`:8451`); see the setup guide |
 | [opencode.ai](https://opencode.ai) | Optional hosted chat and coding models | Account and plan access are managed by the provider |
+
+Admins can unload and permanently delete GGUF models from **Models** for Hearth-MTX and llama.cpp. Deleting a split model removes its listed parts together.
 
 Check each model's license and hardware requirements before downloading. See the
 [installation guide](deploy/FIRST_TIME_INSTALL.md) for backend configuration.
 
 ## Hearth-NPU: custom C++ kernels
 
-Hearth ships with **Hearth-NPU** (`hearth-npu/`), a custom open-source inference backend and kernel suite written from scratch in **C++20** and **MLIR-AIE (IRON)** to run quantized Q4NX models (`qwen4exp`, `qwen35`, and `dense_transformer`) directly on AMD Ryzen AI XDNA2 (AIE2P) `/dev/accel/accel0` hardware via **Peano (`llvm-aie`)** and **XRT**.
+Hearth ships with **Hearth-NPU** (`hearth-npu/`), a custom open-source inference backend and kernel suite written from scratch in **C++20** and **MLIR-AIE (IRON)** to run quantized models (`qwen4exp`, `qwen35`, `dense_transformer`, and `inkling2_loop`) directly from `.gguf` files (with on-demand Q8NX/Q4K tile packing and zero offline conversion) or pre-converted `.q4nx` packages on AMD Ryzen AI XDNA2 (AIE2P) `/dev/accel/accel0` hardware via **Peano (`llvm-aie`)** and **XRT**.
 
 - **AIE2P device kernels built from scratch in C++20** (`hearth-npu/kernels/*.cc`):
   - 1-column and 8-column 512-bit `aie::mac` BF16 tiled GEMM (`bf16_gemm_tile.cc`, `bf16_gemm_vec_tile.cc`)
@@ -163,16 +167,16 @@ Recorded on **December 5, 2026** through LM Studio (65,536-token context window)
 
 Prerequisites for macOS, Windows, and non-Ubuntu Linux: **Python 3.12+** and **Docker Desktop / Docker Engine**.
 
-- **Ubuntu Linux (full automated setup with systemd & media models):**
+- **Ubuntu Linux (full automated setup with systemd, Hearth-MTX build, & media models):**
   `bash deploy/install-first-time.sh`
 - **macOS and other Linux distributions (checkout or release bundle):**
-  `bash deploy/install-release.sh` (then start with `bash deploy/start-hearth.sh`)
+  `bash deploy/install-release.sh` (installs optional Apple Silicon `mlx-lm` and builds Hearth-MTX Metal/CPU kernels automatically; start Hearth with `bash deploy/start-hearth.sh` and optional Hearth-MTX with `bash deploy/start-hearth-mtx.sh`)
 - **Windows (PowerShell, checkout or release bundle):**
   `.\deploy\install-release.ps1` (then start with `.\deploy\start-hearth.ps1`)
 - **Linux Docker deployment:**
   `bash deploy/install-docker.sh`
 
-Prepackaged bundles for Linux (`.tar.gz`), macOS (`.tar.gz`), and Windows (`.zip`) are also attached to GitHub Releases. The cross-platform installer configures PostgreSQL (including all 4,623 built-in model evaluation scenarios via SQL), generates local TLS certificates, and connects to your chosen backend (`LM Studio`, `llama.cpp`, `KoboldCPP`, `vLLM`, or Linux `Lemonade`/`FastFlowLM`).
+Prepackaged bundles for Linux (`.tar.gz`), macOS (`.tar.gz`), and Windows (`.zip`) are also attached to GitHub Releases. The cross-platform installer configures PostgreSQL (including all 4,623 built-in model evaluation scenarios via SQL), generates local TLS certificates, builds Hearth-MTX where a C++ compiler is available, enables native Apple Silicon MLX loading on Apple Silicon Macs, and connects to your chosen backend (`LM Studio`, `llama.cpp / Hearth-MTX`, `KoboldCPP`, `vLLM`, or Linux `Lemonade`/`FastFlowLM`/`Hearth-NPU`).
 
 The first visit (`https://localhost:5443`) prompts you to create the administrator account. Configure at least one model backend in **Settings**, then download and load a model from **Downloads** or **Models**. See [deploy/FIRST_TIME_INSTALL.md](deploy/FIRST_TIME_INSTALL.md) for the complete installation, backend, networking, and maintenance instructions.
 

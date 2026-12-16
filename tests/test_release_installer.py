@@ -21,7 +21,7 @@ class ReleaseInstallerBackendTests(unittest.TestCase):
         )
         self.assertEqual(
             {key for key, *unused in BACKENDS.items() if "Linux" in BACKENDS[key][2]},
-            {"lmstudio", "llamacpp", "kobold", "vllm", "lemonade", "fastflowlm"},
+            {"lmstudio", "llamacpp", "kobold", "vllm", "lemonade", "fastflowlm", "hearth_npu"},
         )
 
     def test_linux_can_select_npu_backend(self):
@@ -113,12 +113,15 @@ class ReleaseInstallerAutomationTests(unittest.TestCase):
         from tools import release_installer
         with patch.dict(os.environ, {'HEARTH_RELEASE_INSTALL_IN_VENV': '0'}), \
              patch.object(release_installer.platform, 'system', return_value='Darwin'), \
+             patch.object(release_installer.platform, 'machine', return_value='arm64'), \
              patch.object(release_installer.shutil, 'which', return_value='/usr/local/bin/docker'), \
              patch.object(release_installer, '_run') as run, \
              patch.object(release_installer.subprocess, 'run') as reexec:
             release_installer.install(['--backend', 'llamacpp', '--skip-backend-install', '--no-api-key'])
         browser = [call.args[0] for call in run.call_args_list if 'playwright' in call.args[0]]
         self.assertEqual(browser[0][-3:], ['playwright', 'install', 'chromium'])
+        self.assertTrue(any('mlx-lm' in call.args[0] for call in run.call_args_list))
+        self.assertTrue(any('hearth-mtx/build.sh' in str(call.args[0]) for call in run.call_args_list))
         self.assertTrue(reexec.call_args.args[0][0].endswith('.venv/bin/python'))
 
     def test_legacy_data_blocks_runtime_and_agent_installation(self):
@@ -152,6 +155,7 @@ class ReleaseInstallerAutomationTests(unittest.TestCase):
             'deploy/install-release.sh',
             'deploy/install-release.ps1',
             'deploy/start-hearth.sh',
+            'deploy/start-hearth-mtx.sh',
             'deploy/start-hearth.ps1',
             'tools/release_installer.py',
             'tools/first_time_setup.py',

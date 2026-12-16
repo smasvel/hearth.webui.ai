@@ -34,13 +34,13 @@ from hearth_npu.generic_engine import GenericNpuEngine
 from hearth_npu.inkling2_engine import Inkling2NpuEngine
 from hearth_npu.qwen4_engine import Qwen4AutoregressiveEngine
 from hearth_npu.qwen4_layer import run_qwen4_layer_step, verify_qwen4_moe_block
-from hearth_npu.runtime import NpuGemmEngine, discover_q4nx_models
+from hearth_npu.runtime import NpuGemmEngine, discover_models, discover_q4nx_models
 from hearth_npu.tool_parser import StreamingToolCallParser, extract_tool_calls_and_reasoning
 
 SUPPORTED_ARCHITECTURES = frozenset({"qwen4exp", "qwen35", "dense_transformer", "inkling2_loop"})
 
 
-def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask:
+def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None, gguf_dirs=None) -> Flask:
     app = Flask("hearth-npu")
     npu = engine or NpuGemmEngine()
     qwen4_runners: dict[str, Qwen4AutoregressiveEngine | GenericNpuEngine] = {}
@@ -156,17 +156,19 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         log.info("stall watchdog on: interval=%.0fs warn>%.0fs cancel>%.0fs heartbeat>%.0fs (env HEARTH_NPU_WATCHDOG*)",
                  wd_interval, wd_warn_s, wd_cancel_s, wd_heartbeat_s)
 
-    def _get_runner(model_entry: dict) -> Qwen4AutoregressiveEngine | GenericNpuEngine:
+    def _get_runner(model_entry: dict) -> Qwen4AutoregressiveEngine | GenericNpuEngine | Inkling2NpuEngine:
         mid = model_entry["id"]
         runner = qwen4_runners.get(mid)
         if runner is None:
             arch = model_entry.get("architecture")
+            gguf_path = model_entry.get("gguf_path")
+            kwargs = {"gguf_path": Path(gguf_path)} if gguf_path else {"model_dir": Path(model_entry["path"])}
             if arch == "qwen4exp":
-                runner = Qwen4AutoregressiveEngine(npu, model_dir=Path(model_entry["path"]))
+                runner = Qwen4AutoregressiveEngine(npu, **kwargs)
             elif arch == "inkling2_loop":
-                runner = Inkling2NpuEngine(npu, model_dir=Path(model_entry["path"]))
+                runner = Inkling2NpuEngine(npu, **kwargs)
             else:
-                runner = GenericNpuEngine(npu, model_dir=Path(model_entry["path"]))
+                runner = GenericNpuEngine(npu, **kwargs)
             qwen4_runners[mid] = runner
         return runner
 
@@ -184,7 +186,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         return jsonify({
             "version": __version__,
             "npu": npu.status(),
-            "models": discover_q4nx_models(models_dir),
+            "models": discover_models(models_dir, gguf_dirs),
         })
 
     @app.post("/v1/npu/gemm_verify")
@@ -296,7 +298,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
     @app.get("/v1/models")
     def list_models():
         now = int(time.time())
-        models = discover_q4nx_models(models_dir)
+        models = discover_models(models_dir, gguf_dirs)
         data = []
         for m in models:
             if m.get("architecture") not in SUPPORTED_ARCHITECTURES:
@@ -317,6 +319,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
                 "loaded_context_length": loaded_ctx,
                 "hearth_npu": {
                     "architecture": m["architecture"],
+                    "format": m.get("format") or ("gguf" if m.get("gguf_path") else "q4nx"),
                     "size_gb": m["size_gb"],
                     "hidden_size": m["hidden_size"],
                     "num_hidden_layers": m["num_hidden_layers"],
@@ -334,7 +337,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         model_id = str(body.get("model") or body.get("model_name") or "").strip()
         if model_id.startswith("hearth-npu/"):
             model_id = model_id[len("hearth-npu/"):]
-        models = {m["id"]: m for m in discover_q4nx_models(models_dir)}
+        models = {m["id"]: m for m in discover_models(models_dir, gguf_dirs)}
         if not model_id or model_id not in models:
             return jsonify({
                 "ok": False,
@@ -429,7 +432,7 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None) -> Flask
         model_id = str(body.get("model") or "").strip()
         if model_id.startswith("hearth-npu/"):
             model_id = model_id[len("hearth-npu/"):]
-        models = {m["id"]: m for m in discover_q4nx_models(models_dir)}
+        models = {m["id"]: m for m in discover_models(models_dir, gguf_dirs)}
         if not model_id or model_id not in models:
             return jsonify({
                 "error": {
@@ -696,8 +699,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run Hearth-NPU OpenAI-compatible AMD NPU2 backend server.")
     parser.add_argument("--host", default=os.environ.get("HEARTH_NPU_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("HEARTH_NPU_PORT", "52630")))
+    parser.add_argument("--models-dir", default=None, help="Directory with pre-converted Q4NX model folders")
+    parser.add_argument(
+        "--gguf-dir",
+        action="append",
+        dest="gguf_dirs",
+        default=None,
+        help="Additional directory to scan for directly loadable .gguf models (repeatable)",
+    )
     args = parser.parse_args()
-    app = create_app()
+    app = create_app(models_dir=args.models_dir, gguf_dirs=args.gguf_dirs)
     app.run(host=args.host, port=args.port, threaded=True)
     return 0
 

@@ -239,6 +239,7 @@ def list_models() -> list[dict]:
             if state == "loaded" else None
         )
         configured_ctx = load_context_for(full_id, max_context=max_ctx, default=loaded_ctx or rec_ctx)
+        model_format = str(meta.get("format") or "q4nx").strip().lower()
         models.append({
             "id": full_id,
             "name": raw_id,
@@ -250,11 +251,11 @@ def list_models() -> list[dict]:
             "configured_context_length": configured_ctx,
             "max_context_length": max_ctx,
             "context_editable": True,
-            "compatibility_type": "q4nx",
+            "compatibility_type": model_format if model_format in ("gguf", "q4nx") else "q4nx",
             "architecture": meta.get("architecture") or "qwen4exp",
             "npu_target": meta.get("npu_target") or "aie2p",
             "supports_tool_calling": True,
-            "deletable": _is_owned_model_dir(raw_id),
+            "deletable": model_format != "gguf" and _is_owned_model_dir(raw_id),
             "lan_compatible": True,
         })
 
