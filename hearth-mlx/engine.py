@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 
-from codec_mtx import Codec
+from codec_mlx import Codec
 from gguf import weights
 from packed import Backend, linear
 

@@ -1,7 +1,7 @@
 """Direct zero-conversion GGUF loader and on-demand AIE2P Q8NX/Q4K packer for Hearth-NPU.
 
 Allows Hearth-NPU to discover, load, and run standard single-file or split-shard
-`.gguf` models directly (just like Hearth-MTX) without running a separate offline
+`.gguf` models directly (just like Hearth-MLX) without running a separate offline
 `GGUF -> model.q4nx` conversion step:
 
   - Memory-maps `.gguf` shard(s) directly (zero duplicate weight archive on disk).

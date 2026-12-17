@@ -47,8 +47,8 @@ prints a warning when an unexpected listener is present.
 | 8000 | vLLM OpenAI-compatible API |
 | 5001 | KoboldCPP API |
 | 13308 | KoboldCPP compatibility shim |
-| 5016 | llama.cpp / Hearth-MTX API |
-| 5017 | Hearth local MLX runtime (Apple Silicon) |
+| 5016 | llama.cpp / Hearth-MLX API |
+| 5017 | Apple MLX local runtime (Apple Silicon) |
 | 13309 | llama.cpp live-logs and metrics shim (Caddy upstream) |
 | 52625 | FastFlowLM API |
 | 52626 | FastFlowLM tool shim (Caddy upstream) |
@@ -107,13 +107,13 @@ run `.\deploy\install-release.ps1` (auto-detects `py -3`, `python`, or `python3`
 Microsoft Store stubs); on macOS and Linux run `bash deploy/install-release.sh` (auto-detects
 Python 3.12+ including Homebrew `/opt/homebrew/bin/python3` and versioned `python3.12+` binaries).
 The installer prepares Hearth's Python virtual environment, installs optional Apple Silicon
-`mlx-lm` support (pass `--skip-mlx` to opt out), builds Hearth-MTX native Metal/CPU kernels
-when a C++ compiler is available (pass `--skip-hearth-mtx` to opt out), starts PostgreSQL via
+`mlx-lm` support (pass `--skip-mlx` to opt out), builds Hearth-MLX native Metal/CPU kernels
+when a C++ compiler is available (pass `--skip-hearth-mlx` to opt out), starts PostgreSQL via
 Docker Compose, loads the schema and all 4,623 built-in model evaluation scenarios from SQL,
 generates local TLS certificates, and stores the selected backend endpoint (`LM Studio`,
-`llama.cpp / Hearth-MTX`, `KoboldCPP`, `vLLM`, or Linux `Lemonade`/`FastFlowLM`/`Hearth-NPU`)
-and optional API key in Settings. When `llama.cpp / Hearth-MTX` is selected and Hearth-MTX is
-built, start it with `bash deploy/start-hearth-mtx.sh` (auto-selects Apple Metal on Apple
+`llama.cpp / Hearth-MLX`, `KoboldCPP`, `vLLM`, or Linux `Lemonade`/`FastFlowLM`/`Hearth-NPU`)
+and optional API key in Settings. When `llama.cpp / Hearth-MLX` is selected and Hearth-MLX is
+built, start it with `bash deploy/start-hearth-mlx.sh` (auto-selects Apple Metal on Apple
 Silicon macOS and CPU on Linux). Linux setup also builds
 the isolated coding-agent image; agent execution is Linux-only. Release bundles offer optional
 runtime installation and separate model downloads. Use `--install-backends lmstudio lemonade`
@@ -1024,9 +1024,9 @@ on every backend remain unloaded after a restart; only essential support models 
 auto-loaded (embeddings, Whisper speech-to-text, kokoro text-to-speech, and Anima-Turbo
 image generation). Load a chat model from Models when you want to use it.
 
-### Hearth-MTX
+### Hearth-MLX
 
-Hearth-MTX runs one local GGUF text model at a time. Its Python decoder uses
+Hearth-MLX runs one local GGUF text model at a time. Its Python decoder uses
 NumPy for tensor math, psutil for memory checks, the tokenizers library for
 Unicode splitting and Flask for local HTTP. Use the repository Python environment
 with Python 3.10 or newer and the dependencies in `requirements.txt`.
@@ -1036,11 +1036,11 @@ Command Line Tools. On Linux use a C++ compiler with OpenMP and `_Float16`
 support. Set `CXX` to select the compiler. Rebuild after changing native sources.
 
 ```bash
-./hearth-mtx/build.sh
+./hearth-mlx/build.sh
 MODEL=./models/model.gguf
-./hearth-mtx/hearth-mtx -m "$MODEL" --inspect
-./hearth-mtx/hearth-mtx -m "$MODEL" -p "Once upon a time" -n 24
-./hearth-mtx/hearth-mtx -m "$MODEL" --port 5016 -c 2048
+./hearth-mlx/hearth-mlx -m "$MODEL" --inspect
+./hearth-mlx/hearth-mlx -m "$MODEL" -p "Once upon a time" -n 24
+./hearth-mlx/hearth-mlx -m "$MODEL" --port 5016 -c 2048
 ```
 
 | Device flag | Execution |
@@ -1050,7 +1050,7 @@ MODEL=./models/model.gguf
 | `--device metal` | Requires a macOS native build and a Metal GPU with 32-lane SIMD groups. Compiles shaders at startup and caches packed matrices on first use. |
 | `--device numpy` | Reference implementation. Expands weights to float32 in RAM. |
 
-Rebuild with `./hearth-mtx/build.sh` and restart MTX after updating the
+Rebuild with `./hearth-mlx/build.sh` and restart Hearth-MLX after updating the
 native kernels. On Apple silicon, the CPU backend uses NEON for Q4_K,
 Q5_K and Q6_K weights. Both native backends process prompts in batches
 of up to 128 tokens and use Accelerate on macOS for packed projections
@@ -1058,7 +1058,7 @@ with more than two positions. The CPU dot-product path splits activations
 into three signed bytes per value, so rounding can affect near-tied predictions.
 
 For compatible dense Qwen3.5 models on Apple silicon, run
-`./hearth-mtx/hearth-mtx -m "$MODEL" --device metal --mtp off -c 16384`.
+`./hearth-mlx/hearth-mlx -m "$MODEL" --device metal --mtp off -c 16384`.
 With n-gram speculation disabled (the default), the fast path keeps attention
 and recurrent state on the GPU and submits one command buffer per generated
 token. It supports Q4_K, Q5_K and Q6_K projections with 256-wide attention
@@ -1074,7 +1074,7 @@ tokenization, caches and GPU buffers. The default context is 2,048 tokens
 including output, capped by the model's training context.
 
 To compare greedy decoding and MTP on the same prompt, run
-`.venv/bin/python hearth-mtx/benchmark.py -m "$MODEL" --device cpu -n 24`.
+`.venv/bin/python hearth-mlx/benchmark.py -m "$MODEL" --device cpu -n 24`.
 The benchmark measures model load, warm time to first token, subsequent tokens
 per second and process peak resident memory. It checks output equality when
 MTP is available. Repeat with `--device metal` or `--device numpy` to compare.
@@ -1082,7 +1082,7 @@ MTP can reduce throughput, especially for short prompts and small models.
 
 #### Hearth and OpenCode setup
 
-Keep the unauthenticated MTX development server on loopback. For OpenCode
+Keep the unauthenticated Hearth-MLX development server on loopback. For OpenCode
 Build, use an instruction model with a tool-aware chat template and enough
 context for the tool definitions, conversation and output. The following
 example uses the same model and context in both commands. The first command
@@ -1090,13 +1090,13 @@ prints a configuration fragment. Merge it into your OpenCode configuration
 if connecting directly. The second starts the server.
 
 ```bash
-./hearth-mtx/hearth-mtx -m "$MODEL" -c 16384 --opencode-config
-./hearth-mtx/hearth-mtx -m "$MODEL" -c 16384 --device cpu --mtp off
+./hearth-mlx/hearth-mlx -m "$MODEL" -c 16384 --opencode-config
+./hearth-mlx/hearth-mlx -m "$MODEL" -c 16384 --device cpu --mtp off
 ```
 
-Select `hearth-mtx/<model stem>` in OpenCode Build. To check the connection,
+Select `hearth-mlx/<model stem>` in OpenCode Build. To check the connection,
 ask it to read a small text file and return its contents. OpenCode handles
-permissions and tool execution. MTX generates structured calls and accepts
+permissions and tool execution. Hearth-MLX generates structured calls and accepts
 the results in the next request. Only enable tools you trust.
 
 For Hearth, open **Settings → Backends → llama.cpp → Runtime executable**.
@@ -1105,19 +1105,19 @@ OpenCode provider, proxy, live logs and metrics. Hearth advertises tool support
 in the generated OpenCode configuration. Refresh that configuration after
 switching runtimes. Keep the same `llamacpp/` model IDs in existing workflows.
 
-- Choose `hearth-mtx-api` for a running server on macOS or Linux. Set the
+- Choose `hearth-mlx-api` for a running server on macOS or Linux. Set the
   base URL to `http://127.0.0.1:5016` for the default port. Models uses HTTP
   for inventory, loading, unloading, deletion and cancellation. Start with
-  `bash deploy/start-hearth-mtx.sh` (or `./hearth-mtx/hearth-mtx --models-dir "$HOME/.lmstudio/models" -c 16384`)
+  `bash deploy/start-hearth-mlx.sh` (or `./hearth-mlx/hearth-mlx --models-dir "$HOME/.lmstudio/models" -c 16384`)
   to discover models without preloading one. Repeat `--models-dir` for additional folders
-  and use distinct model names; Hearth-MTX rescans configured folders dynamically on every
+  and use distinct model names; Hearth-MLX rescans configured folders dynamically on every
   `/v1/models`, `/v1/load`, `/v1/delete`, and completion request, so newly downloaded GGUFs
   appear immediately without restarting the server.
-- Choose `hearth-mtx` to let the Linux user service launch the bundled runtime.
+- Choose `hearth-mlx` to let the Linux user service launch the bundled runtime.
   Follow the service setup below. Keep parallelism at 1. Stop any standalone
   server on the same port first. GPU-layer flags are disabled automatically.
 
-#### Delete a GGUF model in Hearth-MTX or llama.cpp
+#### Delete a GGUF model in Hearth-MLX or llama.cpp
 
 In **Models**, find the model by ID. If loaded, select **Unload** first.
 Stop any active agent assignments or model tests using it. Select **Delete**
@@ -1125,11 +1125,11 @@ and confirm the model ID and part count. This permanently removes the selected
 GGUF file and its numbered parts. Separate projectors, draft models and other
 quantizations remain on disk. Deleting a cache symlink removes the link only.
 
-The control uses Hearth’s admin-only delete route. For a standalone MTX
-server, restart both processes after upgrading. MTX creates a private
-`data/mtx-delete.key` on startup for signed deletion requests from the same
+The control uses Hearth’s admin-only delete route. For a standalone Hearth-MLX
+server, restart both processes after upgrading. Hearth-MLX creates a private
+`data/mlx-delete.key` on startup for signed deletion requests from the same
 checkout. Keep this file private. For separate installations set the same
-random `HEARTH_MTX_DELETE_KEY` in both processes' environments. Without a
+random `HEARTH_MLX_DELETE_KEY` in both processes' environments. Without a
 shared key the server rejects deletion. Inference requires no deletion key.
 
 #### API, caching and diagnostics
@@ -1148,16 +1148,16 @@ shared key the server rejects deletion. Inference requires no deletion key.
   Zero temperature selects greedy decoding. Set `ngram` to a positive suffix
   length up to 64 for single-token speculative verification when MTP is off.
 - Streams include `prompt_progress`. Usage reports cached tokens and decode
-  speed. `GET /health` and `GET /v1/mtx/status` expose active request IDs.
+  speed. `GET /health` and `GET /v1/mlx/status` expose active request IDs.
   `POST /v1/cancel` accepts an optional `model` or `request_id`. An empty
   object cancels the active request. The stall watchdog defaults to 300 seconds.
-  Use `--stall-timeout 0` to disable it. `POST /v1/mtx/verify` compares packed
+  Use `--stall-timeout 0` to disable it. `POST /v1/mlx/verify` compares packed
   projections from the loaded model with NumPy.
-- MTX keeps up to eight recent prompt checkpoints in RAM, bounded to 512 MiB.
+- Hearth-MLX keeps up to eight recent prompt checkpoints in RAM, bounded to 512 MiB.
   It saves attention, recurrent and NextN state at tool boundaries, every
   2,048 tokens and after prompt prefill. Use `--cache-slots 0` to disable
   checkpoints. For reuse after restart, add
-  `--cache-dir "$HOME/.cache/hearth-mtx/prefix_cache"`. Files include input
+  `--cache-dir "$HOME/.cache/hearth-mlx/prefix_cache"`. Files include input
   token IDs and model state. Keep the directory private. Unloading releases
   memory and leaves persistent files intact.
 
@@ -1177,11 +1177,11 @@ shared key the server rejects deletion. Inference requires no deletion key.
   trunk's embedding width. The decoder verifies one draft at a time and reports
   drafted and accepted counts. Throughput depends on CPU and draft acceptance.
 
-Run `.venv/bin/python -m unittest discover -s hearth-mtx` for offline tests.
+Run `.venv/bin/python -m unittest discover -s hearth-mlx` for offline tests.
 The optional real-model tests use
 [stories260K.gguf](https://huggingface.co/ggml-org/models/tree/main/tinyllamas)
 and [Qwen3.5-0.8B-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF)
-saved under `hearth-mtx/build/` as `stories.gguf` and `qwen.gguf`.
+saved under `hearth-mlx/build/` as `stories.gguf` and `qwen.gguf`.
 For routed expert tests, save
 [Qwen3-0.6B-MoE-A0.5B-Q4_K_M.gguf](https://huggingface.co/bayliner1980/Qwen3-0.6B-MoE-A0.5B-GGUF)
 as `moe.gguf` and
@@ -1189,9 +1189,9 @@ as `moe.gguf` and
 as `mixtral.gguf` in the same directory. Tests skip unavailable model files
 and native backends.
 
-### Hearth MLX (Apple Silicon)
+### Apple MLX (Local)
 
-On Apple Silicon Macs, Hearth can download and load local MLX and LookAtMyQuant
+On Apple Silicon Macs, Hearth can also download and load local `mlx-lm` and LookAtMyQuant
 repositories directly from **Downloads** and **Models** without installing or
 running LM Studio (`deploy/install-release.sh` installs `mlx-lm` automatically on Apple
 Silicon unless `--skip-mlx` is passed).
@@ -1205,7 +1205,7 @@ Silicon unless `--skip-mlx` is passed).
   **Downloads** downloads MLX/safetensors repos directly into `~/.lmstudio/models/<owner>/<repo>`
   and delegates GGUF repos to the built-in GGUF quant/shard downloader.
 - Downloaded MLX and LookAtMyQuant repositories under `~/.lmstudio/models/<owner>/<repo>`
-  appear under **Hearth MLX (Local)** on the **Models** page when LM Studio is not running.
+  appear under **Apple MLX (Local)** on the **Models** page when LM Studio is not running.
 - Clicking **Load** launches a managed local OpenAI-compatible worker (`127.0.0.1:5017`
   by default, configurable via `HEARTH_LOCAL_MLX_PORT`). Clicking **Unload** terminates
   the worker process so unified memory is immediately returned to macOS.

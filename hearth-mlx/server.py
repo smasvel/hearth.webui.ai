@@ -1,4 +1,4 @@
-"""Hearth-MTX command line and local OpenAI-compatible service."""
+"""Hearth-MLX command line and local OpenAI-compatible service."""
 
 import argparse
 import codecs
@@ -178,7 +178,7 @@ def responses(service, body, chat, active):
             "decoding_speed_tps": speed,
         }
         final["mtp"] = {key: stats[key] for key in ("drafted", "accepted")}
-        final["hearth_mtx_timings"] = {
+        final["hearth_mlx_timings"] = {
             "prefill_ms": stats["prefill_ms"],
             "decode_ms": decode_ms,
             "decode_tok_per_s": speed,
@@ -194,7 +194,7 @@ def create_app(model, name, context, **options):
     service = Service(model, name, context, **options)
 
     @app.get("/health")
-    @app.get("/v1/mtx/status")
+    @app.get("/v1/mlx/status")
     def health():
         active = service.active
         return {
@@ -215,7 +215,7 @@ def create_app(model, name, context, **options):
             "prompt_progress": active.get("progress") if active else None,
         }
 
-    @app.post("/v1/mtx/verify")
+    @app.post("/v1/mlx/verify")
     def verify():
         with service.lock:
             if service.model is None:
@@ -371,7 +371,7 @@ def create_app(model, name, context, **options):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Hearth-MTX local GGUF inference and OpenAI-compatible chat"
+        description="Hearth-MLX local GGUF inference and OpenAI-compatible chat"
     )
     parser.add_argument("-m", "--model", type=Path)
     parser.add_argument(
@@ -433,7 +433,7 @@ def main():
                     "limit": {"context": ctx, "output": min(4096, max(1, ctx // 4))},
                 }
             provider = {
-                "name": "Hearth-MTX",
+                "name": "Hearth-MLX",
                 "package": "aisdk:@ai-sdk/openai-compatible",
                 "settings": {
                     "baseURL": f"http://127.0.0.1:{args.port}/v1",
@@ -446,8 +446,8 @@ def main():
             print(
                 json.dumps(
                     {
-                        "model": "hearth-mtx/" + name,
-                        "providers": {"hearth-mtx": provider},
+                        "model": "hearth-mlx/" + name,
+                        "providers": {"hearth-mlx": provider},
                     },
                     indent=2,
                 )

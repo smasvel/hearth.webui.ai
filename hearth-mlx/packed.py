@@ -20,7 +20,7 @@ class Backend:
         if device == "numpy":
             return
         if not LIB.is_file():
-            raise ValueError("Run hearth-mtx/build.sh to compile the packed kernels")
+            raise ValueError("Run hearth-mlx/build.sh to compile the packed kernels")
         self.lib = ct.CDLL(str(LIB))
         self.lib.cpu_delta.argtypes = [ct.c_void_p] * 7 + [ct.c_int] * 4
         self.lib.cpu_delta.restype = None

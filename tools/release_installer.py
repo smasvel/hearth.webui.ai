@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 BACKENDS = {
     "lmstudio": ("LM Studio", "http://localhost:1234", {"Windows", "Darwin", "Linux"}),
-    "llamacpp": ("llama.cpp / Hearth-MTX", "http://127.0.0.1:5016", {"Windows", "Darwin", "Linux"}),
+    "llamacpp": ("llama.cpp / Hearth-MLX", "http://127.0.0.1:5016", {"Windows", "Darwin", "Linux"}),
     "kobold": ("KoboldCPP", "http://127.0.0.1:5001", {"Windows", "Darwin", "Linux"}),
     "vllm": ("vLLM API server", "http://localhost:8000", {"Windows", "Darwin", "Linux"}),
     "lemonade": ("Lemonade Server", "http://localhost:13305", {"Linux"}),
@@ -57,7 +57,7 @@ def install(args=None):
     parser.add_argument("--skip-browser", action="store_true", help="Skip Playwright Chromium installation")
     parser.add_argument("--skip-agent-image", action="store_true", help="Skip the Docker image used by coding agents")
     parser.add_argument("--skip-mlx", action="store_true", help="Skip optional Apple Silicon mlx-lm installation")
-    parser.add_argument("--skip-hearth-mtx", action="store_true", help="Skip building optional Hearth-MTX native kernels")
+    parser.add_argument("--skip-hearth-mlx", action="store_true", help="Skip building optional Hearth-MLX native kernels")
     sys.path.insert(0, str(ROOT))
     from tools import backend_installer
     backend_installer.add_arguments(parser)
@@ -107,13 +107,13 @@ def install(args=None):
                 _run([str(venv_python), "-m", "pip", "install", "mlx-lm"])
             except subprocess.CalledProcessError:
                 print("Note: optional mlx-lm install failed; install it later for native Apple Silicon MLX loading.")
-        if system in ("Darwin", "Linux") and not options.skip_hearth_mtx:
-            build_script = ROOT / "hearth-mtx" / "build.sh"
+        if system in ("Darwin", "Linux") and not options.skip_hearth_mlx:
+            build_script = ROOT / "hearth-mlx" / "build.sh"
             if build_script.is_file():
                 try:
                     _run(["sh", str(build_script)], cwd=ROOT)
                 except subprocess.CalledProcessError:
-                    print("Note: optional Hearth-MTX native kernel build skipped; run `sh hearth-mtx/build.sh` once a C++ compiler is available.")
+                    print("Note: optional Hearth-MLX native kernel build skipped; run `sh hearth-mlx/build.sh` once a C++ compiler is available.")
         if not options.skip_browser:
             browser_command = [str(venv_python), "-m", "playwright", "install"]
             if system == "Linux":
@@ -158,9 +158,9 @@ def install(args=None):
     from hearth.storage import settings_store
     (Path.home() / ".lmstudio" / "models").mkdir(parents=True, exist_ok=True)
     settings_store.set(f"{backend}_base_url", backend_url)
-    mtx_built = (ROOT / "hearth-mtx" / "build" / "kernels.so").is_file()
-    if backend == "llamacpp" and mtx_built and not (settings_store.get("llamacpp_binary") or "").strip():
-        settings_store.set("llamacpp_binary", "hearth-mtx-api")
+    mlx_built = (ROOT / "hearth-mlx" / "build" / "kernels.so").is_file()
+    if backend == "llamacpp" and mlx_built and not (settings_store.get("llamacpp_binary") or "").strip():
+        settings_store.set("llamacpp_binary", "hearth-mlx-api")
     if not options.no_api_key:
         try:
             secret = getpass.getpass(f"{BACKENDS[backend][0]} API key (leave blank to preserve an existing key): ")
@@ -170,8 +170,8 @@ def install(args=None):
             settings_store.set(f"{backend}_api_key", secret)
     print(f"\nHearth is installed and configured for {BACKENDS[backend][0]} at {backend_url}.")
     print("Download a model in Hearth before chatting. Runtimes not selected for installation must be installed separately.")
-    if backend == "llamacpp" and mtx_built and system != "Windows":
-        print("Start Hearth-MTX with: bash deploy/start-hearth-mtx.sh")
+    if backend == "llamacpp" and mlx_built and system != "Windows":
+        print("Start Hearth-MLX with: bash deploy/start-hearth-mlx.sh")
     start_cmd = r".\deploy\start-hearth.ps1" if system == "Windows" else "bash deploy/start-hearth.sh"
     print(f"Start Hearth with: {start_cmd}")
     print("Then open https://localhost:5443 and create the administrator account on first use.")

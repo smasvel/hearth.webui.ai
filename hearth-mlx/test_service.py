@@ -242,9 +242,9 @@ class ServiceTests(unittest.TestCase):
                 client.post("/v1/load", json={"model": "qwen"}).status_code, 200
             )
             if client.get("/health").json["device"] != "numpy":
-                self.assertTrue(client.post("/v1/mtx/verify").json["ok"])
+                self.assertTrue(client.post("/v1/mlx/verify").json["ok"])
             body = {
-                "model": "hearth-mtx/qwen",
+                "model": "hearth-mlx/qwen",
                 "tools": [TOOL],
                 "messages": [
                     {"role": "user", "content": "Use the read tool to open README.md."}

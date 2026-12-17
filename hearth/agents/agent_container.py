@@ -503,11 +503,11 @@ class _EndpointOpenCode(OpenCode):
             return {name: future.result() for name, future in futures.items()}
 
 
-def _uses_mtx(provider_id):
+def _uses_mlx(provider_id):
     if provider_id != 'llamacpp':
         return False
     from hearth.backends import llamacpp_client
-    return llamacpp_client.uses_mtx()
+    return llamacpp_client.uses_mlx()
 
 
 class ContainerOpenCode(OpenCode):
@@ -682,7 +682,7 @@ class ContainerOpenCode(OpenCode):
             # Some providers expose aliases in their model inventory; do not broaden the
             # container config to unrelated models if the exact model is missing.
             raise ValueError('The selected model is missing from the OpenCode provider configuration.')
-        if provider_id in ('kobold', 'hearth_npu') or _uses_mtx(provider_id):
+        if provider_id in ('kobold', 'hearth_npu') or _uses_mlx(provider_id):
             # The selected provider/model may come from an older desktop config or
             # an OpenCode catalog entry that marks tool support unavailable. Agent
             # sessions need an explicit tool capability for these local runtimes.
@@ -794,7 +794,7 @@ class ContainerOpenCode(OpenCode):
         # Lemonade's current llama.cpp path uses the top-level request control to
         # reach native reasoning settings; retain the template option for providers
         # that consume Qwen-style chat-template kwargs.
-        if provider_id in ('lemonade', 'lmstudio', 'hearth_npu') or _uses_mtx(provider_id):
+        if provider_id in ('lemonade', 'lmstudio', 'hearth_npu') or _uses_mlx(provider_id):
             extra_body['enable_thinking'] = enable_thinking
         if provider_id == 'opencode':
             # OpenCode Go's OpenAI-compatible endpoint rejects this
@@ -1165,7 +1165,7 @@ class ContainerOpenCode(OpenCode):
         saved_extra = (saved_provider.get('options') or {}).get('extraBody') or {}
         saved_thinking = (saved_extra.get('chat_template_kwargs') or {}).get('enable_thinking', True)
         if (saved_thinking != job.get('enable_thinking', True)
-                or ((provider_id in ('lmstudio', 'hearth_npu') or _uses_mtx(provider_id)) and saved_extra.get('enable_thinking') != job.get('enable_thinking', True))):
+                or ((provider_id in ('lmstudio', 'hearth_npu') or _uses_mlx(provider_id)) and saved_extra.get('enable_thinking') != job.get('enable_thinking', True))):
             self._report(job, 'Starting a fresh session with the assignment’s current thinking setting from the saved workspace.')
             return self.create(job)
         try:

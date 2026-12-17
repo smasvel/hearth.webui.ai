@@ -597,7 +597,7 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
     if chat_by_be.get("q38rocm") and "q38rocm" in ports:
         opencode_backends.append("q38rocm")
     for be in opencode_backends:
-        mtx = be == "llamacpp" and bool(chat_by_be.get(be)) and llamacpp.uses_mtx()
+        mlx = be == "llamacpp" and bool(chat_by_be.get(be)) and llamacpp.uses_mlx()
         models = {}
         seen_ids: set[str] = set()
         for raw_mid in chat_by_be.get(be, []):
@@ -614,9 +614,9 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
                 "name": _opencode_model_display_name(be, mid, network_label),
                 "limit": {"context": ctx, "output": _advertised_output(be, ctx, mid)},
             }
-            if mtx:
-                models[mid]["name"] = models[mid]["name"].replace("llama.cpp", "Hearth-MTX")
-            if mtx or be in ("kobold", "hearth_npu"):
+            if mlx:
+                models[mid]["name"] = models[mid]["name"].replace("llama.cpp", "Hearth-MLX")
+            if mlx or be in ("kobold", "hearth_npu"):
                 models[mid]["capabilities"] = {"tools": True}
         options = {
             "baseURL": f"https://{ip}:{ports[be]}/v1", "apiKey": token,
@@ -652,7 +652,7 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
 
         provider[be] = {
             "npm": "@ai-sdk/openai-compatible",
-            "name": f"{'Hearth-MTX' if mtx else model_names.backend_label(be)} ({network_label} via Caddy)",
+            "name": f"{'Hearth-MLX' if mlx else model_names.backend_label(be)} ({network_label} via Caddy)",
             # headers.X-Hearth-Client isn't a secret, just a label - Caddy redacts Authorization
             # from its own access log (deliberate secret-scrubbing default), so the actual token
             # can't be used to attribute metrics rows to "opencode" after the fact. Caddy logs

@@ -9,11 +9,11 @@ from hearth.backends.gguf_shards import local_shard_group
 
 
 def deletion_key(*, create=False):
-    """Only local processes sharing the private key can authorize MTX deletion."""
-    configured = os.environ.get("HEARTH_MTX_DELETE_KEY")
+    """Only local processes sharing the private key can authorize Hearth-MLX deletion."""
+    configured = os.environ.get("HEARTH_MLX_DELETE_KEY")
     if configured:
         return configured.encode()
-    path = Path(__file__).resolve().parents[2] / "data" / "mtx-delete.key"
+    path = Path(__file__).resolve().parents[2] / "data" / "mlx-delete.key"
     try:
         if create and not path.exists():
             path.parent.mkdir(exist_ok=True)

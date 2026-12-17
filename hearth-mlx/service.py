@@ -23,7 +23,7 @@ def model_id(body, default):
     value = body.get("model") or body.get("model_name") or default
     return logical_name(
         str(value)
-        .removeprefix("hearth-mtx/")
+        .removeprefix("hearth-mlx/")
         .removeprefix("llamacpp/")
         .removesuffix(".gguf")
     )
@@ -123,7 +123,7 @@ class Service:
             yield {
                 "id": name,
                 "object": "model",
-                "owned_by": "hearth-mtx",
+                "owned_by": "hearth-mlx",
                 "size_gb": round(size / 1e9, 2),
                 "part_count": len(files),
                 "deletable": bool(self.delete_key and files),
@@ -147,7 +147,7 @@ class Service:
         if not self.delete_key or not hmac.compare_digest(
             gguf_management.signature(self.delete_key, self.challenge, name), proof
         ):
-            raise PermissionError("Hearth-MTX deletion authorization failed.")
+            raise PermissionError("Hearth-MLX deletion authorization failed.")
         if name not in self.parents or name not in self.paths:
             raise ValueError("Unknown GGUF model.")
         if self.model and self.name == name:

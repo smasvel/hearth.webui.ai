@@ -17,4 +17,4 @@ kernel void dot_##K(device const uchar *w [[buffer(0)]], device const float *x [
     sum = simd_sum(sum); \
     if (j == 0) { out[row] = sum.x; if (dims.z == 2) out[row+dims.x] = sum.y; } \
 }
-MTX_FORMATS(KERNEL)
+MLX_FORMATS(KERNEL)

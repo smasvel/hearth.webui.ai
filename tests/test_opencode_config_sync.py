@@ -34,13 +34,13 @@ class CompactionForWindowTests(unittest.TestCase):
 
 
 class SyncConfigTests(unittest.TestCase):
-    def test_mtx_advertises_openai_tool_capability(self):
-        with patch.object(help_data.llamacpp, "uses_mtx", return_value=True):
+    def test_hearth_mlx_advertises_openai_tool_capability(self):
+        with patch.object(help_data.llamacpp, "uses_mlx", return_value=True):
             cfg = json.loads(help_data.build_opencode_config(
                 "localhost", "{test_token}", help_data._DEFAULT_PORTS,
                 {"llamacpp": ["llamacpp/tiny"]}, {}, network_label="Local"))
         provider = cfg["provider"]["llamacpp"]
-        self.assertIn("Hearth-MTX", provider["name"])
+        self.assertIn("Hearth-MLX", provider["name"])
         self.assertTrue(provider["models"]["llamacpp/tiny"]["capabilities"]["tools"])
 
 
@@ -256,7 +256,7 @@ class SyncConfigTests(unittest.TestCase):
         self.assertEqual(provider['models'][MODEL]['limit']['context'], 65536)
 
     def test_split_shard_models_collapse_to_single_model_in_opencode_config_and_sync(self):
-        with patch.object(help_data.llamacpp, 'uses_mtx', return_value=False):
+        with patch.object(help_data.llamacpp, 'uses_mlx', return_value=False):
             cfg = json.loads(help_data.build_opencode_config(
                 '203.0.113.10', '{from_test_user}', help_data._DEFAULT_PORTS,
                 {'llamacpp': [

@@ -90,7 +90,7 @@ def inspect_local_repo(model_id: str, repo_dir: Path) -> dict[str, Any] | None:
     except OSError:
         return None
 
-    # GGUF-only repos are managed by llama.cpp / Hearth-MTX.
+    # GGUF-only repos are managed by llama.cpp / Hearth-MLX.
     if has_gguf and not has_weights:
         return None
     if not has_weights and not has_part:

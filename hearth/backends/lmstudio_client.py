@@ -195,7 +195,7 @@ def list_local_models() -> list[dict]:
     safetensors) models so they remain visible, loadable (on Apple Silicon via Hearth's
     built-in MLX runner), and deletable on the Models page even when LM Studio is not
     installed or running. GGUF models in the same directory are already surfaced by
-    llama.cpp / Hearth-MTX."""
+    llama.cpp / Hearth-MLX."""
     root = Path(LMSTUDIO_MODELS_DIR)
     if not root.is_dir():
         return []

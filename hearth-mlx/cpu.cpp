@@ -108,7 +108,7 @@ extern "C" int cpu_dot(int kind, BYTES w, const float *x, float *out, int rows,
   case K:                                                                      \
     product<K, S, G>(w, x, out, rows, cols, batch);                            \
     return 0;
-  switch (kind) { MTX_FORMATS(CALL) default : return -1; }
+  switch (kind) { MLX_FORMATS(CALL) default : return -1; }
 }
 
 // Process independent heads in parallel, keeping each state hot across time.

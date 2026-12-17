@@ -121,7 +121,7 @@ class ReleaseInstallerAutomationTests(unittest.TestCase):
         browser = [call.args[0] for call in run.call_args_list if 'playwright' in call.args[0]]
         self.assertEqual(browser[0][-3:], ['playwright', 'install', 'chromium'])
         self.assertTrue(any('mlx-lm' in call.args[0] for call in run.call_args_list))
-        self.assertTrue(any('hearth-mtx/build.sh' in str(call.args[0]) for call in run.call_args_list))
+        self.assertTrue(any('hearth-mlx/build.sh' in str(call.args[0]) for call in run.call_args_list))
         self.assertTrue(reexec.call_args.args[0][0].endswith('.venv/bin/python'))
 
     def test_legacy_data_blocks_runtime_and_agent_installation(self):
@@ -155,7 +155,7 @@ class ReleaseInstallerAutomationTests(unittest.TestCase):
             'deploy/install-release.sh',
             'deploy/install-release.ps1',
             'deploy/start-hearth.sh',
-            'deploy/start-hearth-mtx.sh',
+            'deploy/start-hearth-mlx.sh',
             'deploy/start-hearth.ps1',
             'tools/release_installer.py',
             'tools/first_time_setup.py',

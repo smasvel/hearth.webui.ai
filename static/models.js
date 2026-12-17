@@ -217,7 +217,7 @@
     const size = fmtSize(m.size_gb);
     const partsLabel = m.part_count && m.part_count > 1 ? `${m.part_count} file parts` : "";
     const backendLabel = loaded && m.backend !== "opencode"
-      ? (m.native_mlx ? "Hearth MLX" : (LABEL[m.backend] || m.backend))
+      ? (m.native_mlx ? "Apple MLX" : (LABEL[m.backend] || m.backend))
       : "";
     const metaParts = [backendLabel, m.publisher, m.quantization, m.type, partsLabel, size].filter(Boolean);
     const meta = metaParts.map(esc).join(" · ");
@@ -563,7 +563,7 @@
       ...ordered.map((g) => {
         const list = matching.filter((m) => m.backend === g.key);
         const label = g.key === "lmstudio" && list.length && list.every((m) => m.native_mlx)
-          ? "Hearth MLX (Local)"
+          ? "Apple MLX (Local)"
           : g.label;
         return { label, list };
       }),

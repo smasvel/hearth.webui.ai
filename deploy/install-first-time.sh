@@ -3,7 +3,7 @@
 set -euo pipefail
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ ${1:-} == --help ]]; then
-  echo 'Usage: bash deploy/install-first-time.sh [--skip-browser] [--no-service] [--rebuild-agent-image] [--skip-backend-broker] [--skip-lmstudio-server] [--skip-hearth-npu] [--skip-hearth-mtx] [--skip-model-download]'
+  echo 'Usage: bash deploy/install-first-time.sh [--skip-browser] [--no-service] [--rebuild-agent-image] [--skip-backend-broker] [--skip-lmstudio-server] [--skip-hearth-npu] [--skip-hearth-mlx] [--skip-model-download]'
   echo 'Lemonade and required media model downloads are mandatory; --skip-model-download skips only the optional initial chat model.'
   echo 'Additional options are passed to tools/first_time_setup.py (--help lists them).'
   exit 0
@@ -17,7 +17,7 @@ install_service=1
 install_backend_broker=1
 install_lmstudio_server=1
 install_hearth_npu=1
-install_hearth_mtx=1
+install_hearth_mlx=1
 setup_args=()
 for argument in "$@"; do
   if [[ $argument == --skip-browser ]]; then
@@ -28,8 +28,8 @@ for argument in "$@"; do
     install_lmstudio_server=0
   elif [[ $argument == --skip-hearth-npu ]]; then
     install_hearth_npu=0
-  elif [[ $argument == --skip-hearth-mtx ]]; then
-    install_hearth_mtx=0
+  elif [[ $argument == --skip-hearth-mlx ]]; then
+    install_hearth_mlx=0
   else
     if [[ $argument == --no-service ]]; then install_service=0; fi
     setup_args+=("$argument")
@@ -84,11 +84,11 @@ if [[ ! -x .venv/bin/python ]]; then
 fi
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -c 'import pypdf' || { echo 'PDF attachment support is unavailable: pypdf did not install.' >&2; exit 1; }
-if [[ $install_hearth_mtx -eq 1 && -f "$project_dir/hearth-mtx/build.sh" ]]; then
+if [[ $install_hearth_mlx -eq 1 && -f "$project_dir/hearth-mlx/build.sh" ]]; then
   if command -v c++ >/dev/null 2>&1 || command -v clang++ >/dev/null 2>&1 || command -v g++ >/dev/null 2>&1; then
-    sh "$project_dir/hearth-mtx/build.sh" || echo 'Note: Hearth-MTX native kernel build skipped; run `sh hearth-mtx/build.sh` after installing build-essential.'
+    sh "$project_dir/hearth-mlx/build.sh" || echo 'Note: Hearth-MLX native kernel build skipped; run `sh hearth-mlx/build.sh` after installing build-essential.'
   else
-    echo 'Note: C++ compiler not found; skipping optional Hearth-MTX native kernel build.'
+    echo 'Note: C++ compiler not found; skipping optional Hearth-MLX native kernel build.'
   fi
 fi
 if [[ $install_browser -eq 1 ]]; then

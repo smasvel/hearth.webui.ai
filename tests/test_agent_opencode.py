@@ -130,7 +130,7 @@ class ContainerRecoveryTests(unittest.TestCase):
         # Hosted credentials are resolved by the host proxy at request time.
         self.assertIsNone(relay['api_key'])
 
-    def test_mtx_agent_relay_refreshes_tools_only_for_mtx(self):
+    def test_hearth_mlx_agent_relay_refreshes_tools_only_for_hearth_mlx(self):
         config = {'provider': {'llamacpp': {
             'models': {'llamacpp/tiny': {'capabilities': {'tools': False}}},
             'options': {'baseURL': 'http://localhost:5016/v1'},
@@ -139,7 +139,7 @@ class ContainerRecoveryTests(unittest.TestCase):
              patch.object(agent_container, 'parse_jsonc', return_value=config):
             client = ContainerOpenCode(directory)
             for enabled in (True, False):
-                with patch('hearth.backends.llamacpp_client.uses_mtx', return_value=enabled):
+                with patch('hearth.backends.llamacpp_client.uses_mlx', return_value=enabled):
                     _, provider, _ = client._host_provider(
                         'llamacpp', 'llamacpp/tiny', str(Path(directory) / 'model.sock'), 'Test')
                     self.assertEqual(provider['models']['llamacpp/tiny']['capabilities']['tools'], enabled)

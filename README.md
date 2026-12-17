@@ -12,7 +12,7 @@
 | Area | Capabilities |
 |---|---|
 | Chat | Streaming, saved conversations, remembered model selection, attachments, Markdown, inline charts, and HTML previews |
-| Model management | Device-aware OS/hardware compatibility checks, universal Hugging Face search and direct downloads (including MLX, LookAtMyQuant, and multi-part GGUF repos without requiring the `lms` CLI, plus encrypted Hugging Face credentials for gated/private repos), native Apple Silicon MLX / LookAtMyQuant model loading without LM Studio, direct GGUF loading in Hearth-MTX and Hearth-NPU (no pre-conversion required), automatic tool-calling detection, consistent `<short model name> - <backend>` labels, model upload, load/unload with Settings-enforced context windows, max/loaded context labels, and per-model reasoning preferences |
+| Model management | Device-aware OS/hardware compatibility checks, universal Hugging Face search and direct downloads (including MLX, LookAtMyQuant, and multi-part GGUF repos without requiring the `lms` CLI, plus encrypted Hugging Face credentials for gated/private repos), native Apple MLX / LookAtMyQuant model loading without LM Studio, direct GGUF loading in Hearth-MLX and Hearth-NPU (no pre-conversion required), automatic tool-calling detection, consistent `<short model name> - <backend>` labels, model upload, load/unload with Settings-enforced context windows, max/loaded context labels, and per-model reasoning preferences |
 | Model evaluation | 4,600+ strictly unique, zero-clone executable model evaluations across 23 domains (compatibility, coding workflows, instruction formatting, reasoning, multi-language coding & 2,300 program solutions covering SQL and data read/write across Python, Java, Node.js, JavaScript, Groovy, C, C++, Embedded, .NET/C#, Ruby, and SQL, extraction & grounding, tool calling, safety/injection defense, 25 world languages, insurance, real estate, automotive, general knowledge, history, world religions, multimodal image recognition & vision, software testing & QA, agentic workflows, and decision making), paginated & searchable test scenario catalog seeded via first-time SQL, pause/resume from interrupted or stopped runs, saved reports, and AI-assisted custom scenarios |
 | Coding agents | OpenCode tasks, live progress, workspace checkpoints, verification commands, schedules, and reusable skills |
 | Research and memory | AI-direct online research and DuckDuckGo-backed Playwright browser retrieval across chat and voice calls, searchable browse history, and cross-chat recall using local embeddings |
@@ -41,8 +41,8 @@ runtime or optional hosted provider.
 
 | Backend | Typical use | Notes |
 |---|---|---|
-| [Hearth-MTX](deploy/FIRST_TIME_INSTALL.md#hearth-mtx) | Independent GGUF inference with Apple Silicon Metal GPU decoding (single GPU command buffer per token, GPU-resident attention/recurrent state, Split-K Flash-Decoding) and packed C++ CPU kernels | Dense and MoE text models, dynamic `--models-dir` discovery, Qwen3.5 MTP, OpenCode Build tool calls, streaming reasoning, prefix caching, progress and cancellation |
-| [Hearth MLX (Apple Silicon)](deploy/FIRST_TIME_INSTALL.md#hearth-mlx-apple-silicon) | Direct local MLX and LookAtMyQuant model loading on Apple Silicon Macs without LM Studio | Managed on-demand subprocess (`mlx-lm` / `runtime_mlx`) for models under `~/.lmstudio/models`, streaming reasoning, and full memory release on unload |
+| [Hearth-MLX](deploy/FIRST_TIME_INSTALL.md#hearth-mlx) | Independent GGUF inference with Apple Silicon Metal GPU decoding (single GPU command buffer per token, GPU-resident attention/recurrent state, Split-K Flash-Decoding) and packed C++ CPU kernels | Dense and MoE text models, dynamic `--models-dir` discovery, Qwen3.5 MTP, OpenCode Build tool calls, streaming reasoning, prefix caching, progress and cancellation |
+| [Apple MLX (Local)](deploy/FIRST_TIME_INSTALL.md#apple-mlx-local) | Direct local `mlx-lm` and LookAtMyQuant model loading on Apple Silicon Macs without LM Studio | Managed on-demand subprocess (`mlx-lm` / `runtime_mlx`) for models under `~/.lmstudio/models`, streaming reasoning, and full memory release on unload |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | Local GGUF chat models (`llama-server`) | Single-model handling for multi-part GGUFs and live-log proxy shim |
 | [LM Studio](https://lmstudio.ai) | Local chat, GGUF, and Apple Silicon MLX models | CPU or GPU execution supported by the installed runtime |
 | [Lemonade](https://github.com/lemonade-sdk/lemonade) | Local chat, speech, image, and video models | Supports compatible CPU, GPU, and Ryzen AI NPU recipes |
@@ -53,7 +53,7 @@ runtime or optional hosted provider.
 | q38rocm | Qwen 3.8 local inference | Optional Radeon Vulkan backend served on `:8008` and Tailscale/LAN Caddy (`:8451`); see the setup guide |
 | [opencode.ai](https://opencode.ai) | Optional hosted chat and coding models | Account and plan access are managed by the provider |
 
-Admins can unload and permanently delete GGUF models from **Models** for Hearth-MTX and llama.cpp. Deleting a split model removes its listed parts together.
+Admins can unload and permanently delete GGUF models from **Models** for Hearth-MLX and llama.cpp. Deleting a split model removes its listed parts together.
 
 Check each model's license and hardware requirements before downloading. See the
 [installation guide](deploy/FIRST_TIME_INSTALL.md) for backend configuration.
@@ -167,16 +167,16 @@ Recorded on **December 5, 2026** through LM Studio (65,536-token context window)
 
 Prerequisites for macOS, Windows, and non-Ubuntu Linux: **Python 3.12+** and **Docker Desktop / Docker Engine**.
 
-- **Ubuntu Linux (full automated setup with systemd, Hearth-MTX build, & media models):**
+- **Ubuntu Linux (full automated setup with systemd, Hearth-MLX build, & media models):**
   `bash deploy/install-first-time.sh`
 - **macOS and other Linux distributions (checkout or release bundle):**
-  `bash deploy/install-release.sh` (installs optional Apple Silicon `mlx-lm` and builds Hearth-MTX Metal/CPU kernels automatically; start Hearth with `bash deploy/start-hearth.sh` and optional Hearth-MTX with `bash deploy/start-hearth-mtx.sh`)
+  `bash deploy/install-release.sh` (installs optional Apple Silicon `mlx-lm` and builds Hearth-MLX Metal/CPU kernels automatically; start Hearth with `bash deploy/start-hearth.sh` and optional Hearth-MLX with `bash deploy/start-hearth-mlx.sh`)
 - **Windows (PowerShell, checkout or release bundle):**
   `.\deploy\install-release.ps1` (then start with `.\deploy\start-hearth.ps1`)
 - **Linux Docker deployment:**
   `bash deploy/install-docker.sh`
 
-Prepackaged bundles for Linux (`.tar.gz`), macOS (`.tar.gz`), and Windows (`.zip`) are also attached to GitHub Releases. The cross-platform installer configures PostgreSQL (including all 4,623 built-in model evaluation scenarios via SQL), generates local TLS certificates, builds Hearth-MTX where a C++ compiler is available, enables native Apple Silicon MLX loading on Apple Silicon Macs, and connects to your chosen backend (`LM Studio`, `llama.cpp / Hearth-MTX`, `KoboldCPP`, `vLLM`, or Linux `Lemonade`/`FastFlowLM`/`Hearth-NPU`).
+Prepackaged bundles for Linux (`.tar.gz`), macOS (`.tar.gz`), and Windows (`.zip`) are also attached to GitHub Releases. The cross-platform installer configures PostgreSQL (including all 4,623 built-in model evaluation scenarios via SQL), generates local TLS certificates, builds Hearth-MLX where a C++ compiler is available, enables native Apple MLX loading on Apple Silicon Macs, and connects to your chosen backend (`LM Studio`, `llama.cpp / Hearth-MLX`, `KoboldCPP`, `vLLM`, or Linux `Lemonade`/`FastFlowLM`/`Hearth-NPU`).
 
 The first visit (`https://localhost:5443`) prompts you to create the administrator account. Configure at least one model backend in **Settings**, then download and load a model from **Downloads** or **Models**. See [deploy/FIRST_TIME_INSTALL.md](deploy/FIRST_TIME_INSTALL.md) for the complete installation, backend, networking, and maintenance instructions.
 

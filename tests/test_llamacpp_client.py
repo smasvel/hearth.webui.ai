@@ -24,16 +24,16 @@ class LlamaCppClientTests(unittest.TestCase):
         self.patch_dirs.stop()
         self.tmp.cleanup()
 
-    def test_mtx_runtime_and_external_management(self):
-        with patch.object(llamacpp.settings_store, "get", return_value="hearth-mtx"):
+    def test_hearth_mlx_runtime_and_external_management(self):
+        with patch.object(llamacpp.settings_store, "get", return_value="hearth-mlx"):
             self.assertTrue(Path(llamacpp.binary_path()).is_file())
             self.assertEqual(llamacpp._gpu_layers(), "0")
-        with patch.object(llamacpp, "binary_path", return_value="hearth-mtx-api"), \
+        with patch.object(llamacpp, "binary_path", return_value="hearth-mlx-api"), \
              patch.object(llamacpp.requests, "get") as get, \
              patch.object(llamacpp.requests, "post") as post, \
              patch.object(llamacpp, "_systemctl") as systemctl:
             get.return_value.json.return_value = {"data": [
-                {"id": "tiny", "state": "loaded", "owned_by": "hearth-mtx"}]}
+                {"id": "tiny", "state": "loaded", "owned_by": "hearth-mlx"}]}
             self.assertEqual(llamacpp.request_model_id(), "llamacpp/tiny")
             self.assertFalse(llamacpp.list_models()[0]["deletable"])
             llamacpp.load_model("llamacpp/tiny", 4096)
