@@ -83,6 +83,31 @@ def external_mlx() -> bool:
     return binary_path() == "hearth-mlx-api"
 
 
+def active_runtime() -> str:
+    return "hearth-mlx" if uses_mlx() else "llama.cpp"
+
+
+def set_runtime(runtime: str | None) -> None:
+    choice = (runtime or "").strip().lower()
+    if not choice:
+        return
+    if choice in ("hearth-mlx", "hearth_mlx", "mlx"):
+        if uses_mlx():
+            return
+        try:
+            res = requests.get(f"{base_url()}/v1/mlx/status", timeout=2)
+            target = "hearth-mlx-api" if res.ok else "hearth-mlx"
+        except requests.RequestException:
+            target = "hearth-mlx"
+        settings_store.set("llamacpp_binary", target)
+    elif choice in ("llama.cpp", "llamacpp", "llama-server", "llama"):
+        if not uses_mlx():
+            return
+        settings_store.set("llamacpp_binary", "llama-server")
+    else:
+        raise LlamaCppError(f"Unsupported GGUF runtime: {runtime}")
+
+
 def _mlx_inventory() -> list[dict]:
     try:
         response = requests.get(f"{base_url()}/v1/models", timeout=4)
@@ -97,7 +122,8 @@ def _mlx_inventory() -> list[dict]:
             continue
         mid = _ID_PREFIX + entry["id"]
         models.append({
-            **entry, "id": mid, "type": "llm", "publisher": "Hearth-MLX",
+            **entry, "id": mid, "short_name": entry["id"], "type": "llm", "publisher": "Hearth-MLX",
+            "gguf_runtime": "hearth-mlx", "gguf_runtimes": ["hearth-mlx", "llama.cpp"],
             "configured_context_length": _saved_context(mid) or configured_context(),
             "context_editable": True, "compatibility_type": "gguf",
             "deletable": bool(key and entry.get("deletable") and entry.get("delete_challenge")), "lan_compatible": False,
@@ -281,8 +307,11 @@ def list_models() -> list[dict]:
         part_count = max(len(group), gguf_shards.local_shard_count(path))
         entry = {
             "id": model_id,
+            "short_name": path.stem,
             "type": "llm",
-            "publisher": path.parent.name,
+            "publisher": "Hearth-MLX" if uses_mlx() else path.parent.name,
+            "gguf_runtime": active_runtime(),
+            "gguf_runtimes": ["hearth-mlx", "llama.cpp"],
             "state": "loaded" if is_loaded else "not-loaded",
             "size_gb": round(_total_size(path) / 1e9, 2),
             "part_count": part_count,
@@ -356,7 +385,9 @@ def _systemctl(*args: str, timeout: int = 120) -> str:
     return result.stdout
 
 
-def load_model(model_id: str, context_length: int | None = None) -> None:
+def load_model(model_id: str, context_length: int | None = None, *, runtime: str | None = None) -> None:
+    if runtime:
+        set_runtime(runtime)
     if external_mlx():
         return _mlx_control("load", model_id, context_length or load_context_for(model_id))
     path = _path_for_id(model_id) if owns_model(model_id) else None

@@ -102,10 +102,12 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 class ThinkStreamParser:
-    """Incrementally separates `<think>...</think>` spans into reasoning vs content deltas."""
+    """Incrementally separates `<think>...</think>` and `<|content_thinking|>...<|content_text|>`
+    spans into reasoning vs content deltas, stripping model-turn control markers."""
 
-    _OPEN = "<think>"
-    _CLOSE = "</think>"
+    _OPEN_TAGS = ("<think>", "<|content_thinking|>")
+    _CLOSE_TAGS = ("</think>", "<|content_text|>")
+    _STRIP_TAGS = ("<|message_model|>", "<|end_turn|>", "<|end_message|>", "<|endoftext|>")
 
     def __init__(self, *, start_in_thinking: bool = False) -> None:
         self._in_thinking = start_in_thinking
@@ -118,25 +120,38 @@ class ThinkStreamParser:
         self._buf += text
         events: list[tuple[str, str]] = []
         while self._buf:
-            tag = self._CLOSE if self._in_thinking else self._OPEN
+            for strip_tag in self._STRIP_TAGS:
+                if strip_tag in self._buf:
+                    self._buf = self._buf.replace(strip_tag, "")
+            if not self._buf:
+                break
+            tags = self._CLOSE_TAGS if self._in_thinking else self._OPEN_TAGS
             kind = "reasoning" if self._in_thinking else "content"
-            idx = self._buf.find(tag)
-            if idx != -1:
-                if idx > 0:
-                    events.append((kind, self._buf[:idx]))
-                self._buf = self._buf[idx + len(tag):]
+            best_idx = -1
+            best_tag = ""
+            for tag in tags:
+                idx = self._buf.find(tag)
+                if idx != -1 and (best_idx == -1 or idx < best_idx):
+                    best_idx = idx
+                    best_tag = tag
+            if best_idx != -1:
+                if best_idx > 0:
+                    events.append((kind, self._buf[:best_idx]))
+                self._buf = self._buf[best_idx + len(best_tag):]
                 self._in_thinking = not self._in_thinking
-                # Strip a single leading newline immediately after </think> for clean UI output.
                 if not self._in_thinking and self._buf.startswith("\n"):
                     self._buf = self._buf[1:]
                 continue
-            # Keep a trailing partial match of the tag buffered until the next chunk.
+            # Keep a trailing partial match of any active/strip tag buffered until the next chunk.
             hold = 0
-            max_check = min(len(self._buf), len(tag) - 1)
-            for n in range(max_check, 0, -1):
-                if tag.startswith(self._buf[-n:]):
-                    hold = n
-                    break
+            all_tags = tags + self._STRIP_TAGS
+            for tag in all_tags:
+                max_check = min(len(self._buf), len(tag) - 1)
+                for n in range(max_check, 0, -1):
+                    if tag.startswith(self._buf[-n:]):
+                        if n > hold:
+                            hold = n
+                        break
             emit_len = len(self._buf) - hold
             if emit_len > 0:
                 events.append((kind, self._buf[:emit_len]))

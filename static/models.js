@@ -110,6 +110,8 @@
     { key: "wan22", label: "Video generation" },
   ];
   const LABEL = Object.fromEntries(GROUPS.map((g) => [g.key, g.label]));
+  const isHearthMlx = (m) => m && (m.native_mlx === true || (m.backend === "llamacpp" && (m.owned_by === "hearth-mlx" || m.publisher === "Hearth-MLX")));
+  const backendLabelFor = (m) => isHearthMlx(m) ? "Hearth-MLX" : (LABEL[m?.backend] || m?.backend);
   const NON_CHAT = ["embeddings", "transcription", "tts", "image", "video"];
 
   let models = [];
@@ -189,7 +191,9 @@
     if (loaded.length) {
       loadedHtml = `<div class="model-loaded-now"><span class="hint">Loaded now:</span> ` +
         loaded.map((m) => {
-          const base = m.display_label || `${m.short_name || m.id} - ${LABEL[m.backend] || m.backend}`;
+          const base = isHearthMlx(m)
+            ? `${m.short_name || m.id} - Hearth-MLX`
+            : (m.display_label || `${m.short_name || m.id} - ${backendLabelFor(m)}`);
           const loadedCtx = Number(m.loaded_context_length);
           const maxCtx = Number(m.max_context_length);
           const detailParts = [m.id];
@@ -216,10 +220,9 @@
     const isBusy = m.id === busyModelId || m.download_state === "downloading";
     const size = fmtSize(m.size_gb);
     const partsLabel = m.part_count && m.part_count > 1 ? `${m.part_count} file parts` : "";
-    const backendLabel = loaded && m.backend !== "opencode"
-      ? (m.native_mlx ? "Apple MLX" : (LABEL[m.backend] || m.backend))
-      : "";
-    const metaParts = [backendLabel, m.publisher, m.quantization, m.type, partsLabel, size].filter(Boolean);
+    const backendLabel = m.backend !== "opencode" ? backendLabelFor(m) : "";
+    const publisherLabel = m.publisher && m.publisher !== backendLabel ? m.publisher : "";
+    const metaParts = [backendLabel, publisherLabel, m.quantization, m.type, partsLabel, size].filter(Boolean);
     const meta = metaParts.map(esc).join(" · ");
     const c = document.createElement("div");
     c.className = "model-card2" + (loaded ? " loaded" : "") + (isBusy ? " busy" : "");
@@ -238,12 +241,14 @@
               : `<span class="badge not-loaded">model files missing</span>`
       : null;
     const unavailableLabel = m.unavailable_badge || (m.backend === "lmstudio" ? "on disk · LM Studio offline" : "converted · kernels pending");
+    const loadedBadgeText = backendLabel ? `loaded · ${backendLabel}` : "loaded";
     const badge = isBusy && !isWanVideoModel
       ? `<span class="badge loading">${esc(busyLabel)}…</span>`
-      : wanBadge || `<span class="badge ${loaded ? "loaded" : "not-loaded"}">${managedAutomatically ? (loaded ? "loaded · ready" : "service unavailable") : (loaded ? "loaded" : (downloadIncomplete ? "download incomplete" : (unavailable ? esc(unavailableLabel) : "not loaded")))}</span>`;
+      : wanBadge || `<span class="badge ${loaded ? "loaded" : "not-loaded"}">${managedAutomatically ? (loaded ? "loaded · ready" : "service unavailable") : (loaded ? esc(loadedBadgeText) : (downloadIncomplete ? "download incomplete" : (unavailable ? esc(unavailableLabel) : "not loaded")))}</span>`;
+    const cardTitle = m.backend === "llamacpp" && m.short_name ? m.short_name : m.id;
     c.innerHTML =
       `<div class="model-card2-main">
-        <div class="model-card2-name" title="${esc(m.id)}">${esc(m.id)}</div>
+        <div class="model-card2-name" title="${esc(m.id)}">${esc(cardTitle)}</div>
         <div class="model-card2-meta">${meta || "&nbsp;"}</div>
       </div>
       ${badge}
@@ -405,6 +410,23 @@
       note.textContent = "Auto-loaded when a video is requested";
       actions.appendChild(note);
     } else if (loaded) {
+      let runtimeSelect = null;
+      if (Array.isArray(m.gguf_runtimes) && m.gguf_runtimes.length > 1) {
+        runtimeSelect = document.createElement("select");
+        runtimeSelect.className = "model-mini-btn model-runtime-select";
+        runtimeSelect.disabled = isBusy || window.hearthModelTests?.isRunning();
+        runtimeSelect.setAttribute("aria-label", `Runtime for ${cardTitle}`);
+        runtimeSelect.title = "Choose which GGUF backend runtime to load this model with.";
+        for (const rt of m.gguf_runtimes) {
+          const opt = document.createElement("option");
+          opt.value = rt;
+          opt.textContent = rt === "hearth-mlx" ? "Hearth-MLX" : rt;
+          if (rt === m.gguf_runtime) opt.selected = true;
+          runtimeSelect.appendChild(opt);
+        }
+        actions.appendChild(runtimeSelect);
+        actions.appendChild(btn("Reload", "", () => loadModel(m.id, cardCtxInput, runtimeSelect.value), isBusy));
+      }
       actions.appendChild(btn("Unload", "", () => unloadModel(m.id), isBusy));
     } else if (downloadIncomplete) {
       const note = document.createElement("span");
@@ -427,7 +449,23 @@
         toast(`Cannot load ${m.id}: ${m.load_error || "runtime support is not ready"}`, true, true);
       }, false));
     } else {
-      actions.appendChild(btn("Load", "primary", () => loadModel(m.id, cardCtxInput), isBusy));
+      let runtimeSelect = null;
+      if (Array.isArray(m.gguf_runtimes) && m.gguf_runtimes.length > 1) {
+        runtimeSelect = document.createElement("select");
+        runtimeSelect.className = "model-mini-btn model-runtime-select";
+        runtimeSelect.disabled = isBusy || window.hearthModelTests?.isRunning();
+        runtimeSelect.setAttribute("aria-label", `Runtime for ${cardTitle}`);
+        runtimeSelect.title = "Choose which GGUF backend runtime to load this model with.";
+        for (const rt of m.gguf_runtimes) {
+          const opt = document.createElement("option");
+          opt.value = rt;
+          opt.textContent = rt === "hearth-mlx" ? "Hearth-MLX" : rt;
+          if (rt === m.gguf_runtime) opt.selected = true;
+          runtimeSelect.appendChild(opt);
+        }
+        actions.appendChild(runtimeSelect);
+      }
+      actions.appendChild(btn("Load", "primary", () => loadModel(m.id, cardCtxInput, runtimeSelect?.value), isBusy));
     }
     if (!managedAutomatically && !externallyManaged && m.type !== "embeddings" && m.deletable !== false) {
       const needsUnload = loaded && m.backend === "llamacpp";
@@ -560,14 +598,23 @@
     // FastFlowLM) never disappear from the page when their model is loaded.
     const sections = [
       { label: "Loaded models", list: matching.filter(isLoadedLocal) },
-      ...ordered.map((g) => {
-        const list = matching.filter((m) => m.backend === g.key);
-        const label = g.key === "lmstudio" && list.length && list.every((m) => m.native_mlx)
-          ? "Apple MLX (Local)"
-          : g.label;
-        return { label, list };
-      }),
     ];
+    const byLabel = new Map();
+    const sectionOrder = ["Hearth-MLX", ...ordered.map((g) => g.label)];
+    for (const m of matching) {
+      const label = isHearthMlx(m) ? "Hearth-MLX" : (LABEL[m.backend] || m.backend || "Other");
+      if (!byLabel.has(label)) byLabel.set(label, { label, list: [] });
+      byLabel.get(label).list.push(m);
+    }
+    const seenLabels = new Set();
+    for (const label of sectionOrder) {
+      if (seenLabels.has(label) || !byLabel.has(label)) continue;
+      seenLabels.add(label);
+      sections.push(byLabel.get(label));
+    }
+    for (const [label, entry] of byLabel.entries()) {
+      if (!seenLabels.has(label)) sections.push(entry);
+    }
     for (const { label, list } of sections) {
       if (!list.length) continue;
       const section = document.createElement("div");
@@ -653,7 +700,7 @@
   // start for them — only the on-demand three ever need this extra warning.
   const ON_DEMAND_BACKENDS = new Set(["vllm", "kobold", "q38rocm", "fastflowlm"]);
 
-  async function loadModel(modelKey, cardCtxInput = null) {
+  async function loadModel(modelKey, cardCtxInput = null, runtime = null) {
     if (busy || window.hearthModelTests?.isRunning()) return;
     const targetModel = models.find((m) => m.id === modelKey);
     const target = targetModel?.backend;
@@ -674,7 +721,15 @@
     );
     const serviceIsDown = ON_DEMAND_BACKENDS.has(target) && !models.some((m) => m.backend === target && m.state === "loaded");
 
-    const lines = [`Load ${modelKey}?`];
+    const runtimeLabel = runtime
+      ? (runtime === "hearth-mlx" ? "Hearth-MLX" : runtime)
+      : (targetModel ? backendLabelFor(targetModel) : "");
+    const displayName = targetModel?.backend === "llamacpp" && targetModel?.short_name
+      ? targetModel.short_name
+      : modelKey;
+    const viaSuffix = runtimeLabel ? ` via ${runtimeLabel}` : "";
+
+    const lines = [`Load ${displayName}${viaSuffix}?`];
     if (other.length) {
       lines.push(`The currently loaded chat model will be unloaded: ${other.map((m) => m.id).join(", ")}.`);
     }
@@ -682,17 +737,18 @@
       lines.push("Voice input, voice output, and embedding/RAG support models will be kept loaded.");
     }
     if (serviceIsDown) {
-      lines.push(`${LABEL[target] || target}'s service is currently stopped, so this will start it from cold — that can take up to ~1-2 minutes.`);
+      lines.push(`${runtimeLabel || LABEL[target] || target}'s service is currently stopped, so this will start it from cold — that can take up to ~1-2 minutes.`);
     }
     const needsConfirmation = other.length > 0 || target === "lemonade" || serviceIsDown;
     if (needsConfirmation && !confirm(lines.join("\n\n"))) return;
 
-    const stopTicker = startBusyOp(modelKey, "Loading", `Loading ${modelKey}… (cold starts can take up to ~1-2 min)`);
+    const stopTicker = startBusyOp(modelKey, "Loading", `Loading ${displayName}${viaSuffix}… (cold starts can take up to ~1-2 min)`);
     try {
       const res = await fetch("/api/models/load", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: modelKey,
+          runtime: runtime || undefined,
           identifier: el("opt-identifier")?.value.trim() || undefined,
           context_length: chosenContext,
           ttl: el("opt-ttl")?.value ? Number(el("opt-ttl").value) : undefined,
@@ -700,9 +756,9 @@
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "load failed");
-      toast(data.unloaded?.length ? `Loaded ${modelKey} (unloaded ${data.unloaded.join(", ")})` : `Loaded ${modelKey}`);
+      toast(data.unloaded?.length ? `Loaded ${displayName}${viaSuffix} (unloaded ${data.unloaded.join(", ")})` : `Loaded ${displayName}${viaSuffix}`);
     } catch (err) {
-      toast(`Failed to load ${modelKey}: ${err.message}`, true);
+      toast(`Failed to load ${displayName}${viaSuffix}: ${err.message}`, true);
     }
     endBusyOp(stopTicker);
     fetchModels();

@@ -208,7 +208,13 @@ def catalog(path, roots, *, strict=True):
         if not root_path.is_dir():
             continue
         for p in sorted(root_path.rglob("*.gguf")):
-            if not p.is_file() or p.name.lower().startswith("mmproj"):
+            low = p.name.lower()
+            if (
+                not p.is_file()
+                or "mmproj" in low
+                or low.startswith(("mtp-", "mtp_", "dflash-", "dflash_", "draft-", "draft_", "lora-", "lora_"))
+                or any(tag in low for tag in ("-mtp-", "-dflash-", "-draft-", "-lora.", "_lora.", "-lora-", "_lora_", "imatrix"))
+            ):
                 continue
             shard = re.fullmatch(r"(.+)-(\d+)-of-\d+\.gguf", p.name)
             if shard and int(shard[2]) != 1:

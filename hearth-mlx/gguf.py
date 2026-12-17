@@ -176,17 +176,8 @@ def weights(path, inspect=False, backend=None):
     total = meta.get("split.count", 1)
     if not 1 <= total <= 65535 or meta.get("split.no", 0) != 0:
         raise ValueError("Select the first GGUF shard")
-    if not inspect and meta.get("general.architecture") not in (
-        "llama",
-        "qwen2",
-        "qwen3",
-        "qwen35",
-        "qwen3moe",
-        "qwen35moe",
-    ):
-        raise ValueError(
-            "Unsupported architecture: " + str(meta.get("general.architecture"))
-        )
+    if not inspect and not meta.get("general.architecture"):
+        raise ValueError("Missing general.architecture metadata in GGUF")
     shards = [(info, data, start)]
     names = set(info)
     if total > 1:

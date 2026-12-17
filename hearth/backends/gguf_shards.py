@@ -134,9 +134,8 @@ def group_hf_tree_shards(entries: list[dict]) -> list[dict]:
         if (
             not low.endswith(".gguf")
             or "mmproj" in low
-            or leaf_low.startswith(("dflash-", "dflash_", "draft-", "draft_"))
-            or "-dflash-" in leaf_low
-            or "-draft-" in leaf_low
+            or leaf_low.startswith(("dflash-", "dflash_", "draft-", "draft_", "mtp-", "mtp_", "lora-", "lora_"))
+            or any(tag in leaf_low for tag in ("-dflash-", "-draft-", "-mtp-", "-lora.", "_lora.", "-lora-", "_lora_", "imatrix"))
         ):
             continue
         size = int(entry.get("size") or (entry.get("lfs") or {}).get("size") or 0)
@@ -181,6 +180,16 @@ def group_hf_tree_shards(entries: list[dict]) -> list[dict]:
             "size": total_size,
             "display_name": grp["display_name"],
         })
+    # Drop tiny companion/adapter/patch GGUFs (e.g. 1.3 MB DenseOnly or LoRA files)
+    # when the repo contains real multi-hundred-MB / multi-GB model quants.
+    sized = sorted(g["size"] for g in collapsed if g["size"] > 0)
+    if len(sized) >= 2:
+        median_size = sized[len(sized) // 2]
+        if median_size >= 250_000_000:
+            floor = max(50_000_000, int(median_size * 0.05))
+            filtered = [g for g in collapsed if g["size"] >= floor]
+            if filtered:
+                collapsed = filtered
     return collapsed
 
 

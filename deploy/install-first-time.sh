@@ -98,6 +98,14 @@ if [[ $install_browser -eq 1 ]]; then
     .venv/bin/python -m playwright install chromium
     echo 'Note: installed Chromium without sudo system-package checks. If Playwright reports missing OS libraries, run: sudo .venv/bin/python -m playwright install-deps chromium'
   fi
+  mcp_dir="$HOME/.local/share/hearth/mcp"
+  mkdir -p "$mcp_dir"
+  if command -v npm >/dev/null 2>&1; then
+    npm install --prefix "$mcp_dir" --no-audit --no-fund @playwright/mcp || echo 'Note: @playwright/mcp install failed; retry with: npm install --prefix "$HOME/.local/share/hearth/mcp" @playwright/mcp'
+  else
+    echo 'Note: npm not found; install Node.js/npm and run `npm install --prefix "$HOME/.local/share/hearth/mcp" @playwright/mcp` for Playwright MCP.'
+  fi
+  .venv/bin/python -m pip install --quiet duckduckgo-mcp-server || echo 'Note: optional duckduckgo-mcp-server install skipped.'
 fi
 # The Python setup step applies the canonical SQL schema, migrates model metadata and
 # legacy backend settings into PostgreSQL, and saves the encrypted application session

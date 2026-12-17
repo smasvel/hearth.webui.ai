@@ -2022,10 +2022,13 @@ of claiming the service started. First-time setup requires Python 3.12+ and repo
 an actionable error if service installation is requested without systemd. Installing
 missing host packages no longer tries to restart an already accessible Docker daemon.
 
-Linux browser installation includes Playwright's required OS libraries using
-`playwright install --with-deps chromium` (sudo may be requested). `--skip-browser`
-skips both the browser and those libraries. This prevents a fresh installation from
-reporting success with a Chromium executable that cannot launch.
+Linux browser and MCP tool installation includes Playwright's Chromium browser and
+required OS libraries using `playwright install --with-deps chromium` (sudo may be
+requested), `@playwright/mcp` under `$HOME/.local/share/hearth/mcp` (when `npm` is
+available), `duckduckgo-mcp-server` in `.venv`, and the built-in `python_repl` MCP
+server (`tools/python_repl_mcp.py`). `--skip-browser` skips browser and browser-MCP
+installation. This prevents a fresh installation from reporting success with a Chromium
+executable or MCP server that cannot launch.
 
 ### Containerized Hearth on Linux
 

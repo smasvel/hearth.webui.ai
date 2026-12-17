@@ -652,42 +652,47 @@ def download_model(query: str):
         except (requests.RequestException, ValueError, TypeError):
             expected_sizes = {}
 
+    from hearth.backends import llamacpp_client as _llamacpp
+    target_dir = Path.home() / ".lmstudio" / "models" / repo
     total_files = len(targets)
     known_total_bytes = sum(expected_sizes.get(f, 0) for f in targets) if len(expected_sizes) == total_files else 0
     completed_bytes = 0
     local_path = None
     for idx, fname in enumerate(targets, start=1):
-        base_pct = (
-            round(completed_bytes * 100.0 / known_total_bytes, 1)
-            if known_total_bytes > 0
-            else round((idx - 1) * 100.0 / total_files, 1)
-        )
-        yield {
-            "model_name": model_name,
-            "part_files": part_names,
-            "file": Path(fname).name,
-            "file_index": idx,
-            "total_files": total_files,
-            "file_percent": 0.0,
-            "percent": base_pct,
-            "bytes_downloaded": completed_bytes,
-            "bytes_total": known_total_bytes,
-        }
+        url = f"https://huggingface.co/{repo}/resolve/main/{fname}"
+        dest = target_dir / fname
+        last_ev = None
         try:
-            downloaded = hf_hub_download(repo_id=repo, filename=fname, token=hf_token)
+            for ev in _llamacpp._download_one(
+                url, dest, Path(fname).name, file_index=idx, total_files=total_files
+            ):
+                last_ev = ev
+                file_dl = int(ev.get("bytes_downloaded") or 0)
+                file_tot = int(ev.get("bytes_total") or expected_sizes.get(fname, 0))
+                agg_dl = completed_bytes + file_dl
+                agg_tot = known_total_bytes if known_total_bytes > 0 else (
+                    file_tot if total_files == 1 else 0
+                )
+                agg_pct = (
+                    round(min(agg_dl, agg_tot) * 100.0 / agg_tot, 1)
+                    if agg_tot > 0
+                    else round(((idx - 1) + (float(ev.get("percent") or 0.0) / 100.0)) * 100.0 / total_files, 1)
+                )
+                yield {
+                    "model_name": model_name,
+                    "part_files": part_names,
+                    "file": Path(fname).name,
+                    "file_index": idx,
+                    "total_files": total_files,
+                    "file_percent": float(ev.get("percent") or 0.0),
+                    "percent": agg_pct,
+                    "bytes_downloaded": agg_dl,
+                    "bytes_total": agg_tot,
+                }
         except Exception as exc:
-            msg = str(exc)
-            if "401" in msg or "403" in msg or "gated" in msg.lower():
-                raise KoboldError(
-                    f"Hugging Face denied access to '{repo}/{fname}'. Add or verify your Hugging Face token "
-                    "in Settings → Backends → Hugging Face and accept the model license on huggingface.co."
-                ) from exc
             raise KoboldError(f"Download of '{repo}/{fname}' failed: {exc}") from exc
-        part_size = 0
-        try:
-            part_size = os.path.getsize(downloaded)
-        except OSError:
-            part_size = expected_sizes.get(fname, 0)
+        downloaded = str(dest)
+        part_size = int((last_ev or {}).get("bytes_total") or 0) or (dest.stat().st_size if dest.is_file() else expected_sizes.get(fname, 0))
         completed_bytes += part_size
         if idx == 1:
             local_path = downloaded

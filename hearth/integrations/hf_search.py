@@ -442,8 +442,9 @@ def apply_host_size_limits(results: list[dict], profile: HostProfile | None = No
             continue
         fmt = r.get("format")
         if fmt in ("GGUF", "MLX"):
+            is_disk_streamed = "lookatmyquant" in str(r.get("id") or "").casefold()
             r["max_load_gb"] = max_load
-            if size_gb > max_load:
+            if size_gb > max_load and not is_disk_streamed:
                 r["supported"] = False
                 r["support_status"] = "unsupported"
                 r["supported_backends"] = []

@@ -5720,6 +5720,7 @@ def api_load_model():
             llamacpp.load_model(
                 model_key,
                 context_length=_desired_model_context("llamacpp", model_key, explicit=body.get("context_length")),
+                runtime=body.get("runtime"),
             )
         except (llamacpp.LlamaCppError, RuntimeError) as exc:
             return jsonify({"error": str(exc)}), 502
@@ -6239,8 +6240,9 @@ def _normalize_model_results(
                             f"{mode_desc} max loading size ({cap:.1f} GB)."
                         )
                 elif backend in ("llamacpp", "lemonade", "lmstudio", "kobold", "q38rocm"):
+                    is_disk_streamed = "lookatmyquant" in model_id.casefold()
                     max_load = host.max_load_gb()
-                    if size_gb > max_load:
+                    if size_gb > max_load and not is_disk_streamed:
                         supported = False
                         support_reason = (
                             f"GGUF size ({size_gb:.1f} GB) exceeds this device's max loading size "
@@ -6399,6 +6401,26 @@ def api_search_models():
             if gguf_cards:
                 lemonade.fill_result_sizes(gguf_cards, max_load_gb=profile.max_load_gb())
             hf_search.apply_host_size_limits(hf_results, profile=profile)
+            if (
+                sum(1 for r in hf_results if r.get("supported")) < 5
+                and profile.os_name == "macos"
+                and format_filter in ("all", "mlx", "")
+            ):
+                seen_ids = {str(r.get("id") or "").casefold() for r in hf_results}
+                for suffix in ("LookAtMyQuant", "MLX"):
+                    extra = hf_search.search_any(
+                        f"{query} {suffix}".strip(),
+                        sort=sort_by,
+                        format_filter=format_filter,
+                        supported_only=False,
+                        profile=profile,
+                    )
+                    hf_search.apply_host_size_limits(extra, profile=profile)
+                    for item in extra:
+                        rid = str(item.get("id") or "").casefold()
+                        if item.get("supported") and rid and rid not in seen_ids:
+                            seen_ids.add(rid)
+                            hf_results.append(item)
             if supported_only:
                 hf_results = [r for r in hf_results if r.get("supported")]
             return jsonify({"results": filtered(hf_results), "host_profile": profile.to_dict()})

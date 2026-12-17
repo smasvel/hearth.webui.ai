@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import threading
 import sys
 from pathlib import Path
@@ -43,6 +44,16 @@ from hearth.storage import browse_history_store
 # fails with "Missing X server or $DISPLAY" even though this process's own environment
 # has DISPLAY set correctly - the subprocess just never receives it. Hardcoded to this
 # machine's VNC display since that's the only display this single-user setup has.
+def _node_bin() -> str:
+    override = os.environ.get("HEARTH_NODE_BIN")
+    if override:
+        return override
+    bundled = Path.home() / ".local/share/hearth/node/bin/node"
+    if bundled.is_file():
+        return str(bundled)
+    return shutil.which("node") or str(bundled)
+
+
 def _chromium_path() -> str:
     override = os.environ.get("HEARTH_CHROMIUM_PATH")
     if override:
@@ -50,13 +61,27 @@ def _chromium_path() -> str:
     manifest = Path(playwright.__file__).parent / "driver/package/browsers.json"
     browsers = json.loads(manifest.read_text())["browsers"]
     revision = next(b["revision"] for b in browsers if b["name"] == "chromium")
-    cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache/ms-playwright")))
-    return str(cache / f"chromium-{revision}" / "chrome-linux64/chrome")
+    default_cache = (
+        Path.home() / "Library/Caches/ms-playwright"
+        if sys.platform == "darwin"
+        else Path.home() / ".cache/ms-playwright"
+    )
+    cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", str(default_cache)))
+    root = cache / f"chromium-{revision}"
+    if sys.platform == "darwin":
+        for rel in (
+            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+        ):
+            cand = root / rel
+            if cand.is_file():
+                return str(cand)
+    return str(root / "chrome-linux64/chrome")
 
 
 _SERVERS = {
     "playwright": StdioServerParameters(
-        command=os.environ.get("HEARTH_NODE_BIN", str(Path.home() / ".local/share/hearth/node/bin/node")),
+        command=_node_bin(),
         args=[str(Path.home() / ".local/share/hearth/mcp/node_modules/@playwright/mcp/cli.js"), "--headless", "--browser", "chromium", "--executable-path", _chromium_path()],
         env={**get_default_environment(), "DISPLAY": os.environ.get("DISPLAY", ":2")},
     ),
