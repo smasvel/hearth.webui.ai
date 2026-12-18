@@ -159,13 +159,25 @@ def _rank_and_diversify(query: str, results: list[dict], limit: int) -> list[dic
     return selected
 
 
+def _ddgs_text(query: str, max_results: int) -> list[dict]:
+    for backend in ("bing", "auto", "yahoo", "google"):
+        try:
+            rows = DDGS().text(query, max_results=max_results, backend=backend) or []
+            valid = [r for r in rows if str(r.get("href") or "").startswith(("http://", "https://"))]
+            if valid:
+                return valid
+        except Exception:
+            continue
+    return []
+
+
 def search(query: str, max_results: int = 6) -> list[dict]:
     try:
         planned_queries = _research_queries(query)
         candidates = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(planned_queries)) as pool:
             futures = [
-                pool.submit(DDGS().text, planned, max_results=min(max_results, 500))
+                pool.submit(_ddgs_text, planned, min(max_results, 500))
                 for planned in planned_queries
             ]
             for future in futures:

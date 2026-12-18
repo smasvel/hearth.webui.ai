@@ -1363,6 +1363,32 @@ def _execute_playwright_search(
         app.logger.warning("Playwright MCP unavailable for playwright_search: %s", exc)
         mcp_result = None
 
+    if mcp_result is None and not effective_query:
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as _pw:
+                _browser = _pw.chromium.launch(headless=True)
+                try:
+                    _ctx = _browser.new_context(
+                        user_agent=(
+                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        )
+                    )
+                    _page = _ctx.new_page()
+                    _page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+                    _page.wait_for_timeout(1000)
+                    _title = (_page.title() or "").strip()
+                    _final_url = _page.url or target_url
+                    _body = (_page.locator("body").inner_text(timeout=5000) or "").strip()
+                    if _body and "/home-error/" not in _final_url and "418.html" not in _final_url:
+                        mcp_result = f"Page URL: {_final_url}\nPage Title: {_title}\n\n{_body}"
+                finally:
+                    _browser.close()
+        except Exception as pw_exc:
+            app.logger.warning("Python Playwright fallback failed for playwright_search: %s", pw_exc)
+            mcp_result = None
+
     mcp_usable = bool(
         mcp_result
         and not mcp_result.startswith(("Error:", "Tool error:"))

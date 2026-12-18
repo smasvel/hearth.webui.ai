@@ -92,7 +92,9 @@ if [[ $install_hearth_mlx -eq 1 && -f "$project_dir/hearth-mlx/build.sh" ]]; the
   fi
 fi
 if [[ $install_browser -eq 1 ]]; then
-  if sudo -n true 2>/dev/null; then
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    .venv/bin/python -m playwright install chromium
+  elif sudo -n true 2>/dev/null; then
     .venv/bin/python -m playwright install --with-deps chromium
   else
     .venv/bin/python -m playwright install chromium
@@ -103,7 +105,7 @@ if [[ $install_browser -eq 1 ]]; then
   if command -v npm >/dev/null 2>&1; then
     npm install --prefix "$mcp_dir" --no-audit --no-fund @playwright/mcp || echo 'Note: @playwright/mcp install failed; retry with: npm install --prefix "$HOME/.local/share/hearth/mcp" @playwright/mcp'
   else
-    echo 'Note: npm not found; install Node.js/npm and run `npm install --prefix "$HOME/.local/share/hearth/mcp" @playwright/mcp` for Playwright MCP.'
+    echo 'Note: npm not found; skipping optional @playwright/mcp (Python Playwright online search and page rendering still work automatically).'
   fi
   .venv/bin/python -m pip install --quiet duckduckgo-mcp-server || echo 'Note: optional duckduckgo-mcp-server install skipped.'
 fi
