@@ -13,14 +13,61 @@ find_library(XRT_COREUTIL_LIB
 
 find_library(UUID_LIB NAMES uuid libuuid.so.1 HINTS /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu REQUIRED)
 find_package(OpenMP)
+find_package(Vulkan QUIET)
+find_program(GLSLC_EXECUTABLE glslc)
 
-add_library(hearth_npu SHARED src/npu_engine.cpp src/qwen4_runner.cpp)
+set(HEARTH_NPU_SOURCES src/npu_engine.cpp src/qwen4_runner.cpp)
+if(Vulkan_FOUND AND GLSLC_EXECUTABLE)
+    list(APPEND HEARTH_NPU_SOURCES src/vk_igpu.cpp)
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
+    set(HEARTH_VK_SHADERS q8nx_gemm q8nx_gemv q4k_gemv q4k_moe_gate_up q4k_moe_down deltanet_conv_norm deltanet_recurrence)
+    set(HEARTH_VK_SPV_OUTPUTS)
+    foreach(SH ${HEARTH_VK_SHADERS})
+        add_custom_command(
+            OUTPUT "${CMAKE_BINARY_DIR}/shaders/${SH}.spv"
+            COMMAND "${GLSLC_EXECUTABLE}" -O --target-env=vulkan1.3
+                    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SH}.comp"
+                    -o "${CMAKE_BINARY_DIR}/shaders/${SH}.spv"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SH}.comp"
+            COMMENT "Compiling ${SH}.comp -> SPIR-V"
+        )
+        list(APPEND HEARTH_VK_SPV_OUTPUTS "${CMAKE_BINARY_DIR}/shaders/${SH}.spv")
+    endforeach()
+    add_custom_target(hearth_vk_shaders ALL DEPENDS ${HEARTH_VK_SPV_OUTPUTS})
+endif()
+
+add_library(hearth_npu SHARED ${HEARTH_NPU_SOURCES})
 target_include_directories(hearth_npu PUBLIC include "${XRT_INCLUDE_DIR}")
 target_link_libraries(hearth_npu PRIVATE "${XRT_COREUTIL_LIB}" "${UUID_LIB}")
 if(OpenMP_CXX_FOUND)
     target_link_libraries(hearth_npu PRIVATE OpenMP::OpenMP_CXX)
 endif()
+if(Vulkan_FOUND AND GLSLC_EXECUTABLE)
+    add_dependencies(hearth_npu hearth_vk_shaders)
+    target_link_libraries(hearth_npu PRIVATE Vulkan::Vulkan)
+    target_compile_definitions(hearth_npu PRIVATE
+        HEARTH_NPU_HAS_VULKAN=1
+        HEARTH_VK_SHADER_PATH="${CMAKE_BINARY_DIR}/shaders/q8nx_gemm.spv"
+    )
+endif()
 target_compile_options(hearth_npu PRIVATE -O3 -march=native -Wall -Wextra)
+
+if(Vulkan_FOUND AND GLSLC_EXECUTABLE)
+    add_executable(vk_igpu_bench src/vk_igpu_bench.cpp src/vk_igpu.cpp)
+    add_dependencies(vk_igpu_bench hearth_vk_shaders)
+    target_include_directories(vk_igpu_bench PRIVATE include)
+    target_link_libraries(vk_igpu_bench PRIVATE Vulkan::Vulkan)
+    target_compile_options(vk_igpu_bench PRIVATE -O3 -march=native -Wall -Wextra)
+
+    add_executable(vk_q4k_bench src/vk_q4k_bench.cpp src/vk_igpu.cpp)
+    add_dependencies(vk_q4k_bench hearth_vk_shaders)
+    target_include_directories(vk_q4k_bench PRIVATE include)
+    target_link_libraries(vk_q4k_bench PRIVATE Vulkan::Vulkan)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(vk_q4k_bench PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    target_compile_options(vk_q4k_bench PRIVATE -O3 -march=native -Wall -Wextra)
+endif()
 
 add_executable(hearth_npu_bench src/npu_bench.cpp)
 target_include_directories(hearth_npu_bench PRIVATE include)

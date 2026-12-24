@@ -1,0 +1,58 @@
+#version 450
+
+// DeltaNet 4-tap Conv1D + SiLU + Q/K L2 normalization on GPU.
+// Stage A (mode == 0): shifts conv_state[4][8192], writes qkv[8192] to slot 3, computes conv_out[8192] = silu(conv4).
+// Stage B (mode == 1): L2-normalizes q_n[16][128] (with 1/sqrt(128)) and k_n[16][128].
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QkvBuf { float qkv_in[]; };
+layout(set = 0, binding = 1, std430) buffer ConvStateBuf { float conv_state[]; }; // 4 * 8192
+layout(set = 0, binding = 2, std430) readonly buffer ConvWeightBuf { float conv_w[]; }; // 4 * 8192
+layout(set = 0, binding = 3, std430) buffer ConvOutBuf { float conv_out[]; }; // 8192
+
+layout(std430, push_constant) uniform PushConstants {
+    uint mode; // 0 = conv1d+silu (64 workgroups of 128), 1 = q/k l2 norm (32 workgroups of 128)
+} pc;
+
+shared float s_sum[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if (pc.mode == 0u) {
+        uint i = wg * 128u + tid;
+        if (i >= 8192u) return;
+
+        float s0 = conv_state[8192u + i];
+        float s1 = conv_state[16384u + i];
+        float s2 = conv_state[24576u + i];
+        float s3 = qkv_in[i];
+
+        conv_state[i]          = s0;
+        conv_state[8192u + i]  = s1;
+        conv_state[16384u + i] = s2;
+        conv_state[24576u + i] = s3;
+
+        float acc = s0 * conv_w[i]
+                  + s1 * conv_w[8192u + i]
+                  + s2 * conv_w[16384u + i]
+                  + s3 * conv_w[24576u + i];
+        conv_out[i] = acc / (1.0 + exp(-acc));
+    } else {
+        // wg 0..15 = Q heads (offset 0), wg 16..31 = K heads (offset 2048)
+        uint base = wg * 128u;
+        float v = conv_out[base + tid];
+        s_sum[tid] = v * v;
+        barrier();
+
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+            barrier();
+        }
+        float scale = (wg < 16u) ? 0.08838834764831845 : 1.0;
+        float inv = scale / sqrt(s_sum[0] + 1e-6);
+        conv_out[base + tid] = v * inv;
+    }
+}

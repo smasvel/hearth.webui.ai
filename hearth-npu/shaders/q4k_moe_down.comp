@@ -1,0 +1,107 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused Q4_K MoE Down + Weighted Sum compute shader for AMD RDNA 3.5 (Radeon 890M).
+// Runs 64 row-blocks (2048 output rows), each with 4 waves splitting the 8 experts (2 experts/wave).
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer DownBuf {
+    uint8_t down_bytes[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer HiddenBuf {
+    float h_in[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuf {
+    float y_out[];
+};
+
+layout(std430, push_constant) uniform PushConstants {
+    uvec4 exp_lo;
+    uvec4 exp_hi;
+    vec4 w_lo;
+    vec4 w_hi;
+    uint down_byte_offset;
+    uint rb_count;          // 64 (2048 rows)
+    uint kc;                // 2  (512 cols)
+    uint exp_stride_bytes;  // 64 * 2 * 4736 = 606208
+} pc;
+
+const uint K_Q4K_CHUNK_BYTES = 4736u;
+
+shared float s_partial[4][32];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.rb_count) return;
+
+    uint t = gl_LocalInvocationID.x;   // 0..31 (output row)
+    uint wy = gl_LocalInvocationID.y;  // 0..3  (expert pair stripe)
+
+    uint b = t >> 1u;
+    bool is_hi = (t & 1u) != 0u;
+    uint in_dim = pc.kc * 256u;
+
+    float y_acc = 0.0;
+
+    for (uint e = wy; e < 8u; e += 4u) {
+        uint exp_id = pc.exp_lo.x;
+        float w_e = pc.w_lo.x;
+        if (e == 1u) { exp_id = pc.exp_lo.y; w_e = pc.w_lo.y; }
+        else if (e == 2u) { exp_id = pc.exp_lo.z; w_e = pc.w_lo.z; }
+        else if (e == 3u) { exp_id = pc.exp_lo.w; w_e = pc.w_lo.w; }
+        else if (e == 4u) { exp_id = pc.exp_hi.x; w_e = pc.w_hi.x; }
+        else if (e == 5u) { exp_id = pc.exp_hi.y; w_e = pc.w_hi.y; }
+        else if (e == 6u) { exp_id = pc.exp_hi.z; w_e = pc.w_hi.z; }
+        else if (e == 7u) { exp_id = pc.exp_hi.w; w_e = pc.w_hi.w; }
+        uint h_base = e * in_dim;
+        uint rb_base = pc.down_byte_offset + exp_id * pc.exp_stride_bytes + r * pc.kc * K_Q4K_CHUNK_BYTES;
+
+        float e_acc = 0.0;
+        for (uint k = 0u; k < pc.kc; ++k) {
+            uint blk = rb_base + k * K_Q4K_CHUNK_BYTES;
+
+            uint sm_off = 4608u + t * 2u;
+            float S_v = uintBitsToFloat((uint(down_bytes[blk + sm_off]) | (uint(down_bytes[blk + sm_off + 1u]) << 8u)) << 16u);
+            float M_v = uintBitsToFloat((uint(down_bytes[blk + sm_off + 64u]) | (uint(down_bytes[blk + sm_off + 65u]) << 8u)) << 16u);
+
+            for (uint g = 0u; g < 8u; ++g) {
+                float sc = S_v * float(uint(down_bytes[blk + g * 32u + t]));
+                float mn = M_v * float(uint(down_bytes[blk + 256u + g * 32u + t]));
+
+                uint col_base = h_base + k * 256u + g * 32u;
+                uint qbase = blk + 512u + g * 512u + b;
+
+                float qacc = 0.0;
+                float sx = 0.0;
+                for (uint c = 0u; c < 32u; c += 2u) {
+                    float x0 = h_in[col_base + c];
+                    float x1 = h_in[col_base + c + 1u];
+                    sx += x0 + x1;
+
+                    uint p0 = uint(down_bytes[qbase + (c + 0u) * 16u]);
+                    uint p1 = uint(down_bytes[qbase + (c + 1u) * 16u]);
+                    float q0 = float(is_hi ? (p0 >> 4u) : (p0 & 0x0Fu));
+                    float q1 = float(is_hi ? (p1 >> 4u) : (p1 & 0x0Fu));
+
+                    qacc = fma(q0, x0, qacc);
+                    qacc = fma(q1, x1, qacc);
+                }
+                e_acc = fma(sc, qacc, fma(mn, sx, e_acc));
+            }
+        }
+        y_acc = fma(w_e, e_acc, y_acc);
+    }
+
+    s_partial[wy][t] = y_acc;
+    barrier();
+
+    if (wy == 0u) {
+        y_out[r * 32u + t] = s_partial[0][t] + s_partial[1][t] + s_partial[2][t] + s_partial[3][t];
+    }
+}

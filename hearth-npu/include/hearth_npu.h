@@ -25,8 +25,10 @@ typedef struct hearth_qwen4_step_stats {
     double npu_total_ms;
     double cpu_ops_ms;
     double lm_head_ms;
+    double igpu_ms;
     uint32_t npu_dispatches;
     uint32_t npu_evicts;
+    uint32_t igpu_dispatches;
 } hearth_qwen4_step_stats;
 
 // Generic 3-buffer XRT kernel context (args 3, 4, 5 = in0, in1, out0).

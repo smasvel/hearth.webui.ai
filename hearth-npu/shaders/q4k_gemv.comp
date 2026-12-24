@@ -1,0 +1,96 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// High-throughput Q4_K M=1 GEMV compute shader for AMD RDNA 3.5 (Radeon 890M).
+// 4 waves (local_size_y = 4) cooperate per row-block (32 output rows), splitting
+// the K-groups (kc * 8) across waves. 45.6% less memory traffic than Q8NX!
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightBuf {
+    uint8_t w_bytes[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer InputBuf {
+    float x_data[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint rb_start;
+    uint rb_count;
+    uint kc;
+    uint M;
+    uint in_dim;
+    uint out_dim;
+    uint w_byte_offset;
+    uint y_row_offset;
+} pc;
+
+const uint K_Q4K_CHUNK_BYTES = 4736u;
+
+shared float s_partial[4][32];
+
+void main() {
+    uint local_rb = gl_WorkGroupID.x;
+    if (local_rb >= pc.rb_count) return;
+
+    uint t = gl_LocalInvocationID.x;   // 0..31 (output row)
+    uint wy = gl_LocalInvocationID.y;  // 0..3  (K-group stripe)
+    uint rb = pc.rb_start + local_rb;
+
+    uint b = t >> 1u;
+    bool is_hi = (t & 1u) != 0u;
+
+    float acc = 0.0;
+    uint rb_base = pc.w_byte_offset + rb * pc.kc * K_Q4K_CHUNK_BYTES;
+    uint total_groups = pc.kc * 8u;
+
+    for (uint kg = wy; kg < total_groups; kg += 4u) {
+        uint k = kg >> 3u;
+        uint g = kg & 7u;
+        uint col_base = kg * 32u;
+        uint blk = rb_base + k * K_Q4K_CHUNK_BYTES;
+
+        uint sm_off = 4608u + t * 2u;
+        float S_v = uintBitsToFloat((uint(w_bytes[blk + sm_off]) | (uint(w_bytes[blk + sm_off + 1u]) << 8u)) << 16u);
+        float M_v = uintBitsToFloat((uint(w_bytes[blk + sm_off + 64u]) | (uint(w_bytes[blk + sm_off + 65u]) << 8u)) << 16u);
+
+        float sc = S_v * float(uint(w_bytes[blk + g * 32u + t]));
+        float mn = M_v * float(uint(w_bytes[blk + 256u + g * 32u + t]));
+
+        uint qbase = blk + 512u + g * 512u + b;
+        float qacc = 0.0;
+        float sx = 0.0;
+
+        for (uint c = 0u; c < 32u; c += 2u) {
+            float x0 = x_data[col_base + c];
+            float x1 = x_data[col_base + c + 1u];
+            sx += x0 + x1;
+
+            uint p0 = uint(w_bytes[qbase + (c + 0u) * 16u]);
+            uint p1 = uint(w_bytes[qbase + (c + 1u) * 16u]);
+            float q0 = float(is_hi ? (p0 >> 4u) : (p0 & 0x0Fu));
+            float q1 = float(is_hi ? (p1 >> 4u) : (p1 & 0x0Fu));
+
+            qacc = fma(q0, x0, qacc);
+            qacc = fma(q1, x1, qacc);
+        }
+
+        acc = fma(sc, qacc, fma(mn, sx, acc));
+    }
+
+    s_partial[wy][t] = acc;
+    barrier();
+
+    if (wy == 0u) {
+        y_data[pc.y_row_offset + local_rb * 32u + t] =
+            s_partial[0][t] + s_partial[1][t] + s_partial[2][t] + s_partial[3][t];
+    }
+}

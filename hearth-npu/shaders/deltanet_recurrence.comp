@@ -1,0 +1,75 @@
+#version 450
+
+// DeltaNet 32-head 128x128 recurrence + RMSNorm + sigmoid gate on GPU.
+// 32 workgroups (1 per head), local_size_x = 128 (1 thread per column d=0..127 of S[128][128]).
+// Keeps ssm_state[32][128][128] (2 MB/layer) resident in GPU VRAM.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ConvOutBuf { float conv_out[]; }; // q[0..2047], k[2048..4095], v[4096..8191]
+layout(set = 0, binding = 1, std430) readonly buffer ZBuf { float z_in[]; };           // 4096
+layout(set = 0, binding = 2, std430) buffer SsmStateBuf { float ssm_state[]; };        // 32 * 128 * 128
+layout(set = 0, binding = 3, std430) readonly buffer SsmParamsBuf { float params[]; }; // [0..31]=alpha_v, [32..63]=beta_v, [64..95]=dt_bias, [96..127]=ssm_a, [128..255]=ssm_norm
+layout(set = 0, binding = 4, std430) writeonly buffer OGatedBuf { float o_gated[]; };  // 4096
+
+shared float s_q[128];
+shared float s_k[128];
+shared float s_o[128];
+shared float s_sq[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;   // 0..31
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint g_idx = h >> 1u;        // 0..15
+
+    s_q[d] = conv_out[g_idx * 128u + d];
+    s_k[d] = conv_out[2048u + g_idx * 128u + d];
+    barrier();
+
+    float alpha_v = params[h];
+    float beta_v  = params[32u + h];
+    float dt_bias = params[64u + h];
+    float ssm_a   = params[96u + h];
+
+    float x_sp = alpha_v + dt_bias;
+    float sp = (x_sp > 20.0) ? x_sp : log(1.0 + exp(x_sp));
+    float g_log = clamp(sp * ssm_a, -50.0, 0.0);
+    float decay = exp(g_log);
+    float beta = 1.0 / (1.0 + exp(-beta_v));
+
+    uint s_base = h * 16384u;
+    float vh = conv_out[4096u + h * 128u + d];
+
+    // Step 1: S = decay * S, and compute kv_d = sum_r S[r][d] * k[r]
+    float kv = 0.0;
+    for (uint r = 0u; r < 128u; ++r) {
+        uint idx = s_base + r * 128u + d;
+        float s_val = ssm_state[idx] * decay;
+        ssm_state[idx] = s_val;
+        kv = fma(s_val, s_k[r], kv);
+    }
+
+    // Step 2: delta_d = beta * (v[d] - kv_d), update S[r][d] += k[r] * delta_d, and o[d] = sum_r S[r][d] * q[r]
+    float delta = beta * (vh - kv);
+    float o_val = 0.0;
+    for (uint r = 0u; r < 128u; ++r) {
+        uint idx = s_base + r * 128u + d;
+        float s_new = fma(s_k[r], delta, ssm_state[idx]);
+        ssm_state[idx] = s_new;
+        o_val = fma(s_new, s_q[r], o_val);
+    }
+
+    s_o[d] = o_val;
+    s_sq[d] = o_val * o_val;
+    barrier();
+
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (d < stride) s_sq[d] += s_sq[d + stride];
+        barrier();
+    }
+
+    float rms_inv = inversesqrt(s_sq[0] * (1.0 / 128.0) + 1e-6);
+    float o_norm = s_o[d] * rms_inv * params[128u + d];
+    float z = z_in[h * 128u + d];
+    o_gated[h * 128u + d] = o_norm * (1.0 / (1.0 + exp(-z)));
+}

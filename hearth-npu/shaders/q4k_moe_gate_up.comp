@@ -1,0 +1,137 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused Q4_K MoE Gate + Up + SiLU compute shader for AMD RDNA 3.5 (Radeon 890M).
+// Runs all 8 active experts x 16 row-blocks = 128 workgroups (512 waves) in parallel.
+// Q4_K chunk layout (4,736 bytes = 32 output rows x 256 input cols):
+//   [0..255]:     uint8_t scales[8][32]
+//   [256..511]:   uint8_t mins[8][32]
+//   [512..4607]:  uint8_t qs[8][32][16] (lo nibble = row 2*b, hi nibble = row 2*b+1)
+//   [4608..4671]: uint16_t S[32] (BF16 super-scale)
+//   [4672..4735]: uint16_t M[32] (BF16 super-min)
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer GateBuf {
+    uint8_t gate_bytes[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer UpBuf {
+    uint8_t up_bytes[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer InputBuf {
+    float x_data[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer OutputBuf {
+    float h_out[];
+};
+
+layout(std430, push_constant) uniform PushConstants {
+    uvec4 exp_lo;
+    uvec4 exp_hi;
+    uint gate_byte_offset;
+    uint up_byte_offset;
+    uint rb_count;          // 16 (512 rows)
+    uint kc;                // 8  (2048 cols)
+    uint exp_stride_bytes;  // 16 * 8 * 4736 = 606208
+} pc;
+
+const uint K_Q4K_CHUNK_BYTES = 4736u;
+
+shared float s_gate[4][32];
+shared float s_up[4][32];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint e = gl_WorkGroupID.y;
+    if (r >= pc.rb_count || e >= 8u) return;
+
+    uint t = gl_LocalInvocationID.x;   // 0..31 (output row)
+    uint wy = gl_LocalInvocationID.y;  // 0..3  (K-group stripe)
+
+    uint exp_id = pc.exp_lo.x;
+    if (e == 1u) exp_id = pc.exp_lo.y;
+    else if (e == 2u) exp_id = pc.exp_lo.z;
+    else if (e == 3u) exp_id = pc.exp_lo.w;
+    else if (e == 4u) exp_id = pc.exp_hi.x;
+    else if (e == 5u) exp_id = pc.exp_hi.y;
+    else if (e == 6u) exp_id = pc.exp_hi.z;
+    else if (e == 7u) exp_id = pc.exp_hi.w;
+    uint b = t >> 1u;
+    bool is_hi = (t & 1u) != 0u;
+
+    uint g_rb_base = pc.gate_byte_offset + exp_id * pc.exp_stride_bytes + r * pc.kc * K_Q4K_CHUNK_BYTES;
+    uint u_rb_base = pc.up_byte_offset   + exp_id * pc.exp_stride_bytes + r * pc.kc * K_Q4K_CHUNK_BYTES;
+
+    float g_acc = 0.0;
+    float u_acc = 0.0;
+
+    uint total_groups = pc.kc * 8u;
+    for (uint kg = wy; kg < total_groups; kg += 4u) {
+        uint k = kg >> 3u;
+        uint g = kg & 7u;
+        uint col_base = kg * 32u;
+
+        uint g_blk = g_rb_base + k * K_Q4K_CHUNK_BYTES;
+        uint u_blk = u_rb_base + k * K_Q4K_CHUNK_BYTES;
+
+        // Super-scales S and super-mins M (BF16)
+        uint sm_off = 4608u + t * 2u;
+        float g_S = uintBitsToFloat((uint(gate_bytes[g_blk + sm_off]) | (uint(gate_bytes[g_blk + sm_off + 1u]) << 8u)) << 16u);
+        float g_M = uintBitsToFloat((uint(gate_bytes[g_blk + sm_off + 64u]) | (uint(gate_bytes[g_blk + sm_off + 65u]) << 8u)) << 16u);
+        float u_S = uintBitsToFloat((uint(up_bytes[u_blk + sm_off]) | (uint(up_bytes[u_blk + sm_off + 1u]) << 8u)) << 16u);
+        float u_M = uintBitsToFloat((uint(up_bytes[u_blk + sm_off + 64u]) | (uint(up_bytes[u_blk + sm_off + 65u]) << 8u)) << 16u);
+
+        float g_sc = g_S * float(uint(gate_bytes[g_blk + g * 32u + t]));
+        float g_mn = g_M * float(uint(gate_bytes[g_blk + 256u + g * 32u + t]));
+        float u_sc = u_S * float(uint(up_bytes[u_blk + g * 32u + t]));
+        float u_mn = u_M * float(uint(up_bytes[u_blk + 256u + g * 32u + t]));
+
+        uint g_qbase = g_blk + 512u + g * 512u + b;
+        uint u_qbase = u_blk + 512u + g * 512u + b;
+
+        float g_qacc = 0.0;
+        float u_qacc = 0.0;
+        float sx = 0.0;
+
+        for (uint c = 0u; c < 32u; c += 2u) {
+            float x0 = x_data[col_base + c];
+            float x1 = x_data[col_base + c + 1u];
+            sx += x0 + x1;
+
+            uint gp0 = uint(gate_bytes[g_qbase + (c + 0u) * 16u]);
+            uint gp1 = uint(gate_bytes[g_qbase + (c + 1u) * 16u]);
+            uint up0 = uint(up_bytes[u_qbase + (c + 0u) * 16u]);
+            uint up1 = uint(up_bytes[u_qbase + (c + 1u) * 16u]);
+
+            float gq0 = float(is_hi ? (gp0 >> 4u) : (gp0 & 0x0Fu));
+            float gq1 = float(is_hi ? (gp1 >> 4u) : (gp1 & 0x0Fu));
+            float uq0 = float(is_hi ? (up0 >> 4u) : (up0 & 0x0Fu));
+            float uq1 = float(is_hi ? (up1 >> 4u) : (up1 & 0x0Fu));
+
+            g_qacc = fma(gq0, x0, g_qacc);
+            g_qacc = fma(gq1, x1, g_qacc);
+            u_qacc = fma(uq0, x0, u_qacc);
+            u_qacc = fma(uq1, x1, u_qacc);
+        }
+
+        g_acc = fma(g_sc, g_qacc, fma(g_mn, sx, g_acc));
+        u_acc = fma(u_sc, u_qacc, fma(u_mn, sx, u_acc));
+    }
+
+    s_gate[wy][t] = g_acc;
+    s_up[wy][t] = u_acc;
+    barrier();
+
+    if (wy == 0u) {
+        float gs = s_gate[0][t] + s_gate[1][t] + s_gate[2][t] + s_gate[3][t];
+        float us = s_up[0][t] + s_up[1][t] + s_up[2][t] + s_up[3][t];
+        float silu_g = gs / (1.0 + exp(-gs));
+        h_out[e * (pc.rb_count * 32u) + r * 32u + t] = silu_g * us;
+    }
+}

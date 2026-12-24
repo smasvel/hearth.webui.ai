@@ -1,0 +1,113 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Vectorized 32-bit Q8NX M=1 GEMV compute shader for AMD RDNA 3.5 (Radeon 890M).
+// Each thread in local_size_x=8 computes 4 consecutive output rows (32 rows total per WG)
+// using a single 32-bit uint load per column (4x fewer memory instructions + 4x x-reuse).
+// local_size_y=8 splits the K-groups across 8 stripes (64 threads = 2 waves/WG).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightBuf {
+    uint w_u32[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer InputBuf {
+    float x_data[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint rb_start;
+    uint rb_count;
+    uint kc;
+    uint M;
+    uint in_dim;
+    uint out_dim;
+    uint w_byte_offset; // Always 4-byte aligned for Q8NX tensors
+    uint y_row_offset;
+} pc;
+
+const uint K_CHUNK_U32 = 2176u; // 8704 / 4
+
+shared vec4 s_partial[8][8];
+
+void main() {
+    uint local_rb = gl_WorkGroupID.x;
+    if (local_rb >= pc.rb_count) return;
+
+    uint tx = gl_LocalInvocationID.x; // 0..7 (handles rows 4*tx .. 4*tx+3)
+    uint ty = gl_LocalInvocationID.y; // 0..7 (K-group stripe)
+    uint rb = pc.rb_start + local_rb;
+
+    vec4 acc = vec4(0.0);
+    uint rb_base = (pc.w_byte_offset >> 2u) + rb * pc.kc * K_CHUNK_U32;
+    uint total_groups = pc.kc * 8u;
+
+    for (uint kg = ty; kg < total_groups; kg += 8u) {
+        uint k = kg >> 3u;
+        uint g = kg & 7u;
+        uint blk = rb_base + k * K_CHUNK_U32;
+        uint q_blk = blk + 128u; // 512 / 4
+        uint col_base = kg * 32u;
+
+        // Load 4 BF16 scales (2 x uint32) for rows 4*tx .. 4*tx+3
+        uint s_u32_off = blk + g * 16u + tx * 2u;
+        uint s01 = w_u32[s_u32_off];
+        uint s23 = w_u32[s_u32_off + 1u];
+        vec4 scale = vec4(
+            uintBitsToFloat((s01 & 0xFFFFu) << 16u),
+            uintBitsToFloat(s01 & 0xFFFF0000u),
+            uintBitsToFloat((s23 & 0xFFFFu) << 16u),
+            uintBitsToFloat(s23 & 0xFFFF0000u)
+        );
+
+        vec4 gacc = vec4(0.0);
+        uint q_base = q_blk + g * 256u + tx;
+
+        for (uint c = 0u; c < 32u; c += 2u) {
+            float x0 = x_data[col_base + c];
+            float x1 = x_data[col_base + c + 1u];
+
+            uint p0 = w_u32[q_base + (c + 0u) * 8u];
+            uint p1 = w_u32[q_base + (c + 1u) * 8u];
+
+            vec4 w0 = vec4(
+                float(bitfieldExtract(int(p0), 0, 8)),
+                float(bitfieldExtract(int(p0), 8, 8)),
+                float(bitfieldExtract(int(p0), 16, 8)),
+                float(bitfieldExtract(int(p0), 24, 8))
+            );
+            vec4 w1 = vec4(
+                float(bitfieldExtract(int(p1), 0, 8)),
+                float(bitfieldExtract(int(p1), 8, 8)),
+                float(bitfieldExtract(int(p1), 16, 8)),
+                float(bitfieldExtract(int(p1), 24, 8))
+            );
+
+            gacc = fma(w0, vec4(x0), gacc);
+            gacc = fma(w1, vec4(x1), gacc);
+        }
+
+        acc = fma(gacc, scale, acc);
+    }
+
+    s_partial[ty][tx] = acc;
+    barrier();
+
+    if (ty == 0u) {
+        vec4 sum = s_partial[0][tx] + s_partial[1][tx] + s_partial[2][tx] + s_partial[3][tx]
+                 + s_partial[4][tx] + s_partial[5][tx] + s_partial[6][tx] + s_partial[7][tx];
+        uint out_base = pc.y_row_offset + local_rb * 32u + tx * 4u;
+        y_data[out_base + 0u] = sum.x;
+        y_data[out_base + 1u] = sum.y;
+        y_data[out_base + 2u] = sum.z;
+        y_data[out_base + 3u] = sum.w;
+    }
+}

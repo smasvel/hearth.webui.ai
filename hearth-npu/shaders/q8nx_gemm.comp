@@ -1,0 +1,106 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Q8NX batched GEMM/GEMV compute shader for AMD RDNA 3.5 (Radeon 890M).
+// Each workgroup processes 1 row-block (32 output rows) x up to 16 tokens (TM=16).
+// Q8NX chunk layout (8,704 bytes = 32 output rows x 256 input cols):
+//   bytes [0..511]:    uint16_t scales[8][32] (BF16)
+//   bytes [512..8703]: int8_t   quants[8][32][32]  (g=0..7, c=0..31, row=0..31)
+// Coalesced access: 32 threads in local_size_x read consecutive row=0..31 bytes!
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer WeightBuf {
+    uint8_t w_bytes[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer InputBuf {
+    float x_data[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutputBuf {
+    float y_data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint rb_start;          // Starting row-block index in weight matrix
+    uint rb_count;          // Number of row-blocks to compute
+    uint kc;                // Number of 256-col chunks (in_dim / 256)
+    uint M;                 // Number of tokens
+    uint in_dim;            // Input dimension (kc * 256)
+    uint out_dim;           // Output dimension (stride of y_data per token)
+    uint w_byte_offset;     // Byte offset into w_bytes (for page-aligned host import)
+    uint y_row_offset;      // Output row offset (0 if y_data starts at rb_start*32)
+} pc;
+
+const uint K_CHUNK_BYTES = 8704u;
+const uint TM = 16u;
+
+shared float s_x[TM][32];
+
+void main() {
+    uint local_rb = gl_WorkGroupID.x;
+    if (local_rb >= pc.rb_count) return;
+
+    uint m_tile = gl_WorkGroupID.y * TM;
+    if (m_tile >= pc.M) return;
+
+    uint cnt = min(TM, pc.M - m_tile);
+    uint t = gl_LocalInvocationID.x; // 0..31 (output row within row-block)
+    uint rb = pc.rb_start + local_rb;
+
+    float acc[TM];
+    for (uint j = 0u; j < TM; ++j) {
+        acc[j] = 0.0;
+    }
+
+    uint rb_base = pc.w_byte_offset + rb * pc.kc * K_CHUNK_BYTES;
+
+    for (uint k = 0u; k < pc.kc; ++k) {
+        uint blk = rb_base + k * K_CHUNK_BYTES;
+        uint q_blk = blk + 512u;
+
+        for (uint g = 0u; g < 8u; ++g) {
+            uint col_base = k * 256u + g * 32u;
+
+            // Cooperative load of X[m_tile .. m_tile+cnt-1][col_base .. col_base+31]
+            for (uint j = 0u; j < cnt; ++j) {
+                s_x[j][t] = x_data[(m_tile + j) * pc.in_dim + col_base + t];
+            }
+            barrier();
+
+            // Load BF16 scale for (g, t)
+            uint s_off = blk + (g * 32u + t) * 2u;
+            uint s_lo = uint(w_bytes[s_off]);
+            uint s_hi = uint(w_bytes[s_off + 1u]);
+            float scale = uintBitsToFloat((s_lo | (s_hi << 8u)) << 16u);
+
+            float gacc[TM];
+            for (uint j = 0u; j < TM; ++j) {
+                gacc[j] = 0.0;
+            }
+
+            uint q_base = q_blk + g * 1024u + t;
+            for (uint c = 0u; c < 32u; ++c) {
+                int w_i8 = int(int8_t(w_bytes[q_base + c * 32u]));
+                float wf = float(w_i8);
+                for (uint j = 0u; j < cnt; ++j) {
+                    gacc[j] = fma(wf, s_x[j][c], gacc[j]);
+                }
+            }
+
+            for (uint j = 0u; j < cnt; ++j) {
+                acc[j] = fma(gacc[j], scale, acc[j]);
+            }
+            barrier();
+        }
+    }
+
+    uint out_row = pc.y_row_offset + local_rb * 32u + t;
+    for (uint j = 0u; j < cnt; ++j) {
+        y_data[(m_tile + j) * pc.out_dim + out_row] = acc[j];
+    }
+}
