@@ -2,6 +2,8 @@
 
 **A self-hosted workspace for local AI chat, model evaluation, and coding agents — including [Hearth-NPU](#hearth-npu-custom-c-kernels), a built-from-scratch C++20 and MLIR-AIE kernel runtime for AMD Ryzen AI XDNA2 NPUs.**
 
+> **Performance note:** On supported AMD Ryzen AI hardware, **Hearth-NPU** outperforms the `llama.cpp`, **Lemonade**, and **LM Studio** backends.
+
 [Install Hearth](#installation) · [Features](#features) ·
 [Supported backends](#supported-model-backends) ·
 [Hearth-NPU kernels](#hearth-npu-custom-c-kernels) ·
