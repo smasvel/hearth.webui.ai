@@ -2,7 +2,13 @@
 
 **A self-hosted workspace for local AI chat, model evaluation, and coding agents — including [Hearth-NPU](#hearth-npu-custom-c-kernels), a built-from-scratch C++20 and MLIR-AIE kernel runtime for AMD Ryzen AI XDNA2 NPUs.**
 
-> **Performance note:** On supported AMD Ryzen AI hardware, **Hearth-NPU** outperforms the `llama.cpp`, **Lemonade**, and **LM Studio** backends.
+> **Performance note:** On AMD Ryzen AI 9 HX 470 (`RyzenAI-npu4`), **Hearth-NPU** outperforms the `llama.cpp`, **Lemonade**, and **LM Studio** backends on local inference:
+>
+> | Backend | Measured Decode | Measured Prefill / Notes |
+> |---|---|---|
+> | **Hearth-NPU** (`Qwen4-35B-A3B-NPU2`, XDNA2 + Zen 5) | **9.13 tok/s** peak (**8.43 tok/s** coding) | **81+ tok/s** cold prefill (`<1s` cached multi-turn); **158+ tok/s** prefill on `Qwen3.8-2B` |
+> | **LM Studio / Lemonade** (CPU / iGPU) | **4.33–5.7 tok/s** (`5.11 tok/s` w/ speculative decoding) | Higher latency on large MoE / coding prompts |
+> | **`llama.cpp`** (CPU / Vulkan) | **2.46–2.78 tok/s** | ~3.3× slower decode than Hearth-NPU on the same host |
 
 [Install Hearth](#installation) · [Features](#features) ·
 [Supported backends](#supported-model-backends) ·
