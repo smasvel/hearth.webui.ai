@@ -543,6 +543,12 @@ def run_suite(model, url, *, output=None, suite='all', context=32768, headers=No
                     calls, text, finishes, usage, decode_meta = _decode_events_with_meta(desktop_stream_events(response))
             else:
                 response = requests.post(args.url, json=body, headers=request_headers, timeout=(10, read_timeout))
+                if response.status_code == 503:
+                    # Retry once after a brief backoff so a transient GPU/backend
+                    # self-recovery (e.g. Vulkan VK_ERROR_DEVICE_LOST reload) does
+                    # not abort thousands of remaining model tests.
+                    time.sleep(5)
+                    response = requests.post(args.url, json=body, headers=request_headers, timeout=(10, read_timeout))
                 calls, text, finishes, usage, decode_meta = _decode_with_meta(response, stream)
             if show_response:
                 result['detail'] = text.strip()[:1200]

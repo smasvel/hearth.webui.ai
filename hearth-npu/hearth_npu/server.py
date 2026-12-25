@@ -687,7 +687,20 @@ def create_app(*, engine: NpuGemmEngine | None = None, models_dir=None, gguf_dir
         except Exception as exc:
             status = "error"
             log.error("chat error id=%s model=%s: %s", req_id, model_id, exc)
-            return jsonify({"error": {"message": str(exc), "type": "server_error"}}), 503
+            err_text = str(exc)
+            if "VkResult -4" in err_text or "VK_ERROR_DEVICE_LOST" in err_text:
+                prev_ctx = getattr(runner, "loaded_context_length", None)
+                log.warning(
+                    "Vulkan device lost on %s; reloading model (context=%s) to recover",
+                    model_id, prev_ctx,
+                )
+                try:
+                    runner.close()
+                    runner.load(context_length=prev_ctx)
+                    log.info("Recovered Vulkan device for %s", model_id)
+                except Exception as rec_exc:
+                    log.error("Vulkan recovery reload failed for %s: %s", model_id, rec_exc)
+            return jsonify({"error": {"message": err_text, "type": "server_error"}}), 503
         finally:
             gen.close()
             _finish(req_id, status)
