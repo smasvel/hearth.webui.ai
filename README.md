@@ -2,14 +2,14 @@
 
 **A self-hosted workspace for local AI chat, model evaluation, and coding agents — including [Hearth-NPU](#hearth-npu-custom-c-kernels), a built-from-scratch C++20 and MLIR-AIE kernel runtime for AMD Ryzen AI XDNA2 NPUs.**
 
-> **Performance note:** On AMD Radeon AI PRO R9700 (discrete Vulkan GPU) + Ryzen AI 9 HX 470 (`RyzenAI-npu4`), **Hearth-NPU** beats `llama.cpp`, **Lemonade**, and **LM Studio** on `Qwen4-35B-A3B`:
+> **Live GPU Benchmark (AMD Radeon AI PRO R9700 + Ryzen AI 9 HX 470):** Identical 128-token prompt (`temperature=0`, 3 runs) across all four local backends on `Qwen4-35B-A3B`:
 >
-> | Backend | Model / Path | Median / Avg Decode | Peak Decode |
+> | Backend | Model / Config | Median Decode | Peak Decode |
 > |---|---|---|---|
-> | **Hearth-NPU** | `Qwen4-35B-A3B-NPU2` (Vulkan GPU decode + NPU/CPU prefill, 261 runs) | **73.5 tok/s** median (**73.2 tok/s** avg) | **81.3 tok/s** |
-> | **`llama.cpp`** | `Qwen4-35B-A3B-NVFP4-MTP-LOW` (GPU) | **67.8 tok/s** avg | **79.8 tok/s** |
-> | **`llama.cpp`** | `Qwen4-35B-A3B-Q4_K_M` (364 runs) | **7.1 tok/s** median | **21.9 tok/s** |
-> | **LM Studio / Lemonade** | CPU / iGPU (`5.11 tok/s` w/ speculative decoding) | **4.33–5.7 tok/s** | **5.7 tok/s** |
+> | **Hearth-NPU** (`cpp_vulkan_gpu`) | `Qwen4-35B-A3B-NPU2` (100k ctx) | **84.23 tok/s** | **92.03 tok/s** |
+> | **`llama.cpp`** (`b12977`, `-ngl 99`) | `Qwen4-35B-A3B-Q4_K_M` (32k ctx) | **87.19 tok/s** | **89.30 tok/s** |
+> | **Lemonade** (`llamacpp` recipe) | `Qwen4-35B-A3B-NVFP4-MTP-LOW` | **74.93 tok/s** | **88.71 tok/s** |
+> | **LM Studio** (`--gpu max`) | `Qwen4-35B-A3B-Q4_K_M` (32k ctx) | **71.53 tok/s** | **80.57 tok/s** |
 
 [Install Hearth](#installation) · [Features](#features) ·
 [Supported backends](#supported-model-backends) ·
