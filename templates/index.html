@@ -66,24 +66,17 @@
             <h1>Help</h1>
           </div>
 
-          <p class="hint">
-            Connect <strong>OpenCode</strong> running on this machine or another PC on your network
-            to models served by Hearth. LM Studio, Lemonade (Ryzen AI NPU), vLLM,
-            KoboldCPP, FastFlowLM, and llama.cpp use their own Caddy reverse-proxy ports for
-            authenticated remote access; q38rocm is local to this desktop. These services do not
-            expose unauthenticated model endpoints on the network. Each Caddy route in
-            <code class="inline-code">/etc/caddy/Caddyfile</code> enforces a bearer token:
-            <strong>port {{ help.ports.lmstudio }}</strong> for LM Studio, <strong>port {{ help.ports.lemonade }}</strong> for Lemonade, <strong>port {{ help.ports.vllm }}</strong> for vLLM,
-            <strong>port {{ help.ports.kobold }}</strong> for KoboldCPP, <strong>port {{ help.ports.fastflowlm }}</strong> for FastFlowLM (the Ryzen AI NPU
-            runtime run standalone), <strong>port {{ help.ports.llamacpp }}</strong> for llama.cpp, and
-            <strong>port {{ help.ports.hearth_npu }}</strong> for Hearth-NPU (custom AMD XDNA2 AIE2P runtime).
-            They all share the same CA cert below (Step 1), and OpenCode gets its own dedicated
-            bearer token — baked into the auto-generated <code class="inline-code">opencode.jsonc</code>
-            below (Step 2) — so OpenCode traffic is identified by its credential rather than a
-            self-reported User-Agent string.
+          <p class="help-heading">One endpoint for all chat backends</p>
+          <p class="hint">Set your OpenAI-compatible client's base URL to
+            <code class="inline-code">https://{{ help.local_host or help.lan_ip }}:{{ gateway_port }}/v1</code>,
+            {% if help.tailscale_app_url %}or <code class="inline-code">{{ help.tailscale_app_url }}/v1</code> over Tailscale,{% endif %}
+            its model to <code class="inline-code">hearth/auto</code> and its API key to the LAN token below.
+            Each request follows the latest loaded chat model. Selecting a hosted OpenCode model sends
+            requests to that provider. Check <code class="inline-code">GET /v1/models</code> for the current target.
           </p>
+
           <p class="help-heading">Current model inventory</p>
-          <p class="hint">This list is populated from Hearth's live model inventory and refreshes with the chat model list. Models display as <code class="inline-code">&lt;short model name&gt; - &lt;backend&gt;</code> (matching all Hearth dropdowns and the generated <code class="inline-code">opencode.jsonc</code>; hover any model name for its exact backend ID), with multi-part GGUF shards collapsed into a single entry. Context shows the model's reported maximum when known, otherwise its active, configured, or backend-default context. Tool-call support is derived from backend metadata, chat templates, and model metadata when available.</p>
+          <p class="hint">This list is populated from Hearth's live model inventory and refreshes with the chat model list. Models display as <code class="inline-code">&lt;short model name&gt; - &lt;backend&gt;</code>, with multi-part GGUF shards collapsed into a single entry. Context shows the model's reported maximum when known, otherwise its active, configured, or backend-default context. Tool-call support is derived from backend metadata, chat templates, and model metadata when available.</p>
           <div id="help-model-inventory" class="help-model-inventory" aria-live="polite">
             <p class="hint">Loading current models…</p>
           </div>
@@ -113,13 +106,7 @@
             Use <strong>Reset repair</strong> to undo a profile. Generated tools are inspected,
             not executed against your files, shell, or connected accounts.
           </p>
-          <p class="hint">
-            Generated client context limits follow each model's runtime or configured context,
-            with model-specific FastFlowLM limits where known. The inventory above shows the
-            current values reported by Hearth. Input and output share the context window. For
-            OpenCode, select <code class="inline-code">flm-small</code> to reduce tool overhead;
-            refresh Help and re-copy the generated configuration after changing available models.
-          </p>
+
           <p class="hint">
             Add <code class="inline-code">X-Hearth-Client</code> to every OpenAI-compatible
             request. Its value becomes the client name shown in Metrics, recent requests, and
@@ -132,11 +119,11 @@
             the bearer token is still required.
           </p>
           <div class="code-wrap">
-            <pre class="download-log">curl -kN https://{{ help.lan_ip }}:{{ help.ports.lemonade }}/v1/chat/completions \
+            <pre class="download-log">curl -N {% if help.tailscale_app_url %}{{ help.tailscale_app_url }}{% else %}https://{{ help.lan_ip }}:{{ gateway_port }}{% endif %}/v1/chat/completions \
   -H "Authorization: Bearer {{ help.lan_token }}" \
   -H "X-Hearth-Client: my_app" \
   -H "Content-Type: application/json" \
-  -d '{"model":"<span id="help-curl-model">MODEL_ID_FROM_CURRENT_INVENTORY</span>","messages":[{"role":"user","content":"Hello"}],"max_tokens":256,"stream":true}'</pre>
+  -d '{"model":"hearth/auto","messages":[{"role":"user","content":"Hello"}],"max_tokens":256,"stream":true}'</pre>
           </div>
           <p class="hint">
             The generated OpenCode configuration below already includes
@@ -144,17 +131,7 @@
             additional custom client its own value so traffic can be filtered and debugged
             independently.
           </p>
-          <p class="hint">
-            <strong>Individual people can also have their own LAN credential</strong> — every
-            account on the <a href="{{ url_for('users_page') }}">Users
-            page</a> gets a personal token for the same Caddy ports (view or regenerate it from
-            that user's card there). Same reasoning as the OpenCode token above: a
-            named credential instead of everyone sharing one secret. This app can't write to
-            Caddy's own config file itself (same reason the CA cert below is something you
-            save and trust yourself, not something this app installs for you) — adding one
-            means pasting the snippet the Users page hands you into
-            <code class="inline-code">/etc/caddy/Caddyfile</code> and reloading Caddy.
-          </p>
+
           <p class="hint">
             <strong>Device-aware Downloads &amp; Hugging Face search:</strong> the
             <a href="{{ url_for('downloads_page') }}">Downloads</a> page auto-detects this host's
@@ -172,164 +149,44 @@
             <a href="{{ url_for('settings_page') }}#backends/huggingface">Settings &rarr; Backends &rarr; Hugging Face</a>
             or via <strong>Downloads &rarr; Add HF token</strong>.
           </p>
+
+
+          <p class="help-heading">Network &amp; IP access</p>
           <p class="hint">
-            <strong>llama.cpp (<code class="inline-code">port {{ help.ports.llamacpp }}</code>):</strong>
-            serves one GGUF model at a time via <code class="inline-code">llamacpp.service</code>
-            (default <code class="inline-code">--parallel 1</code> so the full loaded context window
-            stays intact) behind <code class="inline-code">llamacpp-shim.service</code>
-            (<code class="inline-code">127.0.0.1:13309</code>), so OpenCode and LAN/Tailscale
-            requests appear in Live Logs and Metrics in real time.
-          </p>
-          <p class="hint">
-            <strong>Hearth-NPU (<code class="inline-code">port {{ help.ports.hearth_npu }}</code>):</strong>
-            runs custom 32-core AMD XDNA2 (AIE2P) + Zen 5 AVX-512 heterogeneous inference via
-            <code class="inline-code">hearth-npu.service</code> (<code class="inline-code">127.0.0.1:52630</code>)
-            behind <code class="inline-code">hearth-npu-shim.service</code>
-            (<code class="inline-code">127.0.0.1:13310</code>), reporting live tokens and timings into
-            Live Logs and Metrics.
-          </p>
-          <p class="hint">
-            <strong>vLLM (<code class="inline-code">port {{ help.ports.vllm }}</code>):</strong>
-            runs via <code class="inline-code">vllm.service</code> (CPU-only on hosts without a
-            supported CUDA/ROCm GPU; Load/Unload restarts the service cleanly). Every Load runs with
-            <code class="inline-code">--language-model-only</code>, so pick text-only models;
-            multimodal vision checkpoints will not become ready on CPU vLLM (see Troubleshooting
-            below).
+            <strong>Shared API access:</strong>
+            {% if help.gateway_ip_policy and help.gateway_ip_policy.mode == 'allowlist' %}
+              Only allow listed IPs (<code class="inline-code">{{ help.gateway_ip_policy.ips | join(', ') }}</code>).
+            {% else %}
+              Allow all IPs.
+            {% endif %}
+            Manage this in
+            {% if session.role == 'admin' %}
+              <a href="{{ url_for('settings_page') }}#network">Settings &rarr; Network &amp; Access</a>.
+            {% else %}
+              Settings &rarr; Network &amp; Access.
+            {% endif %}
+            To also block LAN access at the host firewall and match this allowlist over Tailscale, run
+            <code class="inline-code">sudo ./deploy/setup-ufw-allowlist.sh --from-hearth</code> on the host.
           </p>
 
-          <p class="help-heading">Step 1 — Trust the CA (one command)</p>
-          <p class="hint">
-            Public CAs (Let's Encrypt/ZeroSSL) can't issue certificates for a private IP or
-            LAN-only hostname like this machine's — that's a hard protocol constraint (they
-            need public DNS/HTTP reachability to validate domain ownership), not something this
-            app chooses. Caddy's automatic HTTPS for exactly this situation is its own internal
-            CA (<code class="inline-code">tls internal</code>): certs are auto-issued and
-            auto-renewed with zero server-side cert management — the one thing that can't be
-            automated away is trusting that CA on each client once. Run the matching command
-            below on the <em>other</em> machine (fetches the cert from this app and trusts it
-            in one step — no separate save-then-import):
-          </p>
-
-          <details class="advanced">
-            <summary>Why trust the CA in the OS certificate store</summary>
-            <p class="hint" style="margin-top: 8px;">
-              OpenCode is a Bun/Node-based client whose requests go through the OpenAI SDK's
-              <code class="inline-code">fetch()</code>. A plain <code class="inline-code">curl --cacert</code>
-              test can succeed while OpenCode still fails with a connection error until the CA
-              certificate is installed as a trusted root in your OS certificate store (or passed
-              via <code class="inline-code">NODE_EXTRA_CA_CERTS</code>).
-            </p>
-          </details>
-
-          <p class="hint" style="margin-top: 8px;"><strong>Linux</strong> (bash):</p>
-          <div class="code-copy-wrap">
-            <pre id="help-linux-trust" class="download-log">{{ help.ca_trust_commands.linux }}</pre>
-            <button id="copy-linux-trust" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-          </div>
-
-          <p class="hint"><strong>macOS</strong> (Terminal):</p>
-          <div class="code-copy-wrap">
-            <pre id="help-mac-trust" class="download-log">{{ help.ca_trust_commands.macos }}</pre>
-            <button id="copy-mac-trust" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-          </div>
-
-          <p class="hint"><strong>Windows</strong> (PowerShell, run as Administrator — needs PowerShell 7+ for <code class="inline-code">-SkipCertificateCheck</code>):</p>
-          <div class="code-copy-wrap">
-            <pre id="help-windows-trust" class="download-log">{{ help.ca_trust_commands.windows }}</pre>
-            <button id="copy-windows-trust" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-          </div>
-
-          <details class="advanced">
-            <summary>Prefer to do it by hand, or need the raw cert for something else</summary>
-            <p class="hint" style="margin-top: 8px;">
-              Same content the command above fetches, read live from Caddy's CA at page load —
-              save as <code class="inline-code">{{ help.cert_filename }}</code> and trust it
-              via your OS's normal "install a root certificate" flow, or point a tool's own CA
-              setting at it directly.
-            </p>
-            <div class="code-copy-wrap">
-              <pre id="help-ca-cert" class="download-log">{{ help.ca_cert }}</pre>
-              <button id="copy-ca-cert" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-            </div>
-          </details>
-
+          <p class="help-heading">Step 1 — Verify HTTPS</p>
+          <p class="hint">Use the trusted Tailscale Serve address when available. For a direct LAN connection,
+            verify and trust the Hearth web certificate from <code class="inline-code">certs/cert.pem</code>
+            on the host before sending a bearer token. The private backend ports are for local use only.</p>
           <p class="help-heading">Step 2 — Configure OpenCode</p>
+          <p class="hint">Select <strong>Hearth Auto</strong> (<code class="inline-code">hearth/auto</code>)
+            once for OpenCode chat and agent tools. On the Hearth desktop, run
+            <code class="inline-code">.venv/bin/python tools/sync_opencode_config.py --auto</code>.
+            Use a tool-capable model and finish pending tool calls before switching backends.</p>
 
           <details class="advanced" open>
             <summary><strong>OpenCode (<code class="inline-code">opencode.jsonc</code>)</strong></summary>
-            <p class="hint" style="margin-top: 8px;">
-              Save as <code class="inline-code">~/.config/opencode/opencode.jsonc</code> (same path
-              on macOS/Linux; check OpenCode's docs for the Windows equivalent). The
-              <code class="inline-code">models</code> list below <strong>auto-updates</strong> from
-              Hearth's live inventory: every model displays as
-              <code class="inline-code">&lt;short model name&gt; - &lt;backend&gt;</code>, multi-part
-              GGUF models collapse into one single canonical model name, and deleted models drop off
-              automatically (refresh Help after a download or delete to re-copy, or run
-              <code class="inline-code">.venv/bin/python tools/sync_opencode_config.py</code> on this
-              desktop to merge updates into <code class="inline-code">~/.config/opencode/opencode.jsonc</code>
-              while preserving custom settings, agents, and providers). Only whichever model is
-              actually <em>loaded</em> in its backend at request time will answer.
-            </p>
-            <p class="hint">
-              <strong>No <code class="inline-code">@codebase</code>-style RAG here</strong> —
-              checked OpenCode's config schema and CLI directly, there's no embeddings/vector-index
-              concept at all. It relies on agentic tool calls (grep/glob/read) to explore a codebase
-              on demand instead of a pre-built semantic index. Nothing to configure for this;
-              nothing broken either — it's just a different approach to the same problem.
-            </p>
+            <p class="hint">Merge the provider into <code class="inline-code">~/.config/opencode/opencode.jsonc</code> on your client.</p>
             <div class="code-copy-wrap">
               <pre id="help-opencode-config" class="download-log">{{ help.opencode_config }}</pre>
               <button id="copy-opencode-config" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
             </div>
-            <p class="hint">
-              <strong>Every <code class="inline-code">models</code> block above is generated from
-              the current model inventory.</strong> Models that are available to the backend are
-              added automatically; unavailable or deleted models drop out. Refresh Help and copy
-              the updated configuration after changing models or their saved context settings.
-              The inventory above also refreshes automatically while Chat is open.
-            </p>
-            <p class="hint">
-              The local <code class="inline-code">q38rocm</code> model is available only to
-              OpenCode running on this desktop, because its server listens on loopback. The desktop
-              OpenCode config sync adds it to
-              <code class="inline-code">~/.config/opencode/opencode.jsonc</code> when its GGUF is
-              installed; load the model from Hearth's Models page before selecting it in OpenCode.
-              Its context and loaded state are reported in the inventory above; larger contexts
-              use more shared GPU memory and can take longer to prefill and generate.
-              It is not added to the LAN or Tailscale configs shown here.
-            </p>
-            <p class="hint">
-              The top-level <code class="inline-code">"model"</code> uses the saved default from
-              Settings when available; otherwise Hearth selects an available model, preferring one
-              that is already loaded so the first request can start without a model load.
-            </p>
-            <p class="hint">
-              <strong><code class="inline-code">vllm</code></strong> runs CPU-only via
-              <code class="inline-code">vllm.service</code> (a user-level systemd unit this app
-              controls directly, always on like Lemonade's own service) — this iGPU has no
-              supported ROCm/CUDA path for vLLM on this machine, so it runs on CPU. The current
-              model and context are shown in the inventory above. To change the served model, use
-              this app's own Models/Downloads panels
-              (Search, Download, Load — same as the Ryzen AI entries above; vLLM has no load API
-              of its own, but this app builds one on top via that systemd unit), then check the
-              new id via <code class="inline-code">GET https://{{ help.lan_ip }}:{{ help.ports.vllm }}/v1/models</code>
-              and update the key here to match.
-            </p>
-            <p class="hint">
-              Context and output limits are generated per model. Hearth uses the active runtime
-              context for loaded models, then a saved model-specific context, a reported model
-              maximum, or the backend default where available. Input and output share the context
-              window; OpenCode's output limit is capped to leave room for the prompt. Reload a
-              model after changing its saved context before relying on the new value.
-            </p>
-            <p class="hint">
-              Run with <code class="inline-code">opencode -m &lt;backend&gt;/&lt;model-id&gt;</code>
-              using an entry from the generated configuration, or select one from the model picker.
-              Refresh Help and copy the configuration again after changing available models. If it
-              still can't connect after Step 1's CA-trust command,
-              this is a Bun-based CLI too, so the same fetch/CA-trust quirk is the first thing to
-              suspect — try restarting the terminal/shell session.
-            </p>
+            <p class="hint">Refresh limits when switching to a smaller context window. The model ID stays the same.</p>
           </details>
 
           {% if help.tailscale_ip or help.tailscale_app_url %}
@@ -347,73 +204,16 @@
               <li><a id="help-tailscale-downloads-link" href="{{ help.tailscale_links.downloads }}">Downloads</a></li>
               <li><a id="help-tailscale-settings-link" href="{{ help.tailscale_links.settings }}">Settings</a></li>
               {% endif %}
-              <li><a id="help-tailscale-ca_cert-link" href="{{ help.tailscale_links.ca_cert }}">Download the backend CA certificate</a></li>
+
             </ul>
             {% endif %}
-            <p class="hint">
-              Backend APIs for OpenCode use
-              <code class="inline-code">{{ help.tailscale_ip }}</code> and the Caddy ports listed
-              above. They require the bearer token and Caddy CA certificate. The browser app's
-              DNS link already has trusted HTTPS; installing the Caddy CA is only needed for
-              these backend API connections.
-            </p>
-            <p class="hint">
-              If Tailscale was connected after Caddy was installed, refresh the gateway's
-              address list so its HTTPS certificates cover this Tailscale IP. Existing client
-              tokens are preserved and Caddy reloads automatically:
-            </p>
-            <pre class="download-log">sudo "$(pwd)/.venv/bin/python" tools/caddy_gateway_setup.py \
-  --state-file "$HOME/.local/share/hearth/Caddyfile" \
-  --owner "$USER" --system-file /etc/caddy/Caddyfile</pre>
-            <p class="hint">
-              The LAN and Tailscale client configs are both available below. Choose the
-              Tailscale config for a device connecting through your tailnet.
-            </p>
-
-            {% if help.tailscale_ca_trust_commands %}
-            <p class="help-heading" style="margin-top: 16px;">Trust the CA — Tailscale-only devices</p>
-            <p class="hint">
-              Run the command for your operating system once to trust the backend API
-              certificate. The download uses Hearth's DNS link when Tailscale Serve is available.
-              If you already installed this Caddy CA using Step 1, skip this step.
-            </p>
-            <p class="hint" style="margin-top: 8px;"><strong>Linux</strong> (bash):</p>
-            <div class="code-copy-wrap">
-              <pre id="help-tailscale-linux-trust" class="download-log">{{ help.tailscale_ca_trust_commands.linux }}</pre>
-              <button id="copy-tailscale-linux-trust" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-            </div>
-            <p class="hint"><strong>macOS</strong> (Terminal):</p>
-            <div class="code-copy-wrap">
-              <pre id="help-tailscale-mac-trust" class="download-log">{{ help.tailscale_ca_trust_commands.macos }}</pre>
-              <button id="copy-tailscale-mac-trust" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-            </div>
-            <p class="hint"><strong>Windows</strong> (PowerShell, run as Administrator):</p>
-            <div class="code-copy-wrap">
-              <pre id="help-tailscale-windows-trust" class="download-log">{{ help.tailscale_ca_trust_commands.windows }}</pre>
-              <button id="copy-tailscale-windows-trust" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
-            </div>
-            {% endif %}
-
-            <p class="help-heading" style="margin-top: 16px;">Tailscale config (OpenCode)</p>
-            <p class="hint">
-              Same auto-generated OpenCode config as Step 2 above, pre-built with the Tailscale IP
-              instead of the LAN one — grab this directly for a device that reaches this machine
-              over Tailscale. Same bearer token, same CA cert, same single-model list; only the address
-              is different, and Step 2's LAN config is completely unaffected.
-            </p>
-
+            <p class="hint">Use the shared Hearth HTTPS address in the configuration below.</p>
             <p class="hint"><strong>OpenCode</strong> — save as <code class="inline-code">~/.config/opencode/opencode.jsonc</code>:</p>
             <div class="code-copy-wrap">
               <pre id="help-tailscale-opencode-config" class="download-log">{{ help.tailscale_opencode_config }}</pre>
               <button id="copy-tailscale-opencode-config" class="tiny-copy-btn" type="button" title="Copy">&#128203;</button>
             </div>
-            <p class="hint">
-              <strong>macOS certificate setup:</strong> run the macOS CA-trust command above
-              on the laptop first, then start OpenCode with the downloaded CA explicitly included:
-            </p>
-            <div class="code-wrap">
-              <pre class="download-log">NODE_EXTRA_CA_CERTS="$HOME/{{ help.cert_filename }}" opencode</pre>
-            </div>
+
             <p class="hint">
               Keep the API key embedded in each generated configuration. A certificate
               error happens before key authentication; HTTP 401 means the key is missing
@@ -425,68 +225,16 @@
 
           <p class="help-heading">Troubleshooting</p>
 
-          <details class="advanced" open>
-            <summary>OpenCode times out on the <em>first</em> request (then works)</summary>
-            <p class="hint" style="margin-top: 8px;">
-              <strong>Most common cause of a LAN timeout when the port is actually open:</strong> a
-              cold model load. Ryzen AI (Lemonade) and vLLM each serve <em>one</em> chat model at a
-              time — if your tool requests a model that isn't the one currently loaded, the server
-              evicts the running model and loads the requested one before answering. On the NPU that
-              can take <strong>~a minute</strong> (measured live 2026-07-24: a 35B model cold-loaded
-              in ~59s vs ~4s once warm), which is longer than the tool's default request timeout, so
-              the first request times out — even though nothing is actually broken. The next request
-              is fast because the model stays loaded.
-            </p>
-            <p class="hint">
-              This config avoids it automatically: the default <code class="inline-code">"model"</code>
-              is now pinned to whatever chat model is <strong>currently loaded</strong> on this
-              machine (see the Models panel), so your tool hits a warm model and answers immediately.
-              Two things to know: (1) <strong>re-copy the config</strong> after you load a different
-              model here, since the pinned default changes; (2) if you pick a <em>different</em>
-              model in your tool's switcher, expect that one first request to take ~a minute while it
-              loads (or pre-load it here first from the Models panel).
-            </p>
-          </details>
-
-          <details class="advanced">
-            <summary>OpenCode chat silently never responds (no error at all)</summary>
-            <p class="hint" style="margin-top: 8px;">
-              <strong>From another machine on the LAN, check the firewall first</strong> — the
-              actual root cause of a real remote client connection failure (2026-07-24):
-              ufw on this machine allowed port 8443 but the 8444/8445 rules were never added when
-              those proxies were created later, and ufw <em>drops</em> (not rejects) blocked
-              connections, so the client hangs forever with no error — while every test run on
-              this machine itself passes, because same-host traffic bypasses ufw entirely. That
-              combination (works locally, silent hang from LAN, no error anywhere) is this.
-              Diagnose from the other machine with
-              <code class="inline-code">curl -sk https://{{ help.lan_ip }}:{{ help.ports.lemonade }}/v1/models -H
-              "Authorization: Bearer &lt;token above&gt;" -H
-              "X-Hearth-Client: connectivity_test"</code> — an immediate JSON reply means
-              the port is open; a hang means firewall. Fix on this machine:
-              <code class="inline-code">sudo ufw allow 8443:8448/tcp</code> (covering LM Studio,
-              Lemonade, vLLM, KoboldCPP, FastFlowLM, and llama.cpp), needs a password.
-            </p>
-            <p class="hint">
-              If the port responds but chat does not, check that the model id in the client
-              configuration appears in the generated model list and in that backend's
-              <code class="inline-code">/v1/models</code> response. Re-copy the current Help
-              configuration after adding, deleting, or switching a model.
-            </p>
-            <p class="hint">
-              <strong>Verify the backend's current model list</strong> before troubleshooting TLS:
-              <code class="inline-code">curl -s https://{{ help.lan_ip }}:{{ help.ports.lemonade }}/v1/models -H
-              "Authorization: Bearer &lt;token above&gt;" -H
-              "X-Hearth-Client: connectivity_test"</code>. If the selected model id isn't
-              available from that endpoint, re-copy the current generated config or select an
-              available model.
-            </p>
-          </details>
+          <p class="hint">Use the shared base URL with <code class="inline-code">GET /v1/models</code>
+            and your bearer token to check the current target. An empty list means you need to
+            load a model. HTTP 401 means the key is missing or invalid. For a timeout, check the
+            selected model and allow time to process large tool definitions. Keep private backend
+            ports closed on your firewall.</p>
 
           <details class="advanced">
             <summary>FastFlowLM coding: Qwen3 8B and tool compatibility</summary>
             <p class="hint" style="margin-top: 8px;">
-              Connect through the authenticated FastFlowLM endpoint on port
-              {{ help.ports.fastflowlm }} using the generated configuration above.
+              Select Hearth Auto to use the active FastFlowLM model.
               MiniCPM-V-4.7 1B supports automatic, required, and named-function tool choices,
               parallel calls, and follow-up answers using tool results, in both streaming
               and non-streaming requests. Use <code class="inline-code">tool_choice: none</code>
@@ -494,9 +242,7 @@
               their results back with the matching <code class="inline-code">tool_call_id</code>.
             </p>
             <p class="hint">
-              <strong>Qwen3 8B for coding:</strong> select
-              <code class="inline-code">fastflowlm/flm/qwen3:8b</code> with the
-              <code class="inline-code">flm-small</code> agent in OpenCode. The proxy sends
+              Load Qwen3 8B in Hearth. The proxy sends
               JSON tool calls inside <code class="inline-code">&lt;tool_call&gt;</code>
               tags, matching this model's template. When thinking is disabled, it adds
               <code class="inline-code">/no_think</code> to the latest user message;
@@ -522,38 +268,6 @@
               session to avoid carrying earlier tool failures forward. Blocked tool operations end the turn with an explanation; revise the
               request before continuing. A manual FLM unload blocks automatic retries until
               a model is loaded again.
-            </p>
-          </details>
-
-          <details class="advanced">
-            <summary>OpenCode file creation failing — a second NPU guard shim (2026-07-26)</summary>
-            <p class="hint" style="margin-top: 8px;">
-              Lemonade auto-loads a model on demand when a chat request names one that isn't
-              loaded yet (the same just-in-time behavior LM Studio has). When that model is an
-              flm-recipe (NPU) one, Lemonade starts its own independent copy of FastFlowLM's
-              engine — completely separate from the standalone
-              <code class="inline-code">flm.service</code> the tool-calling shim above sits in
-              front of — and the two loaded at once can exceed this machine's RAM. Confirmed
-              live: reproducing it OOM-killed <code class="inline-code">flm.service</code>
-              outright, breaking whatever OpenCode request it was serving mid-generation
-              — this is what "file creation keeps failing" traced back to. Caddy itself was never
-              the problem; it was faithfully relaying a crashed backend's error.
-            </p>
-            <p class="hint">
-              <strong>Fix:</strong> a second small reverse-proxy shim
-              (<code class="inline-code">lemonade_guard_shim.py</code>, its own
-              <code class="inline-code">lemonade-guard-shim.service</code> on
-              <code class="inline-code">127.0.0.1:13306</code>) sits between Caddy's
-              <code class="inline-code">:{{ help.ports.lemonade }}</code> and Lemonade's raw
-              server: for any chat request naming an NPU model, it stops
-              <code class="inline-code">flm.service</code> first, then forwards the request
-              unmodified — every other request (embeddings, Whisper, Lemonade's own non-NPU chat
-              models) passes straight through untouched. Caddy's
-              <code class="inline-code">:{{ help.ports.lemonade }}</code> block now points at this
-              shim instead of Lemonade directly. Verified live: manually reproduced the exact
-              collision (it OOM-killed <code class="inline-code">flm.service</code> again), then
-              confirmed the shim stops it cleanly beforehand and the same request completes with
-              no crash.
             </p>
           </details>
 
@@ -591,23 +305,7 @@
             </p>
           </details>
 
-          <details class="advanced">
-            <summary>vLLM: "502 Bad Gateway" through port 8445</summary>
-            <p class="hint" style="margin-top: 8px;">
-              The Caddy proxy itself is fine (a 502 means it authenticated your request and tried
-              to forward it) — nothing is listening on <code class="inline-code">localhost:8000</code>
-              for it to forward *to*, meaning <code class="inline-code">vllm.service</code> isn't
-              running. Most likely cause: every model was Unloaded from the Models panel and none
-              has been Loaded since — unlike LM Studio/Lemonade, vLLM's "unloaded" state really is
-              "the process isn't running at all" (see the Help panel's vLLM notes above), so Load
-              a model there first. If a Load itself is failing/timing out, check from a terminal on
-              this machine: <code class="inline-code">systemctl --user status vllm</code> and
-              <code class="inline-code">journalctl --user -u vllm -e</code> (no sudo needed — it's
-              a user-level service).
-              {% if is_admin %}Settings page → "Test vLLM via Caddy" reproduces this same check
-              without needing a terminal.{% endif %}
-            </p>
-          </details>
+
 
           <p class="hint">
             The Bearer token above is a real credential (same one Caddy already enforces) — treat

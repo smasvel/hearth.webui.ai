@@ -583,7 +583,7 @@ def build_continue_yaml(ip, token, ports, chat_by_be, embed_models, network_labe
     return "\n".join(lines)
 
 
-def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_override=None, network_label="LAN", ctx_by_model=None) -> str:
+def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_override=None, network_label="LAN", ctx_by_model=None, gateway_url=None) -> str:
     # network_label: see build_continue_yaml's docstring comment — same reasoning, cosmetic only.
     # ctx_by_model: {(backend, model_id): context_to_advertise} resolved by build() from the
     # admin's saved per-model ctx-size (preferred) or the live loaded context. This keeps a
@@ -592,6 +592,10 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
     context_settings = opencode_context_settings()
     if not context_settings["advertise_loaded"]:
         ctx_by_model = {}
+    # Pinned agent providers are host-only. Export only the common provider
+    # to remote clients, which do not need backend credentials or addresses.
+    if gateway_url:
+        ip = "127.0.0.1"
     provider = {}
     opencode_backends = ["lmstudio", "lemonade", "vllm", "kobold", "fastflowlm", "llamacpp", "hearth_npu"]
     if chat_by_be.get("q38rocm") and "q38rocm" in ports:
@@ -691,13 +695,36 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
                 },
                 "models": console_models,
             }
+    selected = _pick_default(chat_by_be, loaded_by_be, default_override) or ""
+    if gateway_url:
+        # OpenCode stores limits in its config. Use the smallest active window
+        # when several local models are resident at generation time.
+        windows = [(be, mid, _advertised_context(be, mid, ctx_by_model, context_settings["fallback"]))
+                   for be, ids in loaded_by_be.items() if be in _CTX for mid in ids]
+        ctx = min((size for _, _, size in windows), default=context_settings["fallback"] or 8192)
+        output = min((_advertised_output(be, ctx, mid) for be, mid, _ in windows), default=4096)
+        provider["hearth"] = {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "Hearth",
+            "options": {
+                "baseURL": gateway_url.rstrip("/") + "/v1", "apiKey": token,
+                "headers": {"X-Hearth-Client": "opencode"},
+                "timeout": {"headers": _LOCAL_HEADER_TIMEOUT_MS, "chunk": _LOCAL_HEADER_TIMEOUT_MS},
+            },
+            "models": {"auto": {
+                "name": "Hearth Auto", "capabilities": {"tools": True},
+                "limit": {"context": ctx, "output": min(output, ctx // 2)},
+            }},
+        }
+        if not default_override or selected != default_override:
+            selected = "hearth/auto"
     # Bound the administrator's compaction settings to the configured model windows
     # below; OpenCode's default retained history can exceed an entire small window.
     compaction = compaction_settings()
     compaction_block: dict = {"auto": compaction["auto"]}
     cfg = {
         "$schema": "https://opencode.ai/config.json",
-        "model": _pick_default(chat_by_be, loaded_by_be, default_override) or "",
+        "model": selected,
         "provider": provider,
         "compaction": compaction_block,
     }
@@ -719,7 +746,7 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
                for mid, item in p['models'].items()
                if not (be == 'fastflowlm' and '-flash' in mid.lower())]
     if windows:
-        default_model = _pick_default(chat_by_be, loaded_by_be, default_override) or ""
+        default_model = selected
         be_, model_id = default_model.partition("/")[0], default_model.partition("/")[2]
         default_window = None
         if be_ in provider and model_id in provider.get(be_, {}).get('models', {}):
@@ -733,6 +760,54 @@ def build_opencode_config(ip, token, ports, chat_by_be, loaded_by_be, default_ov
         compaction_block['keep'] = {'tokens': budgets['keep']}
         compaction_block['buffer'] = budgets['buffer']
     return json.dumps(cfg, indent=2)
+
+
+def common_config(config):
+    """Make a client config without private providers, agent pins or provider keys."""
+    provider = config.get("provider", {}).get("hearth")
+    if not provider:
+        return config
+    return {"$schema": config["$schema"], "model": "hearth/auto",
+            "provider": {"hearth": provider}, "compaction": config["compaction"]}
+
+
+def client_settings(app_port=5443):
+    from hearth.backends import gateway_access
+    data = dict(build(app_port=app_port))
+    data.pop("ports", None)
+    policy = gateway_access.load()
+    data["gateway_ip_policy"] = policy
+    lan_ip = data.get("lan_ip")
+    lan_allowed = policy.get("mode") == "all" or (lan_ip and lan_ip in policy.get("ips", []))
+    local_host = lan_ip if (lan_ip and lan_allowed) else "localhost"
+    data["local_host"] = local_host
+    for prefix in ("", "tailscale_"):
+        key = prefix + "opencode_config"
+        if data.get(key):
+            config = common_config(json.loads(data[key]))
+            if not prefix and "hearth" in config.get("provider", {}):
+                config["provider"]["hearth"]["options"]["baseURL"] = f"https://{local_host}:{app_port}/v1"
+            data[key] = json.dumps(config, indent=2)
+    return data
+
+
+def common_continue(url, token):
+    return f"""name: Hearth
+version: 1.0.0
+schema: v1
+models:
+  - name: Hearth Auto
+    provider: openai
+    model: hearth/auto
+    apiBase: {url.rstrip('/')}/v1
+    apiKey: {json.dumps(token)}
+    roles: [chat, edit, apply]
+    capabilities: [tool_use]
+    requestOptions:
+      timeout: {_LOCAL_HEADER_TIMEOUT_MS}
+      headers:
+        X-Hearth-Client: vscode_continue
+"""
 
 
 def build(app_port: int = 5443) -> dict:
@@ -866,13 +941,11 @@ def _build_uncached(app_port: int = 5443) -> dict:
     ts_opencode_config = None
     ts_ca_trust_commands = None
     if ts_ip:
-        ts_continue_yaml = build_continue_yaml(
-            ts_ip, vscode_token, ports, chat_by_be, embed_models, network_label="Tailscale",
-            ctx_by_model=ctx_by_model,
-        )
+        ts_continue_yaml = common_continue(ts_app or f"https://{ts_ip}:{app_port}", vscode_token)
         ts_host = ts_ip or ts_dns
         ts_opencode_config = build_opencode_config(
             ts_host, opencode_token, ports, chat_by_be, loaded_by_be, default_override,
+            gateway_url=ts_app or f"https://{ts_host}:{app_port}",
             network_label="Tailscale", ctx_by_model=ctx_by_model,
         )
         # A device reachable only over Tailscale can't necessarily reach the LAN IP either —
@@ -888,7 +961,7 @@ def _build_uncached(app_port: int = 5443) -> dict:
             f"{mid} ({flm_context.context_limit(mid):,} context tokens)" for mid in flm_loaded
         ) + ". " if flm_loaded else "No FLM model is currently loaded. "
     )
-    support_warmup = settings_store.get("support_models_keep_loaded", "true") != "false"
+    support_warmup = settings_store.get("support_models_keep_loaded", "false") == "true"
     flm_status += (
         "Embedding and voice model warm-up is enabled."
         if support_warmup else
@@ -912,10 +985,10 @@ def _build_uncached(app_port: int = 5443) -> dict:
                            "check the admin API at localhost:2019)",
         "ca_cert_ok": bool(cert),
         "ca_trust_commands": ca_trust_commands(ip, app_port),
-        "continue_yaml": build_continue_yaml(ip, vscode_token, ports, chat_by_be, embed_models,
-                                             ctx_by_model=ctx_by_model),
+        "continue_yaml": common_continue(f"https://{ip}:{app_port}", vscode_token),
         "opencode_config": build_opencode_config(
             ts_ip or ip, opencode_token, ports, chat_by_be, loaded_by_be, default_override,
+            gateway_url=ts_app or f"https://{ip}:{app_port}",
             network_label="Tailscale" if ts_ip else "LAN",
             ctx_by_model=ctx_by_model,
         ),

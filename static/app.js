@@ -324,14 +324,6 @@
   function renderHelpModelInventory(items, error = "") {
     const inventory = document.getElementById("help-model-inventory");
     if (!inventory) return;
-    const curlModel = document.getElementById("help-curl-model");
-    const lemonadeChat = (items || []).find((model) => model.backend === "lemonade"
-      && model.type === "llm" && model.state === "loaded")
-      || (items || []).find((model) => model.backend === "lemonade" && model.type === "llm");
-    if (curlModel) {
-      const modelId = lemonadeChat?.id || "MODEL_ID_FROM_CURRENT_INVENTORY";
-      curlModel.textContent = JSON.stringify(modelId).slice(1, -1).replaceAll("'", "\\u0027");
-    }
     inventory.replaceChildren();
     if (items === null) {
       const message = document.createElement("p");

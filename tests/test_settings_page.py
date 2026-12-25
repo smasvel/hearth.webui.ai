@@ -74,6 +74,49 @@ class SettingsPageOrganizationTests(unittest.TestCase):
         parser.feed(html)
         return html, parser
 
+    def test_shared_api_policy_persists_and_filters_clients(self):
+        from hearth.backends import auto_gateway
+        def save(mode, ips):
+            return self.client.post("/api/settings", headers={"X-CSRF-Token": "token"},
+                                    json={"gateway_ip_policy": {"mode": mode, "ips": ips}})
+
+        ips = ["192.0.2.1", "100.64.0.2", "2001:db8::1"]
+        result = save("allowlist", ips + ["::ffff:192.0.2.1", "2001:db8:0::1"])
+        self.assertEqual(result.status_code, 200)
+        settings_store.init_db()
+        for invalid in ([], ["*"], ["192.0.2.1/24"], ["localhost"], [42]):
+            self.assertEqual(save("allowlist", invalid).status_code, 400)
+        snapshot = self.client.get("/api/settings").json
+        self.assertEqual(snapshot["gateway_ip_policy"], {"mode": "allowlist", "ips": ips})
+        self.assertEqual(snapshot["gateway_client_ip"], "127.0.0.1")
+        self.stack.enter_context(patch.object(auto_gateway.help_data, "parse_caddyfile",
+                                              return_value={"tokens": {"test": "test"}}))
+        target = self.stack.enter_context(patch.object(auto_gateway, "active_target", return_value=None))
+
+        import app
+        api = app.app.test_client()
+
+        def models(peer, forwarded=None):
+            headers = {"Authorization": "Bearer test"}
+            if forwarded:
+                headers["X-Forwarded-For"] = forwarded
+            return api.get("/v1/models", headers=headers,
+                                   environ_overrides={"REMOTE_ADDR": peer}).status_code
+
+        self.assertEqual(models("192.0.2.2", ips[0]), 403)
+        self.assertEqual(models("127.0.0.1", "100.64.0.2, 100.64.0.3"), 403)
+        self.assertEqual(models("127.0.0.1", "invalid"), 403)
+        self.assertEqual(api.post("/v1/chat/completions", json={"tools": []},
+                         headers={"Authorization": "Bearer test"}).status_code, 403)
+        target.assert_not_called()
+        for ip in ips:
+            self.assertEqual(models(ip), 200)
+        self.assertEqual(models("127.0.0.1", ips[1]), 200)
+        self.assertEqual(save("all", ips).json["gateway_ip_policy"]["ips"], ips)
+        self.assertEqual(models("192.0.2.2"), 200)
+        settings_store.set("gateway_ip_policy", "broken")
+        self.assertEqual(models("192.0.2.2"), 503)
+
     def test_settings_grouped_by_feature_and_backend_tabs(self):
         html, dom = self._render_settings()
         expected_sections = ["backends", "chat-research", "opencode", "network", "services"]

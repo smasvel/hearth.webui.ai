@@ -19,6 +19,7 @@ OpenCode session by rewriting its config mid-flight.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -315,7 +316,9 @@ def _write_config(text: str | None, generation: str) -> None:
 def main() -> int:
     try:
         config = json.loads(help_data.build()['opencode_config'])
-        _add_desktop_q38_provider(config)
+        config = help_data.common_config(config)
+        if 'hearth' not in config.get('provider', {}):
+            _add_desktop_q38_provider(config)
     except Exception:
         print('sync-opencode-config: generation failed; no file was changed',
               file=sys.stderr)
@@ -333,12 +336,37 @@ def main() -> int:
         except ValueError:
             pass  # Unparseable hand edit: replace it, backup first.
 
+    original = copy.deepcopy(existing)
+    if existing and 'hearth' in config.get('provider', {}):
+        # Retire only Hearth's generated Caddy connections. Keep unrelated
+        # providers and custom agent instructions intact.
+        from urllib.parse import urlsplit
+        removed = set()
+        for section, options in [('providers', 'settings'), ('provider', 'options')]:
+            providers = existing.get(section) or {}
+            for name in set(providers).intersection(help_data._BACKENDS):
+                item = providers[name]
+                url = (item.get(options) or {}).get('baseURL') or ''
+                managed_key = config['provider']['hearth']['options']['apiKey']
+                if (managed_key and (item.get(options) or {}).get('apiKey') == managed_key
+                        and urlsplit(url).port in set(help_data._DEFAULT_PORTS.values()) | {9443}):
+                    removed.add(name)
+                    del providers[name]
+        for section in ('agents', 'agent'):
+            for agent in (existing.get(section) or {}).values():
+                if isinstance(agent, dict) and str(agent.get('model')).partition('/')[0] in removed:
+                    agent['model'] = 'hearth/auto'
+        if str(existing.get('model')).partition('/')[0] in removed:
+            existing['model'] = 'hearth/auto'
+
     if existing and isinstance(existing.get('providers'), dict):
         config = _merge_encoded(existing, config)
     elif existing:
         config = _merge_legacy(existing, config)
 
     providers = config.get('providers') or config.get('provider') or {}
+    if '--auto' in sys.argv[1:] and 'auto' in providers.get('hearth', {}).get('models', {}):
+        config['model'] = 'hearth/auto'
     provider, _, model_id = str(config.get('model') or '').partition('/')
     window = ((providers.get(provider) or {}).get('models', {}).get(model_id) or {}) \
         .get('limit', {}).get('context')
@@ -355,7 +383,7 @@ def main() -> int:
     status = (f"model={config.get('model')}, "
               f"keep={config.get('compaction', {}).get('keep', {}).get('tokens')}, "
               f"buffer={config.get('compaction', {}).get('buffer')}")
-    if existing == config:
+    if original == config:
         print(f'sync-opencode-config: up-to-date ({status})')
         return 0
     generation = json.dumps(config, indent=2) + '\n'

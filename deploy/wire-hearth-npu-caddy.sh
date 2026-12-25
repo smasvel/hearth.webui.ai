@@ -45,7 +45,8 @@ if not hdr:
 
 block = (
     f"\n{hdr} {{\n"
-    "\ttls internal\n"
+    "\tbind 127.0.0.1\n"
+        "\ttls internal\n"
     "\tlog {\n"
     "\t\toutput file /var/log/caddy/access.jsonl\n"
     "\t\tformat json\n"
@@ -72,6 +73,7 @@ with open(caddyfile, "w", encoding="utf-8") as fh:
 print(f"Added authenticated :{ext_port} -> localhost:{upstream_port} block to {caddyfile}")
 PY
 
+python3 "$(dirname "$0")/../tools/restrict_backend_listeners.py" --file "${CADDYFILE}"
 caddy validate --config "${CADDYFILE}" --adapter caddyfile
 systemctl reload caddy
 

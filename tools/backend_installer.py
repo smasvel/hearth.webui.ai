@@ -128,11 +128,10 @@ def install_backends(backends):
                 # The bridge network in this environment inherits unreachable
                 # systemd-resolved/Tailscale DNS servers. Lemonade itself performs
                 # Hugging Face downloads, so let it use the host's working resolver
-                # and egress path. Host networking also binds port 13305 directly,
-                # matching the existing public port mapping on Linux.
+                # and egress path. Bind the daemon to loopback in host mode.
                 docker_args += ['--network', 'host']
             else:
-                docker_args += ['-p', '13305:13305']
+                docker_args += ['-p', '127.0.0.1:13305:13305']
             cache_mount = (f'{migrated_cache}:/opt/lemonade/.cache/huggingface'
                            if use_migrated_cache else
                            'lemonade-cache:/opt/lemonade/.cache/huggingface')
@@ -191,6 +190,9 @@ def install_backends(backends):
                     if npu_device.exists() and '/opt/lemonade/.config/flm' not in inspect.stdout:
                         _migrate_lemonade_flm()
                     subprocess.run(['docker', 'rm', '-f', 'lemonade-server'], check=True)
-                subprocess.run(docker_args + ['ghcr.io/lemonade-sdk/lemonade-server:latest'], check=True)
+                docker_args.append('ghcr.io/lemonade-sdk/lemonade-server:latest')
+                if system == 'Linux':
+                    docker_args.extend(['./lemond', '--host', '127.0.0.1'])
+                subprocess.run(docker_args, check=True)
             print('Lemonade Docker container started at http://localhost:13305.')
             print('No models downloaded.')

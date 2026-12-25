@@ -10,6 +10,11 @@ Existing tokens are preserved on every run: rerunning an installer must never in
 an OpenCode/Continue config that is already in use. A state file that already exists is
 left byte-for-byte alone; only a missing one is generated.
 """
+if __package__:
+    from .restrict_backend_listeners import loopback_sites
+else:
+    from restrict_backend_listeners import loopback_sites
+
 import argparse
 import os
 import re
@@ -124,6 +129,7 @@ def render_caddyfile(addresses: list[str], tokens: dict[str, str], backends=BACK
         lines += [
             "",
             f"{listeners} {{",
+            "\tbind 127.0.0.1",
             "\ttls internal",
             "\tlog {",
             "\t\toutput file /var/log/caddy/access.jsonl",
@@ -149,8 +155,7 @@ def managed_section(text: str) -> str:
 def install_section(existing: str, section: str) -> str:
     """Add or replace the Hearth block in a system Caddyfile, preserving everything else.
 
-    Returns the text unchanged when an older release's marker is present, because that
-    layout has no end marker and rewriting it could silently drop administrator edits.
+    For legacy releases without an end marker only restrict known listener binds.
     """
     if BEGIN_MARKER in existing:
         pattern = re.compile(
@@ -159,10 +164,8 @@ def install_section(existing: str, section: str) -> str:
         )
         return pattern.sub(lambda _m: managed_section(section), existing, count=1)
     if LEGACY_MARKER in existing:
-        # Older installs have no safe generated-section boundary. Preserve all
-        # existing routes and tokens, but add newly detected host addresses to
-        # the authenticated model gateway site blocks.
-        return add_gateway_addresses(existing, detect_addresses())
+        # Keep existing routes and tokens on older installations.
+        return loopback_sites(existing)
     prefix = existing if existing.endswith("\n") or not existing else existing + "\n"
     return prefix + "\n" + managed_section(section)
 
@@ -308,16 +311,15 @@ def main(argv: list[str] | None = None) -> int:
     state_file = args.state_file or Path.home() / ".local/share/hearth/Caddyfile"
     existing = state_file.read_text() if state_file.exists() else ""
     if existing:
-        # Preserve gateway tokens and custom routes while making the current host
-        # addresses available to Caddy's TLS site matcher.
-        text = add_gateway_addresses(existing, detect_addresses())
+        # Preserve gateway tokens and custom routes while restricting listeners.
+        text = loopback_sites(existing)
         if text != existing:
             mode = state_file.stat().st_mode & 0o777
             _write(state_file, text, mode=mode)
             _chown(state_file, args.owner)
-            print(f"Added detected host addresses to gateway configuration: {state_file}")
+            print(f"Bound private backend listeners to loopback in {state_file}")
     else:
-        text = render_caddyfile(detect_addresses(), generate_tokens(parse_tokens(existing)))
+        text = render_caddyfile(["127.0.0.1", "localhost"], generate_tokens(parse_tokens(existing)))
         _write(state_file, text)
         _chown(state_file, args.owner)
         print(f"Generated gateway tokens and configuration: {state_file}")
@@ -340,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"Cannot read {system_file}: {exc}", file=sys.stderr)
         return 1
-    updated = install_section(current, text)
+    updated = loopback_sites(install_section(current, text))
     if updated != current:
         if current.strip():
             backup = system_file.with_name(system_file.name + ".before-hearth")

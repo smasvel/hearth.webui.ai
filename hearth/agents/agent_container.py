@@ -733,6 +733,18 @@ class ContainerOpenCode(OpenCode):
         provider_options = dict(provider.get('options') or {})
         provider_options.update({'baseURL': '', 'apiKey': proxy_info['token']})
         provider_options.pop('headers', None)
+        timeout = provider_options.get('timeout')
+        if isinstance(timeout, dict):
+            # OpenCode 2.1+ rejects object-valued provider.options.timeout
+            # (dropping the entire provider entry during config normalization).
+            # Collapse legacy {"headers": ms, "chunk": ms} budgets to a single
+            # positive millisecond integer.
+            numeric = [int(v) for v in timeout.values()
+                       if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+            if numeric:
+                provider_options['timeout'] = max(numeric)
+            else:
+                provider_options.pop('timeout', None)
         provider['options'] = provider_options
         return config, provider, proxy_info
 
@@ -1162,12 +1174,28 @@ class ContainerOpenCode(OpenCode):
             return self.create(job)
         provider_id = (job.get('model') or {}).get('providerID')
         saved_provider = (info.get('opencode_config') or {}).get('provider', {}).get(provider_id, {})
-        saved_extra = (saved_provider.get('options') or {}).get('extraBody') or {}
+        saved_options = saved_provider.get('options') or {}
+        if isinstance(saved_options.get('timeout'), dict):
+            self._report(job, 'Starting a fresh session with a normalized OpenCode provider timeout.')
+            return self.create(job)
+        saved_extra = saved_options.get('extraBody') or {}
         saved_thinking = (saved_extra.get('chat_template_kwargs') or {}).get('enable_thinking', True)
         if (saved_thinking != job.get('enable_thinking', True)
                 or ((provider_id in ('lmstudio', 'hearth_npu') or _uses_mlx(provider_id)) and saved_extra.get('enable_thinking') != job.get('enable_thinking', True))):
             self._report(job, 'Starting a fresh session with the assignment’s current thinking setting from the saved workspace.')
             return self.create(job)
+        agent_name = str(job.get('assignee') or '').strip()
+        if not agent_name or len(agent_name) > 120 or any(ord(char) < 32 for char in agent_name):
+            agent_name = 'Project agent'
+        proxy = info.get('model_proxy')
+        if isinstance(proxy, dict):
+            proxy_headers = proxy.setdefault('headers', {})
+            if proxy_headers.get('X-Hearth-Agent-Name') != agent_name:
+                proxy_headers['X-Hearth-Agent-Name'] = agent_name
+                self._write_runtime(_name, info)
+            live_proxy = self._proxies.get(_name)
+            if live_proxy is not None:
+                live_proxy.info.setdefault('headers', {})['X-Hearth-Agent-Name'] = agent_name
         try:
             self.snapshot(session_id)
             # PostgreSQL is the durable workspace checkpoint. Reapply it when a

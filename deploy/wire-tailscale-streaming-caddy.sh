@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ensure all Hearth Caddy backend gateways flush SSE streams immediately (`flush_interval -1`)
-# and expose q38rocm (:8008) on authenticated Tailscale/LAN HTTPS port :8451.
+# and expose q38rocm (:8008) on loopback HTTPS port :8451.
 set -euo pipefail
 
 CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
@@ -61,6 +61,7 @@ if f":{q38_ext}" not in text:
         hdr = f"localhost:{q38_ext}, 127.0.0.1:{q38_ext}"
     block = (
         f"\n{hdr} {{\n"
+        "\tbind 127.0.0.1\n"
         "\ttls internal\n"
         "\tlog {\n"
         "\t\toutput file /var/log/caddy/access.jsonl\n"
@@ -99,6 +100,7 @@ else:
     print(f"{caddyfile} already up to date.")
 PY
 
+python3 "$(dirname "$0")/../tools/restrict_backend_listeners.py" --file "${CADDYFILE}"
 caddy validate --config "${CADDYFILE}" --adapter caddyfile
 systemctl reload caddy
 echo "Caddy reloaded cleanly. Re-wire shims and sync OpenCode Desktop config as your regular user:"

@@ -1,6 +1,7 @@
-# Example only: replace the documentation address and set HEARTH_BACKEND_TOKEN
+# Example only: set HEARTH_BACKEND_TOKEN
 # to a private, randomly generated token in the Caddy service environment.
-192.0.2.10:8450, hearth-host:8450, localhost:8450, 127.0.0.1:8450 {
+localhost:8450, 127.0.0.1:8450 {
+	bind 127.0.0.1
 	tls internal
 
 	route {

@@ -1,7 +1,8 @@
-# Example only: replace the documentation address and set the three client tokens
+# Example only: set the three client tokens
 # (opencode, vscode, lan) in the (client_auth) snippet. Keep these in sync with the
 # tokens embedded in the generated OpenCode/Continue configs.
-192.0.2.10:8446, hearth-host:8446, localhost:8446, 127.0.0.1:8446 {
+localhost:8446, 127.0.0.1:8446 {
+	bind 127.0.0.1
 	tls internal
 
 	route {

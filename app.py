@@ -42,7 +42,7 @@ from hearth.agents import agent_container
 from hearth.models import model_tests
 from hearth.models import model_test_profiles
 from hearth.compat import question_tool_compat
-from hearth.backends import flm_context
+from hearth.backends import auto_gateway, flm_context, gateway_access
 from hearth.content import dmv_questions
 from hearth.core import help_data
 from hearth.core import model_names
@@ -1995,7 +1995,8 @@ def index():
         "index.html",
         username=session.get("username"),
         is_admin=bool(session.get("logged_in")) and session.get("role") == "admin",
-        help=help_data.build(app_port=APP_PORT),
+        help=help_data.client_settings(app_port=APP_PORT),
+        gateway_port=APP_PORT,
         chat_model=users_store.get_chat_model(session["user_id"]),
     )
 
@@ -2018,7 +2019,7 @@ def api_help():
     OpenCode config blocks built from the live model list). The page renders this at load;
     the client re-fetches it after a model download/load/unload so the help stays current
     without a full reload."""
-    return jsonify(help_data.build(app_port=APP_PORT))
+    return jsonify(help_data.client_settings(app_port=APP_PORT))
 
 
 @app.get("/ca-cert")
@@ -3942,14 +3943,34 @@ def _normalize_question_tool_calls(tool_calls, offered_tools, messages):
     return tool_calls
 
 
-def _test_connection(target):
-    backend = target['backend']
-    client = {'fastflowlm': fastflowlm, 'hearth_npu': hearth_npu, 'lmstudio': lms, 'lemonade': lemonade,
+_CHAT_CLIENTS = {'fastflowlm': fastflowlm, 'hearth_npu': hearth_npu, 'lmstudio': lms, 'lemonade': lemonade,
               'vllm': vllm, 'kobold': kobold, 'opencode': zen,
-              'q38rocm': q38rocm, 'llamacpp': llamacpp}[backend]
+              'q38rocm': q38rocm, 'llamacpp': llamacpp}
+
+
+@app.get("/v1/models")
+@app.post("/v1/chat/completions")
+def automatic_chat_gateway():
+    return auto_gateway.handle(_CHAT_CLIENTS, _chat_connection)
+
+
+def _test_connection(target):
+    return _chat_connection(target, "model-tests", testing=True)
+
+
+def _chat_connection(target, label, testing=False):
+    backend = target['backend']
+    client = _CHAT_CLIENTS[backend]
+    if backend == 'lmstudio':
+        mlx = lms.local_mlx_client.active_model_info()
+        if mlx and mlx.get("model") == target["id"]:
+            return (lms.local_mlx_client.base_url(mlx.get("port")) + "/v1/chat/completions",
+                    target["id"], {"X-Hearth-Client": label})
     base = client.base_url().rstrip('/')
     local = urlsplit(base)
     proxy_ports = {'fastflowlm': (52625, 52626), 'hearth_npu': (52630, 13310), 'lmstudio': (1234, 13307), 'lemonade': (13305, 13306)}
+    if not testing and backend == 'llamacpp' and not llamacpp.external_mlx():
+        proxy_ports['llamacpp'] = (5016, 13309)
     if backend in proxy_ports and local.hostname in ('127.0.0.1', 'localhost', '::1') and local.port == proxy_ports[backend][0]:
         base = 'http://127.0.0.1:' + str(proxy_ports[backend][1])
     model = target['id']
@@ -3973,11 +3994,13 @@ def _test_connection(target):
         # completions use the documented OpenAI-shaped path.
         model = zen._served_id(model)
         base = zen.base_url().rstrip('/')
-    key = client.api_key()
-    headers = {'X-Hearth-Client': 'model-tests', 'X-Hearth-Caller-Logged': '1'}
+    key = client.api_key() if backend != 'llamacpp' else None
+    headers = {'X-Hearth-Client': label}
+    if testing:
+        headers['X-Hearth-Caller-Logged'] = '1'
     if backend == 'opencode':
         # Go requires a stable per-session routing header even for test traffic.
-        headers['x-opencode-session'] = 'hearth-model-tests'
+        headers['x-opencode-session'] = 'hearth-' + label
     if key:
         headers['Authorization'] = 'Bearer ' + key
     return base + '/v1/chat/completions', model, headers
@@ -4000,6 +4023,10 @@ def _test_context(target):
 def _prepare_agent_model(job):
     with _reasoning_model_load_lock:
         model = job['model']
+        if model['providerID'] == 'hearth' and model['id'] == 'auto':
+            if not auto_gateway.active_target(_CHAT_CLIENTS):
+                raise RuntimeError("Load a chat model in Hearth before starting this agent.")
+            return
         if model['providerID'] == 'opencode':
             _test_load_model({'backend': 'opencode', 'id': model['id']})
             return
@@ -7108,29 +7135,31 @@ def api_test_settings():
             return jsonify({"ok": False, "message": f"No {port_key} proxy block found in Caddyfile."})
         path = "/v1/health" if port_key == "lemonade" else "/v1/models"
         ok, message = _test_caddy(port, caddy["bearer_token"], path)
-    elif target in (
-        "tailscale_lmstudio", "tailscale_lemonade", "tailscale_vllm", "tailscale_kobold",
-        "tailscale_fastflowlm", "tailscale_llamacpp", "tailscale_hearth_npu", "tailscale_q38rocm",
-    ):
-        ts_ip = _effective_tailscale_ip()
-        if not ts_ip:
-            return jsonify({
-                "ok": False,
-                "message": "No Tailscale IP detected on this machine, and no manual override set below.",
-            })
-        caddy = _read_caddy_info()
-        if not caddy or not caddy.get("bearer_token"):
-            return jsonify({"ok": False, "message": "Caddyfile not found/readable, or no bearer token in it."})
-        port_key = target[len("tailscale_"):]
-        port = caddy["ports"].get(port_key)
-        if not port:
-            return jsonify({"ok": False, "message": f"No {port_key} proxy block found in Caddyfile."})
-        path = "/v1/health" if port_key == "lemonade" else "/v1/models"
-        ok, message = _test_caddy(port, caddy["bearer_token"], path, host=ts_ip)
+    elif target in ("common_gateway", "tailscale_gateway"):
+        key = help_data.parse_caddyfile()["tokens"].get("lan")
+        if not key:
+            return jsonify(ok=False, message="No LAN bearer token configured.")
+        if target == "tailscale_gateway":
+            base = help_data.tailscale_app_url(help_data.tailscale_dns_name(), APP_PORT)
+            if not base:
+                return jsonify(ok=False, message="No Tailscale Serve route to Hearth detected.")
+            verify = True
+        else:
+            base = f"https://127.0.0.1:{APP_PORT}"
+            verify = str(CERT_FILE)
+        try:
+            r = requests.get(base + "/v1/models", headers={"Authorization": "Bearer " + key},
+                             timeout=15, verify=verify, allow_redirects=False)
+            ok = r.status_code == 200
+            message = f"Hearth gateway returned HTTP {r.status_code}."
+            if ok:
+                message += " Model active." if r.json().get("data") else " Load a chat model."
+        except (requests.RequestException, ValueError, OSError):
+            ok, message = False, "Could not verify the Hearth HTTPS endpoint."
     else:
         return jsonify({
         "error": "'target' must be lmstudio, lemonade, vllm, opencode, kobold, q38rocm, fastflowlm, hearth_npu, huggingface, "
-                     "or a caddy_*/tailscale_* variant",
+                     "common_gateway, tailscale_gateway, or a caddy_* diagnostic",
         }), 400
     return jsonify({"ok": ok, "message": message})
 
@@ -7214,6 +7243,8 @@ def _settings_snapshot() -> dict:
         # replacing anything, since some users want the LAN config kept even with Tailscale
         # enabled.
         "tailscale_enabled": (settings_store.get("tailscale_enabled") or "true") == "true",
+        "gateway_ip_policy": gateway_access.load(),
+        "gateway_client_ip": gateway_access.client_ip(),
         "tailscale_ip_override": settings_store.get("tailscale_ip_override") or "",
         "tailscale_detected_ip": help_data.tailscale_ip() or "",
         # Reasoning/thinking mode for Lemonade models that support it (Qwen3-style
@@ -7233,6 +7264,11 @@ def _settings_snapshot() -> dict:
 @admin_required
 def api_update_settings():
     body = request.get_json(force=True, silent=True) or {}
+    if "gateway_ip_policy" in body:
+        try:
+            policy = gateway_access.validate(body["gateway_ip_policy"])
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
 
     # Only keys the panel actually sends are written; a missing key leaves that setting
     # untouched, an empty string clears it and restores the built-in backend default.
@@ -7396,6 +7432,8 @@ def api_update_settings():
                 }), 400
             settings_store.set("opencode_context_fallback", str(value))
 
+    if "gateway_ip_policy" in body:
+        settings_store.set("gateway_ip_policy", json.dumps(policy))
     return jsonify(_settings_snapshot())
 
 

@@ -48,6 +48,25 @@ def _connect():
 def init_db() -> None:
     with _connect() as conn:
         conn.execute(SCHEMA)
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
+            ("gateway_ip_policy", '{"mode":"all","ips":["127.0.0.1","::1"]}'),
+        )
+        # Preserve existing allowlists while ensuring local IPv4 and IPv6 clients
+        # remain usable when restrictions are enabled.
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = %s", ("gateway_ip_policy",),
+        ).fetchone()
+        import json
+        policy = json.loads(row["value"])
+        if policy.get("mode") in ("all", "allowlist") and isinstance(policy.get("ips"), list):
+            for local_ip in ("127.0.0.1", "::1"):
+                if local_ip not in policy["ips"]:
+                    policy["ips"].append(local_ip)
+            conn.execute(
+                "UPDATE settings SET value = %s WHERE key = %s",
+                (json.dumps(policy), "gateway_ip_policy"),
+            )
 
 
 def get(key: str, default: str | None = None) -> str | None:

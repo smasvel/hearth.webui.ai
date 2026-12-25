@@ -399,13 +399,28 @@
   const settingsLemonadeThinkingEl = document.getElementById("settings-lemonade-thinking");
   const settingsTailscaleDetectedEl = document.getElementById("settings-tailscale-detected");
   const settingsTailscaleEnabledEl = document.getElementById("settings-tailscale-enabled");
+  const gatewayMode = document.getElementById("gateway-mode");
+  const gatewayIpv4 = document.getElementById("gateway-ipv4");
+  const gatewayIpv6 = document.getElementById("gateway-ipv6");
+  const gatewayAdd = document.getElementById("gateway-add");
+  let savedPolicy;
+  function gatewayChanges() {
+    if (!savedPolicy) return {};
+    const ips = [...gatewayIpv4.value.split(/[\s,;]+/), ...gatewayIpv6.value.split(/[\s,;]+/)].filter(Boolean);
+    const policy = { mode: gatewayMode.value, ips };
+    if (policy.mode === savedPolicy.mode && ips.join() === savedPolicy.ips.join()) return {};
+    return { gateway_ip_policy: policy };
+  }
+  gatewayAdd.addEventListener("click", () => {
+    const ip = gatewayAdd.dataset.ip;
+    const field = ip.includes(":") ? gatewayIpv6 : gatewayIpv4;
+    const ips = new Set(field.value.split(/[\s,]+/).filter(Boolean));
+    ips.add(ip);
+    field.value = [...ips].join("\n");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
   const settingsTailscaleIpOverrideEl = document.getElementById("settings-tailscale-ip-override");
-  const settingsTestTailscaleLmstudioBtn = document.getElementById("settings-test-tailscale-lmstudio");
-  const settingsTestTailscaleLemonadeBtn = document.getElementById("settings-test-tailscale-lemonade");
-  const settingsTestTailscaleVllmBtn = document.getElementById("settings-test-tailscale-vllm");
-  const settingsTestTailscaleKoboldBtn = document.getElementById("settings-test-tailscale-kobold");
-  const settingsTestTailscaleFastflowlmBtn = document.getElementById("settings-test-tailscale-fastflowlm");
-  const settingsTestTailscaleHearthNpuBtn = document.getElementById("settings-test-tailscale-hearth-npu");
   const settingsTestTailscaleResultEl = document.getElementById("settings-test-tailscale-result");
   const settingsChatDefaultMaxTokensEl = document.getElementById("settings-chat-default-max-tokens");
   const settingsChatMaxMaxTokensEl = document.getElementById("settings-chat-max-max-tokens");
@@ -540,6 +555,16 @@
     settingsLemonadeThinkingEl.checked = data.lemonade_enable_thinking !== false;
 
     settingsTailscaleEnabledEl.checked = data.tailscale_enabled !== false;
+    savedPolicy = data.gateway_ip_policy;
+    if (savedPolicy) {
+      gatewayMode.disabled = gatewayIpv4.disabled = gatewayIpv6.disabled = false;
+      gatewayMode.value = savedPolicy.mode;
+      gatewayIpv4.value = savedPolicy.ips.filter(ip => ip.includes(".")).join("\n");
+      gatewayIpv6.value = savedPolicy.ips.filter(ip => ip.includes(":")).join("\n");
+      gatewayAdd.disabled = !data.gateway_client_ip;
+      gatewayAdd.dataset.ip = data.gateway_client_ip || "";
+      gatewayAdd.textContent = data.gateway_client_ip ? "Add my IP (" + data.gateway_client_ip + ")" : "Client IP unavailable";
+    }
     settingsTailscaleIpOverrideEl.value = data.tailscale_ip_override || "";
     settingsTailscaleDetectedEl.textContent = data.tailscale_detected_ip
       ? `Auto-detected Tailscale IP: ${data.tailscale_detected_ip}`
@@ -550,13 +575,13 @@
     } else {
       const lines = [];
       if (data.caddy.bearer_token) lines.push(`Bearer token: ${data.caddy.bearer_token}`);
-      if (data.caddy.ports?.lmstudio) lines.push(`LM Studio LAN port: ${data.caddy.ports.lmstudio}`);
-      if (data.caddy.ports?.lemonade) lines.push(`Ryzen AI LAN port: ${data.caddy.ports.lemonade}`);
-      if (data.caddy.ports?.vllm) lines.push(`vLLM LAN port: ${data.caddy.ports.vllm}`);
-      if (data.caddy.ports?.kobold) lines.push(`KoboldCPP LAN port: ${data.caddy.ports.kobold}`);
-      if (data.caddy.ports?.fastflowlm) lines.push(`FastFlowLM LAN port: ${data.caddy.ports.fastflowlm}`);
-      if (data.caddy.ports?.llamacpp) lines.push(`llama.cpp LAN port: ${data.caddy.ports.llamacpp}`);
-      if (data.caddy.ports?.hearth_npu) lines.push(`Hearth-NPU LAN port: ${data.caddy.ports.hearth_npu}`);
+      if (data.caddy.ports?.lmstudio) lines.push(`LM Studio loopback port: ${data.caddy.ports.lmstudio}`);
+      if (data.caddy.ports?.lemonade) lines.push(`Ryzen AI loopback port: ${data.caddy.ports.lemonade}`);
+      if (data.caddy.ports?.vllm) lines.push(`vLLM loopback port: ${data.caddy.ports.vllm}`);
+      if (data.caddy.ports?.kobold) lines.push(`KoboldCPP loopback port: ${data.caddy.ports.kobold}`);
+      if (data.caddy.ports?.fastflowlm) lines.push(`FastFlowLM loopback port: ${data.caddy.ports.fastflowlm}`);
+      if (data.caddy.ports?.llamacpp) lines.push(`llama.cpp loopback port: ${data.caddy.ports.llamacpp}`);
+      if (data.caddy.ports?.hearth_npu) lines.push(`Hearth-NPU loopback port: ${data.caddy.ports.hearth_npu}`);
       settingsCaddyInfoEl.innerHTML = lines.length
         ? lines.map((l) => escapeHtml(l)).join("<br>")
         : "Caddyfile found, but no recognized LM Studio/Lemonade proxy blocks in it.";
@@ -653,6 +678,7 @@
           web_search_direct_urls: settingsWebSearchDirectUrlsEl.checked,
           web_search_browser_enabled: settingsWebSearchBrowserEnabledEl.checked,
           tailscale_enabled: settingsTailscaleEnabledEl.checked,
+          ...gatewayChanges(),
           tailscale_ip_override: settingsTailscaleIpOverrideEl.value.trim(),
         }),
       });
@@ -928,9 +954,6 @@
   settingsTestCaddyHearthNpuBtn?.addEventListener("click", () =>
     runTest(settingsTestCaddyHearthNpuBtn, settingsTestCaddyResultEl, "caddy_hearth_npu", {})
   );
-  settingsTestTailscaleHearthNpuBtn?.addEventListener("click", () =>
-    runTest(settingsTestTailscaleHearthNpuBtn, settingsTestTailscaleResultEl, "tailscale_hearth_npu", {})
-  );
   settingsTestCaddyVllmBtn.addEventListener("click", () =>
     runTest(settingsTestCaddyVllmBtn, settingsTestCaddyResultEl, "caddy_vllm", {})
   );
@@ -946,21 +969,10 @@
   settingsTestCaddyLemonadeBtn.addEventListener("click", () =>
     runTest(settingsTestCaddyLemonadeBtn, settingsTestCaddyResultEl, "caddy_lemonade", {})
   );
-  settingsTestTailscaleLmstudioBtn.addEventListener("click", () =>
-    runTest(settingsTestTailscaleLmstudioBtn, settingsTestTailscaleResultEl, "tailscale_lmstudio", {})
-  );
-  settingsTestTailscaleLemonadeBtn.addEventListener("click", () =>
-    runTest(settingsTestTailscaleLemonadeBtn, settingsTestTailscaleResultEl, "tailscale_lemonade", {})
-  );
-  settingsTestTailscaleVllmBtn.addEventListener("click", () =>
-    runTest(settingsTestTailscaleVllmBtn, settingsTestTailscaleResultEl, "tailscale_vllm", {})
-  );
-  settingsTestTailscaleKoboldBtn.addEventListener("click", () =>
-    runTest(settingsTestTailscaleKoboldBtn, settingsTestTailscaleResultEl, "tailscale_kobold", {})
-  );
-  settingsTestTailscaleFastflowlmBtn.addEventListener("click", () =>
-    runTest(settingsTestTailscaleFastflowlmBtn, settingsTestTailscaleResultEl, "tailscale_fastflowlm", {})
-  );
+  for (const name of ["common", "tailscale"]) {
+    const button = document.getElementById("settings-test-" + name);
+    button.addEventListener("click", () => runTest(button, settingsTestTailscaleResultEl, name + "_gateway", {}));
+  }
 
   fetchSettings();
   fetchModelsForDefault();

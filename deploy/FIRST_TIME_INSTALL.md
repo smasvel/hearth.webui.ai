@@ -32,14 +32,15 @@ prints a warning when an unexpected listener is present.
 | Port | Owner |
 |---:|---|
 | 5443 | Hearth web UI (HTTPS) |
-| 8443 | Caddy LM Studio gateway on the LAN / Tailscale app proxy |
-| 8444 | Caddy Lemonade gateway |
-| 8445 | Caddy vLLM gateway |
-| 8446 | Caddy KoboldCPP gateway |
-| 8447 | Caddy FastFlowLM gateway |
-| 8448 | Caddy llama.cpp gateway |
-| 8450 | Caddy Hearth-NPU gateway |
-| 8451 | Caddy q38rocm gateway |
+| 8443 | Tailscale Serve for Hearth web and shared API |
+| 9443 | LM Studio proxy (loopback only) |
+| 8444 | Caddy Lemonade gateway (loopback only) |
+| 8445 | Caddy vLLM gateway (loopback only) |
+| 8446 | Caddy KoboldCPP gateway (loopback only) |
+| 8447 | Caddy FastFlowLM gateway (loopback only) |
+| 8448 | Caddy llama.cpp gateway (loopback only) |
+| 8450 | Caddy Hearth-NPU gateway (loopback only) |
+| 8451 | Caddy q38rocm gateway (loopback only) |
 | 1234 | LM Studio OpenAI-compatible API |
 | 13305 | Lemonade API |
 | 13306 | Lemonade guard shim (Caddy upstream) |
@@ -59,9 +60,9 @@ prints a warning when an unexpected listener is present.
 | 55432 | Hearth PostgreSQL host port |
 | 2019 | Caddy admin API (shared with the system Caddy install) |
 
-The Tailscale Serve entries for Hearth are 8443 (web UI) and the Caddy gateway ports
-above. Other applications must not reserve these numbers on this host; for example, a
-Tailscale Serve on 8447 previously prevented Hearth's Caddy from starting.
+Use the shared Hearth web origin for LAN and Tailscale API clients. Keep all
+individual inference servers, shims and private Caddy proxies on loopback. Do
+not publish backend ports in Tailscale Serve, Funnel or the firewall.
 
 The Lemonade gateway removes disabled tool schemas for `tool_choice: none`, avoiding
 native parser failures on ordinary answers. Restart `lemonade-guard-shim.service`
@@ -261,7 +262,7 @@ backend gateways (`:9443`, `:8444`–`:8448`, `:8450`, and `:8451` for `q38rocm`
 `flush_interval -1`, and all backend shims send `Cache-Control: no-cache, no-transform` and
 `X-Accel-Buffering: no`, ensuring unbuffered incremental SSE streaming through Tailscale for
 OpenCode Desktop. On an existing host, run `sudo bash deploy/wire-tailscale-streaming-caddy.sh`
-once to add `flush_interval -1` across all gateway blocks and expose `q38rocm` on `:8451`.
+once to add `flush_interval -1` and a loopback-only `q38rocm` proxy.
 Failed gateway requests record their cause in Live Logs. Every client remains subject to the
 model's actual loaded limit.
 On **Live logs** (`/live-logs`), administrators can click **Kill request** or **Kill & Free
@@ -353,15 +354,7 @@ tailscale serve --bg --https=8443 https+insecure://127.0.0.1:5443
 
 Keep Tailscale connected on the Mac as well. The Serve URL is private to devices allowed
 on your tailnet. `localhost` only identifies the computer where the browser is running.
-The authenticated Caddy model gateways also listen on the detected Tailscale IP. If
-Tailscale was connected after Caddy was configured, refresh the gateway site addresses
-without changing client tokens:
-
-```bash
-sudo "$(pwd)/.venv/bin/python" tools/caddy_gateway_setup.py \
-  --state-file "$HOME/.local/share/hearth/Caddyfile" \
-  --owner "$USER" --system-file /etc/caddy/Caddyfile
-```
+Use the same Serve URL with `/v1` appended for OpenCode and other clients.
 
 These launchers run Hearth in
 the foreground; close the terminal to stop the app. Docker keeps PostgreSQL
@@ -670,7 +663,7 @@ For local KoboldCPP, Hearth runs a persistent compatibility shim on 127.0.0.1:13
 via the systemd user service `kobold-shim.service`. The service starts
 `python -m hearth.backends.kobold_tool_shim` and runs
 `python -m hearth.backends.wire_kobold_proxy` on ExecStartPost to patch Caddy's
-8446 gateway block so LAN OpenCode requests are proxied through the shim
+8446 loopback gateway block so local requests are proxied through the shim
 instead of directly to KoboldCPP's 5001. Each proxied request is reported to Hearth's
 live metrics feed with `backend=kobold`, making KoboldCPP traffic visible in Live logs
 and Metrics. The shim withholds tool schemas for an explicit "do not call more tools"
@@ -1688,6 +1681,114 @@ Lemonade's gateway shortens oversized historical tool outputs to useful head and
 excerpts before forwarding them to OpenCode. Automatic OpenCode compaction is enabled
 by default, and long requests still must fit the model's loaded context window.
 
+## One chat endpoint
+
+In Settings, open Network & Access → Shared API access. All IPs are allowed
+initially. To restrict access, add each client's IPv4 or IPv6 address, select
+**Only allow listed IPs** and save. Include loopback for local clients if needed.
+**Add my IP** uses the current browser connection. A device using both LAN and
+Tailscale may need two entries. PostgreSQL retains the list even in **Allow all
+IPs** mode. Changes apply to new model and chat requests, including tool calls.
+API keys remain required. Admin access to Settings is independent.
+
+Hearth trusts the last X-Forwarded-For address from loopback proxies such as
+Tailscale Serve. Use this setup only with trusted local processes and make sure
+any local reverse proxy sets or appends the actual client address.
+
+Open **Help** in Hearth and copy the LAN base URL and LAN API key into your
+OpenAI-compatible client. Use the Hearth web origin with `/v1` appended
+(default `https://localhost:5443/v1` on the server). Trust the server certificate
+on the client. Use `hearth/auto` as the model and send the key as a bearer token.
+The gateway reads the existing Caddy client tokens. Without a configured token
+requests return HTTP 401.
+
+Load a chat model in Hearth. Each `POST /v1/chat/completions` checks the latest
+successful selection against the live inventory. If it is gone, Hearth checks
+other loaded local chat models in order of recent loads, then backend order.
+A hosted OpenCode model is eligible only when it was the latest successful
+selection. Selecting it routes client prompts to that provider. Requests already
+in progress stay on their original backend. Streaming and ordinary JSON responses
+both use the same URL.
+
+`GET /v1/models` returns the alias with `backend` and `active_model` fields.
+With no active chat model the list is empty and chat returns HTTP 503.
+
+### Restrict existing backend listeners
+
+From the checkout, apply the live restriction and migrate the root-owned startup
+configuration. The file migration preserves the original as `Caddyfile.before-loopback`
+on the first change. It does not restart Caddy.
+
+```bash
+python3 tools/restrict_backend_listeners.py
+sudo python3 tools/restrict_backend_listeners.py --file /etc/caddy/Caddyfile
+```
+
+If the startup file cannot yet be updated, `python3 tools/install_backend_guard.py`
+installs a user timer that rechecks the live Caddy admin API every five seconds.
+**A restart can expose the old listeners until the timer runs.** After the startup
+file is migrated, the timer can be disabled with
+`systemctl --user disable --now hearth-backend-guard.timer`.
+
+On Linux, start host-networked Lemonade with `./lemond --host 127.0.0.1`.
+For bridge networking publish only `127.0.0.1:13305:13305`. Check existing
+containers separately. The Caddy migration does not alter Docker or Serve.
+
+### Host firewall (UFW) — block LAN and allow only listed IPs
+
+For strict network isolation (blocking even local LAN hosts and permitting only
+explicitly allowlisted Tailscale clients), run the helper script or configure
+`ufw` directly alongside Hearth's **Only allow listed IPs** setting:
+
+```bash
+# Apply using the IPs already saved in Hearth Settings → Network & Access
+sudo ./deploy/setup-ufw-allowlist.sh --from-hearth
+
+# Or pass Tailscale IPs explicitly
+sudo ./deploy/setup-ufw-allowlist.sh <TAILSCALE_IP_1> <TAILSCALE_IP_2>
+```
+
+Or run the equivalent `ufw` commands manually:
+
+```bash
+# Default policy: deny all incoming (including LAN), allow outgoing
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+# Allow Hearth (Tailscale Serve port 8443) only from allowlisted Tailscale IPs
+sudo ufw allow in on tailscale0 from <TAILSCALE_IP_1> to any port 8443 proto tcp
+sudo ufw allow in on tailscale0 from <TAILSCALE_IP_2> to any port 8443 proto tcp
+
+# Allow SSH only from allowlisted Tailscale IPs (add before enabling UFW to avoid lockout)
+sudo ufw allow in on tailscale0 from <TAILSCALE_IP_1> to any port 22 proto tcp
+sudo ufw allow in on tailscale0 from <TAILSCALE_IP_2> to any port 22 proto tcp
+
+# Explicitly block direct LAN access to Hearth's port 5443
+sudo ufw deny 5443/tcp
+
+# Enable and verify
+sudo ufw enable
+sudo ufw status numbered
+```
+
+Add matching `allow in on tailscale0` rules for any additional Tailscale Serve
+ports you expose, and keep **Settings → Network & Access → Shared API access**
+set to **Only allow listed IPs** for application-layer enforcement.
+
+### OpenCode and tool calls
+
+Select **Hearth Auto** in the generated OpenCode provider list. To set this as
+the desktop default, run `.venv/bin/python tools/sync_opencode_config.py --auto`
+from the checkout and reopen OpenCode. The generated provider uses the configured
+Tailscale Serve HTTPS address when available. On a direct connection, trust
+Hearth's web certificate (`certs/cert.pem`) on the client.
+
+OpenCode sends the model ID `auto` for `hearth/auto`. The gateway accepts both.
+Use a tool-capable model. The client supplies tool definitions, executes approved
+calls and returns each result with the matching tool call ID. Keep the model
+loaded through each tool round trip. If a new model has a smaller context window,
+refresh the generated limits before continuing a long session.
+
 ## Verify and maintain
 
 The **Models** page has separate **Local models** and **Online models** tabs. Local models
@@ -2211,7 +2312,7 @@ root at `~/.local/share/hearth/hearth-ca.crt`. Tokens are written once to
 `~/.local/share/hearth/Caddyfile`; reruns preserve them, so OpenCode configurations
 already copied to clients keep working. The installer publishes a
 marked block to `/etc/caddy/Caddyfile`, validates it, and reloads Caddy. A
-hand-installed block from an older setup is left untouched.
+legacy block using the shared client_auth snippet is restricted to loopback.
 
 The basic `install-first-time.sh` installation does not install Caddy. When Caddy is
 already present, it generates the same tokens and CA and publishes the block through
@@ -2221,8 +2322,7 @@ when Caddy is absent. To rotate a standard key, change it in
 update the clients that use that key. Per-user keys are managed from **Users**.
 
 The OpenCode (`opencode.jsonc`) configurations in Help use these keys when the app can read
-`/etc/caddy/Caddyfile`; otherwise they show a placeholder. The CA root can also be
-downloaded from Help, which is the certificate clients must trust for the gateway.
+`/etc/caddy/Caddyfile`; otherwise they show a placeholder. Trust the Hearth web certificate for direct LAN access or use the trusted Tailscale Serve URL.
 
 
 First-time setup validates that the configured application database URL selects

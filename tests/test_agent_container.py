@@ -52,6 +52,34 @@ class AgentContainerTests(unittest.TestCase):
         self.assertFalse(config['provider']['lmstudio']['options']['extraBody']['chat_template_kwargs']['enable_thinking'])
         self.assertFalse(config['provider']['lmstudio']['options']['extraBody']['enable_thinking'])
 
+    def test_host_provider_normalizes_object_timeout_to_integer_ms(self):
+        host_cfg = {
+            'provider': {
+                'hearth_npu': {
+                    'npm': '@ai-sdk/openai-compatible',
+                    'name': 'Hearth-NPU',
+                    'options': {
+                        'baseURL': 'https://127.0.0.1:8450/v1',
+                        'apiKey': '<test-key>',
+                        'timeout': {'headers': 900000, 'chunk': 900000},
+                    },
+                    'models': {
+                        'hearth-npu/Qwen4-35B-A3B-NPU2': {
+                            'name': 'Qwen4-35B-A3B-NPU2 - Hearth-NPU',
+                            'limit': {'context': 100000, 'output': 8192},
+                        },
+                    },
+                },
+            },
+        }
+        with patch('hearth.agents.agent_container.parse_jsonc', return_value=host_cfg):
+            _cfg, provider, _proxy = self.client._host_provider(
+                'hearth_npu', 'hearth-npu/Qwen4-35B-A3B-NPU2',
+                Path(self.tempdir.name) / 'model.sock', 'Test agent',
+            )
+        self.assertEqual(provider['options']['timeout'], 900000)
+        self.assertTrue(provider['models']['hearth-npu/Qwen4-35B-A3B-NPU2']['capabilities']['tools'])
+
     def test_opencode_skills_are_mounted_before_service_start(self):
         task_dir = Path(self.tempdir.name) / 'task'
         task_dir.mkdir()
@@ -89,6 +117,68 @@ class AgentContainerTests(unittest.TestCase):
              patch.object(self.client, 'create', return_value='fresh') as create:
             self.assertEqual(self.client.resume(job), 'fresh')
         create.assert_called_once_with(job)
+
+    def test_resume_refreshes_session_with_object_timeout(self):
+        job = {'id': 'c'*32, 'model': {'providerID': 'hearth_npu', 'id': 'hearth-npu/Qwen4-35B-A3B-NPU2'},
+               'enable_thinking': True, 'session_id': 'hearth-agent-'+'c'*24+'::old'}
+        info = {
+            'tool_policy_version': agent_container.TOOL_POLICY_VERSION,
+            'model_proxy': {
+                'agent_prompt_version': agent_container.AGENT_PROMPT_VERSION,
+            },
+            'opencode_config': {'provider': {
+                'hearth_npu': {'options': {
+                    'timeout': {'headers': 900000, 'chunk': 900000},
+                    'extraBody': {'enable_thinking': True, 'chat_template_kwargs': {'enable_thinking': True}},
+                }},
+            }},
+        }
+        with patch.object(self.client, '_read_runtime', return_value=info), \
+             patch('hearth.agents.agent_container.agent_store.get_project_archive', return_value=None), \
+             patch('hearth.agents.agent_container.agent_store.get_research_credentials', return_value={}), \
+             patch.object(self.client, '_skill_bundle', return_value=[]), \
+             patch.object(self.client, 'create', return_value='fresh') as create:
+            info['model_proxy']['skill_bundle_hash'] = agent_container.hashlib.sha256(b'[]').hexdigest()
+            info['model_proxy']['research_providers_hash'] = agent_container.hashlib.sha256(b'[]').hexdigest()
+            info['model_proxy']['research_credentials_hash'] = agent_container.hashlib.sha256(b'{}').hexdigest()
+            self.assertEqual(self.client.resume(job), 'fresh')
+        create.assert_called_once_with(job)
+
+    def test_resume_updates_agent_name_header_for_live_logs(self):
+        name = 'hearth-agent-' + 'c' * 24
+        session_id = f'{name}::old'
+        job = {'id': 'c'*32, 'owner': 'fixture', 'assignee': 'Research analyst',
+               'model': {'providerID': 'hearth_npu', 'id': 'hearth-npu/Qwen4-35B-A3B-NPU2'},
+               'enable_thinking': True, 'session_id': session_id}
+        info = {
+            'tool_policy_version': agent_container.TOOL_POLICY_VERSION,
+            'model_proxy': {
+                'agent_prompt_version': agent_container.AGENT_PROMPT_VERSION,
+                'skill_bundle_hash': agent_container.hashlib.sha256(b'[]').hexdigest(),
+                'research_providers_hash': agent_container.hashlib.sha256(b'[]').hexdigest(),
+                'research_credentials_hash': agent_container.hashlib.sha256(b'{}').hexdigest(),
+                'headers': {'X-Hearth-Agent-Name': 'Chat task agent'},
+            },
+            'opencode_config': {'provider': {
+                'hearth_npu': {'options': {
+                    'timeout': 900000,
+                    'extraBody': {'enable_thinking': True, 'chat_template_kwargs': {'enable_thinking': True}},
+                }},
+            }},
+        }
+        live_proxy = Mock(info={'headers': {'X-Hearth-Agent-Name': 'Chat task agent'}})
+        self.client._proxies[name] = live_proxy
+        with patch.object(self.client, '_read_runtime', return_value=info), \
+             patch('hearth.agents.agent_container.agent_store.get_project_archive', return_value=None), \
+             patch('hearth.agents.agent_container.agent_store.get_research_credentials', return_value={}), \
+             patch.object(self.client, '_skill_bundle', return_value=[]), \
+             patch.object(self.client, '_write_runtime') as write_runtime, \
+             patch.object(self.client, 'snapshot'), \
+             patch.object(self.client, '_sync_to_container'):
+            self.assertEqual(self.client.resume(job), session_id)
+        self.assertEqual(info['model_proxy']['headers']['X-Hearth-Agent-Name'], 'Research analyst')
+        self.assertEqual(live_proxy.info['headers']['X-Hearth-Agent-Name'], 'Research analyst')
+        write_runtime.assert_called_once_with(name, info)
 
     def test_relay_forwards_small_sse_tool_deltas_before_upstream_finishes(self):
         release = threading.Event()

@@ -821,15 +821,40 @@
             <div class="console-grid">
               <div class="console-card span-all">
                 <div class="settings-card-head">
+                  <h2>Shared API access</h2>
+                  <span class="settings-kind-badge">Client IPs</span>
+                </div>
+                <div class="settings-stack">
+                  <p class="hint">Applies to model discovery, chat, OpenCode and tool calls. Every client still needs an API key. Settings remains accessible to administrators.</p>
+                  <label class="settings-field">
+                    <span class="settings-field-label">Allowed clients</span>
+                    <select id="gateway-mode" class="panel-input" disabled>
+                      <option value="all">Allow all IPs</option>
+                      <option value="allowlist">Only allow listed IPs</option>
+                    </select>
+                  </label>
+                  <div class="settings-field-grid">
+                    <label class="settings-field">
+                      <span class="settings-field-label">IPv4 addresses</span>
+                      <textarea id="gateway-ipv4" class="panel-input" rows="4" placeholder="192.0.2.10" disabled></textarea>
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-field-label">IPv6 addresses</span>
+                      <textarea id="gateway-ipv6" class="panel-input" rows="4" placeholder="2001:db8::10" disabled></textarea>
+                    </label>
+                    <span class="hint">Enter one address per line. Include the LAN, Tailscale or localhost addresses your clients use. Addresses stay saved in both modes.</span>
+                  </div>
+                  <div><button type="button" id="gateway-add" class="btn" disabled>Add my IP</button></div>
+                </div>
+              </div>
+              <div class="console-card span-all">
+                <div class="settings-card-head">
                   <h2>Tailscale</h2>
                   <span class="settings-kind-badge">Remote access</span>
                 </div>
                 <p class="hint settings-card-intro">
-                  A second reachability path alongside the LAN for devices on your
-                  <a href="https://tailscale.com/" target="_blank" rel="noopener">Tailscale</a>
-                  tailnet — same Caddy ports, bearer tokens, and CA cert, using your Tailscale IP.
-                  The Help page's LAN config always stays LAN; enabling this adds a second
-                  Continue/OpenCode config pair alongside it.
+                  Tailscale Serve carries the shared Hearth API over HTTPS. Keep individual
+                  backend ports private. Find the OpenCode configuration in Help.
                 </p>
                 <p id="settings-tailscale-detected" class="hint settings-status-callout"></p>
                 <div class="settings-stack">
@@ -849,7 +874,7 @@
 
               <div class="console-card">
                 <div class="settings-card-head">
-                  <h2>Caddy (LAN access)</h2>
+                  <h2>Caddy (loopback diagnostics)</h2>
                   <span class="settings-kind-badge">Read-only</span>
                 </div>
                 <p class="hint settings-card-intro">
@@ -871,21 +896,16 @@
 
               <div class="console-card">
                 <div class="settings-card-head">
-                  <h2>Tailscale (via Caddy)</h2>
+                  <h2>Shared endpoint</h2>
                   <span class="settings-kind-badge">Diagnostics</span>
                 </div>
                 <p class="hint settings-card-intro">
-                  Same checks as Caddy (LAN access), routed through the Tailscale IP instead of
-                  localhost — confirms Caddy has a site block matching that address (save any manual
-                  IP override above first).
+                  Check the authenticated model list through the shared HTTPS address.
+                  Tailscale uses the configured Serve route.
                 </p>
                 <div class="settings-test-grid">
-                  <button id="settings-test-tailscale-lmstudio" class="panel-btn settings-btn-secondary" type="button">Test LM Studio</button>
-                  <button id="settings-test-tailscale-lemonade" class="panel-btn settings-btn-secondary" type="button">Test Ryzen AI</button>
-                  <button id="settings-test-tailscale-vllm" class="panel-btn settings-btn-secondary" type="button">Test vLLM</button>
-                  <button id="settings-test-tailscale-kobold" class="panel-btn settings-btn-secondary" type="button">Test KoboldCPP</button>
-                  <button id="settings-test-tailscale-fastflowlm" class="panel-btn settings-btn-secondary" type="button">Test FastFlowLM</button>
-                  <button id="settings-test-tailscale-hearth-npu" class="panel-btn settings-btn-secondary" type="button">Test Hearth-NPU</button>
+                  <button id="settings-test-common" class="panel-btn settings-btn-secondary" type="button">Test Hearth</button>
+                  <button id="settings-test-tailscale" class="panel-btn settings-btn-secondary" type="button">Test Tailscale</button>
                 </div>
                 <p id="settings-test-tailscale-result" class="hint settings-test-result"></p>
               </div>
