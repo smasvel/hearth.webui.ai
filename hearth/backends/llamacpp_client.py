@@ -336,9 +336,11 @@ def owns_model(model_id: str) -> bool:
 def _write_env(path: Path, context: int, *, gpu_layers: str | None = None) -> None:
     _ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
     ngl = _gpu_layers(path) if gpu_layers is None else gpu_layers
+    alias = gguf_shards.strip_shard_suffix(path.name)
     _ENV_FILE.write_text(
         f"LLAMACPP_BIN={binary_path()}\n"
         f"LLAMACPP_MODEL={path}\n"
+        f"LLAMACPP_ALIAS={alias}\n"
         f"LLAMACPP_CTX={context}\n"
         f"LLAMACPP_PORT={DEFAULT_PORT}\n"
         f"LLAMACPP_NGL={ngl}\n"

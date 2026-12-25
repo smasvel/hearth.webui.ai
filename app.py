@@ -3249,6 +3249,49 @@ def _cpu_temp_c() -> float | None:
     return None
 
 
+def _gpu_stats():
+    """Return utilization and VRAM stats for the primary AMD/DRM GPU via sysfs.
+
+    Picks the card with the largest total VRAM so an attached discrete/OCuLink GPU
+    is preferred over the integrated GPU, and falls back to the iGPU when detached.
+    """
+    best = None
+    try:
+        cards = sorted(Path("/sys/class/drm").glob("card[0-9]"))
+    except OSError:
+        return None
+    for card in cards:
+        dev = card / "device"
+        busy_path = dev / "gpu_busy_percent"
+        vram_total_path = dev / "mem_info_vram_total"
+        vram_used_path = dev / "mem_info_vram_used"
+        if not busy_path.is_file():
+            continue
+        try:
+            busy = float(busy_path.read_text().strip())
+            vram_total = int(vram_total_path.read_text().strip()) if vram_total_path.is_file() else 0
+            vram_used = int(vram_used_path.read_text().strip()) if vram_used_path.is_file() else 0
+        except (OSError, ValueError):
+            continue
+        if best is None or vram_total > best["vram_total"]:
+            best = {
+                "gpu_percent": busy,
+                "vram_total": vram_total,
+                "vram_used": vram_used,
+            }
+    if best is None:
+        return None
+    vram_total_gb = round(best["vram_total"] / (1024**3), 1) if best["vram_total"] > 0 else None
+    vram_used_gb = round(best["vram_used"] / (1024**3), 1) if best["vram_total"] > 0 else None
+    vram_percent = round((best["vram_used"] / best["vram_total"]) * 100, 1) if best["vram_total"] > 0 else None
+    return {
+        "gpu_percent": best["gpu_percent"],
+        "gpu_vram_used_gb": vram_used_gb,
+        "gpu_vram_total_gb": vram_total_gb,
+        "gpu_vram_percent": vram_percent,
+    }
+
+
 @app.get("/api/system-stats")
 @admin_required
 def api_system_stats():
@@ -3258,11 +3301,16 @@ def api_system_stats():
     # left", and on this machine they're all under /home anyway (same filesystem as
     # this app), but disk_usage(path) is correct even if that ever changes.
     disk = psutil.disk_usage(str(BASE_DIR))
+    gpu = _gpu_stats() or {}
     return jsonify(
         {
             "cpu_percent": psutil.cpu_percent(),
             "cpu_count": psutil.cpu_count(),
             "cpu_temp_c": _cpu_temp_c(),
+            "gpu_percent": gpu.get("gpu_percent"),
+            "gpu_vram_used_gb": gpu.get("gpu_vram_used_gb"),
+            "gpu_vram_total_gb": gpu.get("gpu_vram_total_gb"),
+            "gpu_vram_percent": gpu.get("gpu_vram_percent"),
             "mem_percent": mem.percent,
             "mem_used_gb": round((mem.total - mem.available) / (1024**3), 1),
             "mem_total_gb": round(mem.total / (1024**3), 1),
@@ -9125,9 +9173,16 @@ def _restore_default_model() -> None:
         print(f"Startup model: couldn't restore {configured}: {exc}", flush=True)
 
 
+def _support_models_keep_loaded() -> bool:
+    return settings_store.get("support_models_keep_loaded", "false") == "true"
+
+
 def _warm_up_startup_models() -> None:
-    # Auto-load support models on startup/restart so voice, memory, and media tools
-    # are ready without manual loading. Chat models remain unloaded.
+    # Only pre-load support models when explicitly enabled; otherwise load on demand
+    # so GPU/NPU and RAM stay free when voice, memory, and media tools are idle.
+    if not _support_models_keep_loaded():
+        print("Startup: support model warm-up disabled (on-demand loading).", flush=True)
+        return
     try:
         _ensure_embedding_model_loaded()
     except Exception as exc:
@@ -9153,6 +9208,8 @@ def _keep_model_loaded_periodically(model_id: str, ensure_loaded, interval: int 
     """Recheck an automatically managed support model after Lemonade may evict it."""
     while True:
         time.sleep(interval)
+        if not _support_models_keep_loaded():
+            continue
         try:
             ensure_loaded(model_id)
         except Exception as exc:

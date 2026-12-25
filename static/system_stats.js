@@ -1,5 +1,6 @@
 (() => {
   const cpuEl = document.getElementById("stat-cpu");
+  const gpuEl = document.getElementById("stat-gpu");
   const ramEl = document.getElementById("stat-ram");
   const diskEl = document.getElementById("stat-disk");
   const tempEl = document.getElementById("stat-temp");
@@ -22,6 +23,19 @@
       const stats = await response.json();
       cpuEl.textContent = `CPU ${Math.round(stats.cpu_percent)}%`;
       cpuEl.className = severityClass(stats.cpu_percent);
+      if (gpuEl) {
+        if (typeof stats.gpu_percent === "number") {
+          gpuEl.textContent = `GPU ${Math.round(stats.gpu_percent)}%`;
+          gpuEl.className = severityClass(stats.gpu_percent);
+          if (typeof stats.gpu_vram_used_gb === "number" && typeof stats.gpu_vram_total_gb === "number") {
+            gpuEl.title = `VRAM ${stats.gpu_vram_used_gb}/${stats.gpu_vram_total_gb} GB (${Math.round(stats.gpu_vram_percent)}%)`;
+          }
+        } else {
+          gpuEl.textContent = "";
+          gpuEl.className = "";
+          gpuEl.title = "";
+        }
+      }
       ramEl.textContent = `RAM ${stats.mem_used_gb}/${stats.mem_total_gb} GB (${Math.round(stats.mem_percent)}%)`;
       ramEl.className = severityClass(stats.mem_percent);
       diskEl.textContent = typeof stats.disk_total_gb === "number"

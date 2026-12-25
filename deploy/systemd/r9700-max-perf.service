@@ -1,0 +1,11 @@
+[Unit]
+Description=Set AMD Radeon AI PRO R9700 OCuLink GPU to 300W and COMPUTE profile
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/r9700-max-perf.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
