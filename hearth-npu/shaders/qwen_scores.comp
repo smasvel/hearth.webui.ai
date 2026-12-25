@@ -1,0 +1,27 @@
+#version 450
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,std430) readonly buffer Query { float q[]; };
+layout(binding=1,std430) readonly buffer Keys { float keys[]; };
+layout(binding=2,std430) readonly buffer Position { float state[]; };
+layout(binding=3,std430) readonly buffer Selected { uint selected[]; };
+layout(binding=4,std430) writeonly buffer Scores { float scores[]; };
+shared float part[16][16];
+void main() {
+    uint count = uint(state[0])+1, base = gl_WorkGroupID.x*16;
+    if (base>=count) return;
+    uint h = gl_WorkGroupID.y, t = gl_LocalInvocationID.x, i = gl_LocalInvocationID.y;
+    uint j = base+i;
+    float s = 0;
+    if (j<count) {
+        uint pos = count>2048 ? selected[j] : j;
+        uint k = pos*512+(h/8)*256;
+        for (uint d=t; d<256; d+=16) s = fma(keys[k+d],q[h*256+d],s);
+    }
+    part[i][t] = s;
+    barrier();
+    for (uint d=8; d>0; d/=2) {
+        if (t<d) part[i][t] += part[i][t+d];
+        barrier();
+    }
+    if (t==0) scores[h*2048+j] = part[i][0]/16.0;
+}

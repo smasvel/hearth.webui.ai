@@ -59,8 +59,10 @@ class _Qwen4StepStats(ctypes.Structure):
         ("npu_total_ms", ctypes.c_double),
         ("cpu_ops_ms", ctypes.c_double),
         ("lm_head_ms", ctypes.c_double),
+        ("igpu_ms", ctypes.c_double),
         ("npu_dispatches", ctypes.c_uint32),
         ("npu_evicts", ctypes.c_uint32),
+        ("igpu_dispatches", ctypes.c_uint32),
     ]
 
 
@@ -315,8 +317,17 @@ class NpuGemmEngine:
                 ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
             ]
             lib.hearth_qwen4_open.restype = ctypes.c_void_p
+            if hasattr(lib, "hearth_qwen4_open_with_context"):
+                lib.hearth_qwen4_open_with_context.argtypes = [
+                    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
+                    ctypes.c_char_p, ctypes.c_size_t,
+                ]
+                lib.hearth_qwen4_open_with_context.restype = ctypes.c_void_p
             lib.hearth_qwen4_reset.argtypes = [ctypes.c_void_p]
             lib.hearth_qwen4_reset.restype = None
+            if hasattr(lib, "hearth_qwen4_gpu_decode"):
+                lib.hearth_qwen4_gpu_decode.argtypes = [ctypes.c_void_p]
+                lib.hearth_qwen4_gpu_decode.restype = ctypes.c_int
             if hasattr(lib, "hearth_qwen4_save_prefix"):
                 lib.hearth_qwen4_save_prefix.argtypes = [ctypes.c_void_p, ctypes.c_int]
                 lib.hearth_qwen4_save_prefix.restype = ctypes.c_int

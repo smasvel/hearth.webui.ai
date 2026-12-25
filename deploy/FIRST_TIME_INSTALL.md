@@ -1292,6 +1292,38 @@ cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cpp -j"$(nproc)"
 ```
 
+##### Qwen4 on a discrete Vulkan GPU
+
+For `Qwen4-35B-A3B-NPU2` in Q4NX format, install the Vulkan development files,
+the GPU's Vulkan driver and `glslc` before configuring CMake. On Ubuntu the build
+packages are `libvulkan-dev` and `glslc`. The service user needs access to the
+GPU render node as well as the XDNA2 accelerator. Enable Resizable BAR if the GPU's
+host-visible local memory is limited.
+
+With 24 GiB of available host-visible VRAM, Hearth-NPU prefers a discrete GPU
+for Qwen4 decoding. At load time it sizes the cache for the requested context,
+limited by the VRAM budget, Vulkan buffer range and a maximum of 262,144 tokens.
+Reload the model to resize the GPU cache after a context increase.
+Batched prompts use CPU/NPU operations with GPU expert evaluation.
+The GPU path skips CPU speculative verification. If allocation fails, or the
+context exceeds the device cache, the runner can continue with host execution.
+Set `HEARTH_NPU_GPU_DECODE=0` in the service environment to use the hybrid runner.
+
+After rebuilding an existing user service, run this from the `hearth-npu`
+directory when the service is idle. It measures the current model if loaded,
+restarts the service, restores the configured context length and measures
+three warm generations. Omit `--restart` to benchmark the current service.
+
+```bash
+python3 deploy/benchmark-qwen4.py --restart
+```
+
+Look for `cpp_vulkan_gpu` in the results. The benchmark reports prompt time
+separately and compares sustained decode speed to 60 tokens/s. The service
+journal identifies the Vulkan device and the VRAM allocated at load.
+
+##### Install the service
+
 Install and enable `hearth-npu.service` using one of the two bundled helper scripts (both
 resolve `HEARTH_NPU_DIR` relative to your checkout automatically and set
 `LimitMEMLOCK=infinity`, required because `amdxdna` allocates a 64 MiB `MAP_LOCKED` buffer

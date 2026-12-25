@@ -1,4 +1,5 @@
 #include "vk_igpu.h"
+#include "vk_decode.h"
 
 #include <vulkan/vulkan.h>
 
@@ -173,6 +174,8 @@ struct hearth_vk_ctx {
     VkQueue compute_queue = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     std::string device_name;
+    bool is_discrete = false;
+    uint32_t max_storage_range = 0;
 
     PFN_vkGetMemoryHostPointerPropertiesEXT fn_get_host_ptr_props = nullptr;
     size_t min_host_align = 4096;
@@ -396,16 +399,27 @@ hearth_vk_ctx *hearth_vk_create(const char *shader_spv_path,
     std::vector<VkPhysicalDevice> devs(dev_count);
     vkEnumeratePhysicalDevices(ctx->instance, &dev_count, devs.data());
 
-    // Pick integrated or discrete GPU (skip llvmpipe / CPU)
+    // Prefer discrete GPU (e.g. OCuLink R9700) over integrated GPU, skipping llvmpipe / CPU
+    VkPhysicalDevice fallback_igpu = VK_NULL_HANDLE;
+    std::string fallback_name;
     for (VkPhysicalDevice d : devs) {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(d, &props);
-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
-            props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
             ctx->phys_dev = d;
             ctx->device_name = props.deviceName;
+            ctx->is_discrete = true;
             break;
         }
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+            fallback_igpu == VK_NULL_HANDLE) {
+            fallback_igpu = d;
+            fallback_name = props.deviceName;
+        }
+    }
+    if (ctx->phys_dev == VK_NULL_HANDLE && fallback_igpu != VK_NULL_HANDLE) {
+        ctx->phys_dev = fallback_igpu;
+        ctx->device_name = fallback_name;
     }
     if (ctx->phys_dev == VK_NULL_HANDLE) {
         write_err(err_buf, err_buf_len, "No hardware GPU Vulkan device found");
@@ -420,6 +434,7 @@ hearth_vk_ctx *hearth_vk_create(const char *shader_spv_path,
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &host_props;
     vkGetPhysicalDeviceProperties2(ctx->phys_dev, &props2);
+    ctx->max_storage_range = props2.properties.limits.maxStorageBufferRange;
     if (host_props.minImportedHostPointerAlignment > 0) {
         ctx->min_host_align = host_props.minImportedHostPointerAlignment;
     }
@@ -816,6 +831,14 @@ const char *hearth_vk_device_name(const hearth_vk_ctx *ctx) {
     return ctx ? ctx->device_name.c_str() : "";
 }
 
+int hearth_vk_is_discrete(const hearth_vk_ctx *ctx) {
+    return (ctx && ctx->is_discrete) ? 1 : 0;
+}
+
+DecodeDevice hearth_vk_decode_device(const hearth_vk_ctx *ctx) {
+    return {ctx->phys_dev, ctx->device, ctx->compute_queue, ctx->queue_family};
+}
+
 hearth_vk_weight_view *hearth_vk_import_weights(hearth_vk_ctx *ctx,
                                                 const void *host_ptr,
                                                 size_t size_bytes,
@@ -830,6 +853,12 @@ hearth_vk_weight_view *hearth_vk_import_weights(hearth_vk_ctx *ctx,
     const uintptr_t aligned_addr = addr & ~(align - 1);
     const size_t offset = static_cast<size_t>(addr - aligned_addr);
     const size_t aligned_size = ((offset + size_bytes) + align - 1) & ~(align - 1);
+    // Hybrid descriptors bind the entire view. Fall back to tiled execution
+    // for oversized expert tables or vocabulary heads.
+    if (aligned_size > ctx->max_storage_range) {
+        write_err(err_buf, err_buf_len, "Weight exceeds Vulkan storage buffer range");
+        return nullptr;
+    }
     void *aligned_ptr = reinterpret_cast<void *>(aligned_addr);
 
     VkMemoryHostPointerPropertiesEXT hp{};
@@ -882,7 +911,12 @@ hearth_vk_weight_view *hearth_vk_import_weights(hearth_vk_ctx *ctx,
     mai.allocationSize = aligned_size;
     mai.memoryTypeIndex = mem_idx;
 
-    VkResult r_alloc = vkAllocateMemory(ctx->device, &mai, nullptr, &view->memory);
+    // On a discrete GPU (e.g. OCuLink R9700), zero-copy host-pointer import streams every
+    // weight byte over PCIe (~5 GB/s) on every token. Force the one-time copy into
+    // DEVICE_LOCAL VRAM (~640 GB/s) instead.
+    VkResult r_alloc = (ctx->is_discrete && size_bytes <= (600ull * 1024ull * 1024ull))
+                           ? VK_ERROR_INVALID_EXTERNAL_HANDLE
+                           : vkAllocateMemory(ctx->device, &mai, nullptr, &view->memory);
     VkResult r_bind = (r_alloc == VK_SUCCESS) ? vkBindBufferMemory(ctx->device, view->buffer, view->memory, 0) : VK_SUCCESS;
     if (r_alloc != VK_SUCCESS || r_bind != VK_SUCCESS) {
         if (view->memory) { vkFreeMemory(ctx->device, view->memory, nullptr); view->memory = VK_NULL_HANDLE; }
@@ -1443,6 +1477,17 @@ void hearth_vk_deltanet_sync_from_host(hearth_vk_ctx *ctx,
     }
 }
 
+void hearth_vk_deltanet_sync_to_host(hearth_vk_ctx *ctx, hearth_vk_deltanet_state *st,
+                                     float *conv, float *ssm) {
+    std::lock_guard<std::mutex> lock(ctx->exec_mu);
+    std::memcpy(conv, st->conv_state_mapped, 4u * 8192u * sizeof(float));
+    const auto *src = static_cast<const float *>(st->ssm_state_mapped);
+    for (int h = 0; h < 32; ++h)
+        for (int d = 0; d < 128; ++d)
+            for (int v = 0; v < 128; ++v)
+                ssm[h*16384+v*128+d] = src[h*16384+d*128+v];
+}
+
 int hearth_vk_deltanet_step(hearth_vk_ctx *ctx,
                             hearth_vk_deltanet_state *st,
                             const hearth_vk_weight_view *qkv_view,
@@ -1613,6 +1658,12 @@ int hearth_vk_deltanet_step(hearth_vk_ctx *ctx,
     vkCmdPushConstants(ctx->cmd_buf, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_o1), &pc_o1);
     vkCmdDispatch(ctx->cmd_buf, 64u, 1u, 1u);
 
+    VkMemoryBarrier host_read{};
+    host_read.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    host_read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    host_read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(ctx->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &host_read, 0, nullptr, 0, nullptr);
     vkEndCommandBuffer(ctx->cmd_buf);
 
     vkResetFences(ctx->device, 1, &ctx->fence);

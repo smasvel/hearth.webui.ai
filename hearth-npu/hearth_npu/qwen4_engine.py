@@ -475,6 +475,13 @@ class Qwen4AutoregressiveEngine:
     def loaded_context_length(self) -> int | None:
         return self._loaded_context_length if self.is_loaded else None
 
+    def _gpu_decode(self) -> bool:
+        lib = self.npu._lib
+        return bool(
+            self._cpp_ctx and hasattr(lib, "hearth_qwen4_gpu_decode")
+            and lib.hearth_qwen4_gpu_decode(self._cpp_ctx)
+        )
+
     def load(self, *, context_length: int | None = None) -> dict[str, Any]:
         """Eagerly load tokenizer, model mmap, and XDNA2 NPU runner with optional context_length."""
         with self._lock:
@@ -493,13 +500,13 @@ class Qwen4AutoregressiveEngine:
                 target_ctx = self._loaded_context_length
             else:
                 target_ctx = self.recommended_context_length
-            used_cpp = self._ensure_cpp_loaded()
+            used_cpp = self._ensure_cpp_loaded(target_ctx)
             if not used_cpp:
                 self._ensure_python_loaded()
             self._loaded_context_length = target_ctx
             return {
                 "loaded": True,
-                "backend": "cpp_32core_npu" if used_cpp else "python_ref",
+                "backend": "cpp_vulkan_gpu" if self._gpu_decode() else ("cpp_32core_npu" if used_cpp else "python_ref"),
                 "load_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "loaded_context_length": target_ctx,
                 "max_context_length": max_ctx,
@@ -529,7 +536,7 @@ class Qwen4AutoregressiveEngine:
         self._config = json.loads(self.cfg_path.read_text(encoding="utf-8")) if self.cfg_path.is_file() else {}
         self._tokenizer = Qwen4Tokenizer(self.tok_path)
 
-    def _ensure_cpp_loaded(self) -> bool:
+    def _ensure_cpp_loaded(self, context_length: int | None = None) -> bool:
         if not self._can_use_cpp():
             return False
         if self._cpp_ctx is not None:
@@ -537,13 +544,14 @@ class Qwen4AutoregressiveEngine:
         pool = self.npu.ensure_pool()
         assert self.npu._lib is not None
         err = ctypes.create_string_buffer(512)
-        ctx = self.npu._lib.hearth_qwen4_open(
-            pool,
-            str(self.model_dir).encode("utf-8"),
-            str(ROOT / "build").encode("utf-8"),
-            err,
-            len(err),
-        )
+        args = (pool, os.fsencode(self.model_dir), os.fsencode(ROOT / "build"))
+        lib = self.npu._lib
+        if hasattr(lib, "hearth_qwen4_open_with_context"):
+            ctx = lib.hearth_qwen4_open_with_context(
+                *args, context_length or self.recommended_context_length, err, len(err)
+            )
+        else:
+            ctx = lib.hearth_qwen4_open(*args, err, len(err))
         if not ctx:
             raise RuntimeError(err.value.decode("utf-8", errors="replace") or "Failed to open C++ Qwen4 runner")
         self._cpp_ctx = ctypes.c_void_p(ctx)
@@ -723,6 +731,8 @@ class Qwen4AutoregressiveEngine:
             "npu_total_ms": float(stats.npu_total_ms),
             "cpu_ops_ms": float(stats.cpu_ops_ms),
             "lm_head_ms": float(stats.lm_head_ms),
+            "igpu_ms": float(stats.igpu_ms),
+            "igpu_dispatches": int(stats.igpu_dispatches),
             "wall_ms": float(stats.wall_ms),
         }
 
@@ -851,6 +861,8 @@ class Qwen4AutoregressiveEngine:
             t_prefill0 = time.perf_counter()
             prefill_npu_ms = 0.0
             prefill_cpu_ms = 0.0
+            prefill_igpu_ms = 0.0
+            prefill_igpu_dispatches = 0
             logits: np.ndarray | None = None
             cancelled = False
             cached_tokens = 0
@@ -950,7 +962,7 @@ class Qwen4AutoregressiveEngine:
                                 break
 
                 def _prefill_cpp_segment(seg_ids: list[int], seg_start: int, *, compute_logits: bool) -> bool:
-                    nonlocal logits, prefill_npu_ms, prefill_cpu_ms, cancelled
+                    nonlocal logits, prefill_npu_ms, prefill_cpu_ms, prefill_igpu_ms, prefill_igpu_dispatches, cancelled
                     if not seg_ids or cancelled:
                         return not cancelled
                     if hasattr(lib, "hearth_qwen4_prefill_tokens") and len(seg_ids) >= 4:
@@ -977,6 +989,8 @@ class Qwen4AutoregressiveEngine:
                             logits = self._cpp_logits_buf
                         prefill_npu_ms += float(pstats.npu_kernel_ms)
                         prefill_cpu_ms += float(pstats.cpu_ops_ms)
+                        prefill_igpu_ms += float(pstats.igpu_ms)
+                        prefill_igpu_dispatches += int(pstats.igpu_dispatches)
                         return True
                     for i, tid in enumerate(seg_ids):
                         if self._cancel_event.is_set():
@@ -988,6 +1002,8 @@ class Qwen4AutoregressiveEngine:
                             logits = out_l
                         prefill_npu_ms += float(st["npu_kernel_ms"])
                         prefill_cpu_ms += float(st["cpu_ops_ms"])
+                        prefill_igpu_ms += float(st.get("igpu_ms", 0.0))
+                        prefill_igpu_dispatches += int(st.get("igpu_dispatches", 0))
                     return True
 
                 total_prompt = len(prompt_ids)
@@ -1098,6 +1114,8 @@ class Qwen4AutoregressiveEngine:
             t_decode0 = time.perf_counter()
             decode_npu_ms = 0.0
             decode_cpu_ms = 0.0
+            decode_igpu_ms = 0.0
+            decode_igpu_dispatches = 0
             decode_lm_ms = 0.0
             total_evicts = 0
             pos = len(prompt_ids)
@@ -1112,8 +1130,14 @@ class Qwen4AutoregressiveEngine:
                 # them in one batched pass and every emitted token is sampled from the
                 # target's own verified logits. Rejected/early-stopped rounds roll back via
                 # the dedicated spec snapshot and re-commit only the emitted tokens.
+                # The batched verifier runs on the host and would require a full
+                # device cache readback and re-upload for each draft.
+                gpu_decode = self._gpu_decode()
+                if gpu_decode:
+                    backend_name = "cpp_vulkan_gpu"
                 spec_active = (
                     self.spec_enabled
+                    and not gpu_decode
                     and use_cpp
                     and hasattr(lib, "hearth_qwen4_verify_tokens")
                     and hasattr(lib, "hearth_qwen4_save_spec")
@@ -1136,16 +1160,20 @@ class Qwen4AutoregressiveEngine:
                     )
 
                 def _acc_stats(st: Any) -> None:
-                    nonlocal decode_npu_ms, decode_cpu_ms, decode_lm_ms, total_evicts
+                    nonlocal decode_npu_ms, decode_cpu_ms, decode_lm_ms, decode_igpu_ms, decode_igpu_dispatches, total_evicts
                     if isinstance(st, dict):
                         decode_npu_ms += float(st["npu_kernel_ms"])
                         decode_cpu_ms += float(st["cpu_ops_ms"])
                         decode_lm_ms += float(st["lm_head_ms"])
+                        decode_igpu_ms += float(st.get("igpu_ms", 0.0))
+                        decode_igpu_dispatches += int(st.get("igpu_dispatches", 0))
                         total_evicts += int(st.get("npu_evicts", 0))
                     else:
                         decode_npu_ms += float(st.npu_kernel_ms)
                         decode_cpu_ms += float(st.cpu_ops_ms)
                         decode_lm_ms += float(st.lm_head_ms)
+                        decode_igpu_ms += float(st.igpu_ms)
+                        decode_igpu_dispatches += int(st.igpu_dispatches)
                         total_evicts += int(st.npu_evicts)
 
                 step = 0
@@ -1348,11 +1376,15 @@ class Qwen4AutoregressiveEngine:
                     "prefill_tok_per_s": round(max(1, len(prompt_ids) - cached_tokens) / max(prefill_ms / 1000.0, 1e-6), 3),
                     "prefill_npu_kernel_ms": round(prefill_npu_ms, 2),
                     "prefill_cpu_ops_ms": round(prefill_cpu_ms, 2),
+                    "prefill_igpu_ms": round(prefill_igpu_ms, 2),
+                    "prefill_igpu_dispatches": prefill_igpu_dispatches,
                     "decode_ms": round(decode_ms, 2),
                     "decode_tok_per_s": round(gen_count / max(decode_ms / 1000.0, 1e-6), 3),
                     "decode_npu_kernel_ms": round(decode_npu_ms, 2),
                     "decode_cpu_ops_ms": round(decode_cpu_ms, 2),
                     "decode_lm_head_ms": round(decode_lm_ms, 2),
+                    "decode_igpu_ms": round(decode_igpu_ms, 2),
+                    "decode_igpu_dispatches": decode_igpu_dispatches,
                     "decode_npu_evicts": total_evicts,
                     "spec_rounds": spec_rounds,
                     "spec_draft_tokens": spec_proposed,

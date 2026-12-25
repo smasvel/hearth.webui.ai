@@ -1,0 +1,48 @@
+#version 450
+// Row-major BF16 hyper-connections and FP32 routers, indexers and DeltaNet parameters.
+layout(local_size_x=64) in;
+layout(binding=0, std430) readonly buffer Matrix { uint w[]; };
+layout(binding=1, std430) readonly buffer Input { float x[]; };
+layout(binding=2, std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Args { uint cols, bf16, down, offset; } pc;
+shared float sums[64];
+
+float roundBF(float f) {
+    uint u = floatBitsToUint(f);
+    return uintBitsToFloat((u + 32767u + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    uint start = row * pc.cols;
+    vec2 acc = vec2(0);
+    if (pc.bf16 != 0) {
+        for (uint j = t; j < pc.cols/2; j += 64) {
+            uint pair = w[start/2 + j];
+            vec2 weights = uintBitsToFloat(uvec2(pair << 16, pair & 0xffff0000u));
+            acc = fma(weights, vec2(roundBF(x[2*j]), roundBF(x[2*j+1])), acc);
+        }
+    } else {
+        for (uint j = t; j < pc.cols; j += 128) {
+            vec2 weights = uintBitsToFloat(uvec2(w[start+j], w[start+j+64]));
+            acc = fma(weights, vec2(x[j],x[j+64]), acc);
+        }
+    }
+    sums[t] = acc.x + acc.y;
+    barrier();
+    for (uint d=32; d>0; d/=2) {
+        if (t<d) sums[t] += sums[t+d];
+        barrier();
+    }
+    if (t == 0) {
+        float v = sums[0];
+        if (pc.down != 0) {
+            v *= 0.25;
+            if (row < 256) {
+                v = clamp(v, -40.0, 40.0);
+                v /= 1.0 + exp(-v);
+            }
+        }
+        y[pc.offset+row] = v;
+    }
+}

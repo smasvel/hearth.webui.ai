@@ -9,7 +9,14 @@
 // using a single 32-bit uint load per column (4x fewer memory instructions + 4x x-reuse).
 // local_size_y=8 splits the K-groups across 8 stripes (64 threads = 2 waves/WG).
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+// Small decode projections have only 16-256 row blocks. Split K across more
+// waves on the discrete device so each lane has fewer serial loads and FMAs.
+#ifdef QWEN_WIDE_GEMV
+#define STRIPES 32
+#else
+#define STRIPES 8
+#endif
+layout(local_size_x = 8, local_size_y = STRIPES, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer WeightBuf {
     uint w_u32[];
@@ -36,21 +43,21 @@ layout(push_constant) uniform PushConstants {
 
 const uint K_CHUNK_U32 = 2176u; // 8704 / 4
 
-shared vec4 s_partial[8][8];
+shared vec4 s_partial[STRIPES][8];
 
 void main() {
     uint local_rb = gl_WorkGroupID.x;
     if (local_rb >= pc.rb_count) return;
 
     uint tx = gl_LocalInvocationID.x; // 0..7 (handles rows 4*tx .. 4*tx+3)
-    uint ty = gl_LocalInvocationID.y; // 0..7 (K-group stripe)
+    uint ty = gl_LocalInvocationID.y;
     uint rb = pc.rb_start + local_rb;
 
     vec4 acc = vec4(0.0);
     uint rb_base = (pc.w_byte_offset >> 2u) + rb * pc.kc * K_CHUNK_U32;
     uint total_groups = pc.kc * 8u;
 
-    for (uint kg = ty; kg < total_groups; kg += 8u) {
+    for (uint kg = ty; kg < total_groups; kg += STRIPES) {
         uint k = kg >> 3u;
         uint g = kg & 7u;
         uint blk = rb_base + k * K_CHUNK_U32;
@@ -101,6 +108,12 @@ void main() {
     s_partial[ty][tx] = acc;
     barrier();
 
+#ifdef QWEN_WIDE_GEMV
+    if (ty < 8u) {
+        s_partial[ty][tx] += s_partial[ty+8][tx] + s_partial[ty+16][tx] + s_partial[ty+24][tx];
+    }
+    barrier();
+#endif
     if (ty == 0u) {
         vec4 sum = s_partial[0][tx] + s_partial[1][tx] + s_partial[2][tx] + s_partial[3][tx]
                  + s_partial[4][tx] + s_partial[5][tx] + s_partial[6][tx] + s_partial[7][tx];

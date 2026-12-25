@@ -1,0 +1,28 @@
+#version 450
+// Sum the positive index scores for four heads, eight positions per group.
+layout(local_size_x=16,local_size_y=8) in;
+layout(binding=0,std430) readonly buffer Query { float q[]; };
+layout(binding=1,std430) readonly buffer Index { float idx[]; };
+layout(binding=2,std430) readonly buffer Position { float state[]; };
+layout(binding=3,std430) writeonly buffer Scores { float scores[]; };
+shared vec4 parts[8][16];
+void main() {
+    uint count = uint(state[0])+1;
+    if (count<=2048 || gl_WorkGroupID.x*8>=count) return;
+    uint i = gl_GlobalInvocationID.y, t = gl_LocalInvocationID.x;
+    uint pos = gl_WorkGroupID.x*8+i;
+    vec4 sum = vec4(0);
+    if (pos<count) {
+        for (uint j=t; j<128; j+=16) {
+            vec4 v = vec4(q[9344+j],q[9472+j],q[9600+j],q[9728+j]);
+            sum = fma(v,vec4(idx[pos*128+j]),sum);
+        }
+    }
+    parts[i][t] = sum;
+    barrier();
+    for (uint d=8; d>0; d/=2) {
+        if (t<d) parts[i][t] += parts[i][t+d];
+        barrier();
+    }
+    if (t==0 && pos<count) scores[pos] = dot(max(parts[i][0],vec4(0)), vec4(1));
+}

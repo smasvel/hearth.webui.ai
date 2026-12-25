@@ -1,0 +1,52 @@
+#version 450
+// Nonnegative FP32 scores have the same order as their unsigned bit patterns.
+// Four radix passes find the 2048th largest score without sorting the whole KV cache.
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer Scores { float scores[]; };
+layout(binding=1,std430) readonly buffer Position { float state[]; };
+layout(binding=2,std430) writeonly buffer Selected { uint selected[]; };
+shared uint bins[256], ties[256], prefix, remaining;
+void main() {
+    uint count = uint(state[0])+1;
+    if (count<=2048) return;
+    uint lane = gl_LocalInvocationID.x;
+    if (lane==0) { prefix=0; remaining=2048; }
+    uint mask = 0;
+    for (int shift=24; shift>=0; shift-=8) {
+        bins[lane] = 0;
+        barrier();
+        for (uint t=lane; t<count; t+=256) {
+            uint bits = floatBitsToUint(scores[t]);
+            if ((bits & mask)==prefix) atomicAdd(bins[(bits >> shift) & 255u],1);
+        }
+        barrier();
+        if (lane==0) {
+            for (int i=255; i>=0; --i) {
+                if (remaining<=bins[i]) { prefix |= uint(i)<<shift; break; }
+                remaining -= bins[i];
+            }
+        }
+        mask |= 255u << shift;
+        barrier();
+    }
+    // Make ties deterministic even when all index scores are zero.
+    uint above = 0, tied = 0;
+    for (uint t=lane; t<count; t+=256) {
+        uint bits = floatBitsToUint(scores[t]);
+        above += uint(bits>prefix);
+        tied += uint(bits==prefix);
+    }
+    bins[lane] = above;
+    ties[lane] = tied;
+    barrier();
+    uint a = 0, b = 0;
+    for (uint j=0; j<lane; ++j) {
+        a += bins[j];
+        b += ties[j];
+    }
+    for (uint t=lane; t<count; t+=256) {
+        uint bits = floatBitsToUint(scores[t]);
+        if (bits>prefix) selected[a++] = t;
+        if (bits==prefix && b<remaining) selected[2048-remaining+b++] = t;
+    }
+}

@@ -1,0 +1,28 @@
+#version 450
+// One workgroup ranks all 256 experts and normalizes the eight selected logits.
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer Router { float logits[]; };
+layout(binding=1,std430) writeonly buffer Output { float route[]; };
+shared float scores[256];
+shared float top[8];
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    float score = logits[i];
+    scores[i] = score;
+    barrier();
+    uint rank = 0;
+    for (uint j=0; j<256 && rank<8; ++j)
+        rank += uint(scores[j] > score || (scores[j] == score && j<i));
+    if (rank < 8) {
+        route[rank] = float(i);
+        top[rank] = score;
+    }
+    barrier();
+    if (i < 8) {
+        float denom = 0;
+        for (uint j=0; j<8; ++j) denom += exp(top[j]-top[0]);
+        route[8+i] = exp(top[i]-top[0]) / denom;
+    }
+    if (i == 0) route[16] = 1.0 / (1.0 + exp(-clamp(logits[256], -40.0, 40.0)));
+}

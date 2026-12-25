@@ -1,0 +1,54 @@
+#version 450
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Scores { float scores[]; };
+layout(binding=1,std430) readonly buffer Position { float state[]; };
+layout(binding=2,std430) readonly buffer Values { float vals[]; };
+layout(binding=3,std430) readonly buffer Selected { uint selected[]; };
+layout(binding=4,std430) readonly buffer Query { float query[]; };
+layout(binding=5,std430) writeonly buffer Result { float outputData[]; };
+layout(push_constant) uniform Args { uint mode; } pc;
+shared float parts[256];
+void main() {
+    uint h = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    uint count = uint(state[0])+1, n = min(count,2048u), base = h*2048;
+    if (pc.mode==0) {
+        float m = -1e30;
+        for (uint j=t; j<n; j+=256) m = max(m,scores[base+j]);
+        parts[t] = m;
+        barrier();
+        for (uint d=128; d>0; d/=2) {
+            if (t<d) parts[t] = max(parts[t],parts[t+d]);
+            barrier();
+        }
+        m = parts[0];
+        barrier();
+        float total = 0;
+        for (uint j=t; j<n; j+=256) {
+            float w = exp(scores[base+j]-m);
+            scores[base+j] = w;
+            total += w;
+        }
+        parts[t] = total;
+        barrier();
+        for (uint d=128; d>0; d/=2) {
+            if (t<d) parts[t] += parts[t+d];
+            barrier();
+        }
+        for (uint j=t; j<n; j+=256) scores[base+j] /= parts[0];
+    } else {
+        uint col = gl_WorkGroupID.x*16+(t%16);
+        float v = 0;
+        for (uint j=t/16; j<n; j+=16) {
+            uint pos = count>2048 ? selected[j] : j;
+            v = fma(scores[base+j], vals[pos*512+(h/8)*256+col], v);
+        }
+        parts[t] = v;
+        barrier();
+        if (t<16) {
+            float sum = 0;
+            for (uint i=t; i<256; i+=16) sum += parts[i];
+            uint k = h*256+col;
+            outputData[k] = sum/(1.0+exp(-clamp(query[4096+k],-40.0,40.0)));
+        }
+    }
+}

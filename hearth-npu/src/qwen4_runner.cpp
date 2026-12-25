@@ -5,6 +5,7 @@
 #include "hearth_npu.h"
 #ifdef HEARTH_NPU_HAS_VULKAN
 #include "vk_igpu.h"
+#include "vk_decode.h"
 #endif
 
 #include <fcntl.h>
@@ -1517,6 +1518,12 @@ public:
         }
     }
 
+    void release_pages() const {
+        // Drop this process's read-only mappings after the VRAM upload. The
+        // file remains mapped for embeddings and batched prompt processing.
+        if (base_) ::madvise(const_cast<uint8_t *>(base_), file_size_, MADV_DONTNEED);
+    }
+
     const TensorMeta &meta(const std::string &name) const {
         auto it = tensors_.find(name);
         if (it == tensors_.end()) throw std::runtime_error("Missing tensor in model.q4nx: " + name);
@@ -1867,6 +1874,10 @@ struct KvCache {
     }
 };
 
+#ifdef HEARTH_NPU_HAS_VULKAN
+#include "qwen4_gpu.h"
+#endif
+
 void split_k4096_halves(const uint8_t *src, std::vector<uint8_t> &k0, std::vector<uint8_t> &k1) {
     // src shape: [64, 16, 8704] -> k0=[64, 8, 8704], k1=[64, 8, 8704]
     constexpr size_t half_row = 8 * kQ8nxChunkBytes;
@@ -2010,8 +2021,11 @@ struct hearth_qwen4_ctx {
     hearth_npu_weight_bo *wbo_lm_head = nullptr;
 #ifdef HEARTH_NPU_HAS_VULKAN
     hearth_vk_ctx *vk = nullptr;
+    std::unique_ptr<Qwen4Gpu> gpu;
+    bool resident_experts = false;
     std::unordered_map<const uint8_t *, hearth_vk_weight_view *> vk_weights;
     std::array<hearth_vk_deltanet_state *, kNumLayers> vk_dn_states{};
+    std::array<bool, kNumLayers> vk_dn_dirty{};
     bool vk_dn_synced = false;
     std::mutex vk_weights_mu;
     PersistentNpuWorker igpu_worker;
@@ -2019,7 +2033,7 @@ struct hearth_qwen4_ctx {
     uint32_t step_igpu_dispatches = 0;
 
     hearth_vk_weight_view *get_vk_weight_view_bytes(const uint8_t *w_ptr, size_t bytes) {
-        if (!vk || !w_ptr || bytes == 0) return nullptr;
+        if (!vk || gpu || !w_ptr || bytes == 0) return nullptr;
         std::lock_guard<std::mutex> lk(vk_weights_mu);
         auto it = vk_weights.find(w_ptr);
         if (it != vk_weights.end()) return it->second;
@@ -2043,6 +2057,7 @@ struct hearth_qwen4_ctx {
 
     ~hearth_qwen4_ctx() {
 #ifdef HEARTH_NPU_HAS_VULKAN
+        gpu.reset();
         if (vk) {
             for (int l = 0; l < kNumLayers; ++l) {
                 if (vk_dn_states[l]) {
@@ -2067,10 +2082,28 @@ struct hearth_qwen4_ctx {
         }
     }
 
-    void reset_state() {
+    void sync_host() {
 #ifdef HEARTH_NPU_HAS_VULKAN
+        if (gpu) gpu->sync(true, token_history.size(), dn_states, kv_caches, ple_conv_hist);
+        for (int i=0; i<kNumLayers; ++i) {
+            if (!vk_dn_dirty[i]) continue;
+            hearth_vk_deltanet_sync_to_host(vk, vk_dn_states[i],
+                                           dn_states[i].conv_state.data(), dn_states[i].ssm_state.data());
+            vk_dn_dirty[i] = false;
+        }
+#endif
+    }
+
+    void host_replaced() {
+#ifdef HEARTH_NPU_HAS_VULKAN
+        if (gpu) gpu->invalidate();
+        vk_dn_dirty.fill(false);
         vk_dn_synced = false;
 #endif
+    }
+
+    void reset_state() {
+        host_replaced();
         for (int l = 0; l < kNumLayers; ++l) {
             if ((l % 4) == 3) kv_caches[l].reset();
             else dn_states[l].reset();
@@ -2945,6 +2978,15 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
                                     const char *kernels_root,
                                     char *err_buf,
                                     size_t err_buf_len) {
+    return hearth_qwen4_open_with_context(pool, model_dir, kernels_root, 65536, err_buf, err_buf_len);
+}
+
+hearth_qwen4_ctx *hearth_qwen4_open_with_context(hearth_npu_pool *pool,
+                                                 const char *model_dir,
+                                                 const char *kernels_root,
+                                                 [[maybe_unused]] uint32_t context_length,
+                                                 char *err_buf,
+                                                 size_t err_buf_len) {
     try {
         if (!pool || !model_dir || !kernels_root) {
             throw std::invalid_argument("pool, model_dir, and kernels_root are required");
@@ -2956,8 +2998,11 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
             char vk_err[256]{};
             ctx->vk = hearth_vk_create(HEARTH_VK_SHADER_PATH, vk_err, sizeof(vk_err));
             if (ctx->vk) {
-                std::fprintf(stderr, "[hearth-npu] Vulkan iGPU enabled: %s (3-way NPU+CPU+iGPU prefill)\n",
+                std::fprintf(stderr, "[hearth-npu] Vulkan %s GPU: %s\n",
+                             hearth_vk_is_discrete(ctx->vk) ? "discrete" : "integrated",
                              hearth_vk_device_name(ctx->vk));
+            } else {
+                std::fprintf(stderr, "[hearth-npu] Vulkan disabled: %s\n", vk_err);
             }
         }
 #endif
@@ -3078,11 +3123,38 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
             }
         }
 
+        bool gpu_decode = false;
+#ifdef HEARTH_NPU_HAS_VULKAN
+        const char *gpu_env = std::getenv("HEARTH_NPU_GPU_DECODE");
+        if (hearth_vk_is_discrete(ctx->vk) && (!gpu_env || gpu_env[0] != '0')) {
+            try {
+                auto graph = std::make_unique<Qwen4Gpu>(hearth_vk_decode_device(ctx->vk));
+                graph->build(ctx->layers, ctx->output_hc_norm, ctx->output_hc_down,
+                             ctx->output_hc_up, ctx->lm_head_ptr, context_length ? context_length : 65536);
+                std::fprintf(stderr, "[hearth-npu] Qwen4 GPU decode: %s, %.2f GiB local, %u tokens, one submission/token\n",
+                             hearth_vk_device_name(ctx->vk), graph->bytes()/double(1ull<<30), graph->capacity);
+                ctx->gpu = std::move(graph);
+                ctx->sf.release_pages();
+                gpu_decode = true;
+            } catch (const std::exception &ex) {
+                std::fprintf(stderr, "[hearth-npu] Qwen4 GPU decode unavailable, using hybrid: %s\n", ex.what());
+            }
+        } else if (hearth_vk_is_discrete(ctx->vk)) {
+            // Hybrid mode may keep all expert tables only on a large local heap.
+            // Smaller cards can still run the ordinary tiled hybrid path.
+            try {
+                DecodeCommands probe(hearth_vk_decode_device(ctx->vk));
+                ctx->resident_experts = probe.available_vram() >= Qwen4Gpu::min_vram;
+            } catch (const std::exception &ex) {
+                std::fprintf(stderr, "[hearth-npu] Skipping expert preload: %s\n", ex.what());
+            }
+        }
+#endif
         // Pre-stage zero-copy persistent NPU weight tile BOs ONCE at load time (~748 MB total):
         // eliminates 100% of per-token `memcpy` + `bo_in1.sync()` (3x -> 1x DDR5 traffic) and
         // enables back-to-back double-queued hardware execution on all 32 AIE2P cores!
         const char *env_wbo = std::getenv("HEARTH_NPU_PRE_STAGE_WBO");
-        const bool want_wbo = (!env_wbo || env_wbo[0] != '0');
+        const bool want_wbo = !gpu_decode && (!env_wbo || env_wbo[0] != '0');
         constexpr size_t kQ8TileBytes = 32 * 8 * kQ8nxChunkBytes;
         constexpr size_t kShareHalfBytes = 16 * 8 * kQ8nxChunkBytes;
         auto stage_contiguous_wbo = [&](const uint8_t *base_ptr, uint32_t n_tiles) -> hearth_npu_weight_bo * {
@@ -3112,8 +3184,10 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
         }
 
 #ifdef HEARTH_NPU_HAS_VULKAN
-        if (ctx->vk) {
+        if (ctx->vk && !gpu_decode) {
             ctx->get_vk_weight_view(ctx->lm_head_ptr, 7760, 8);
+            constexpr size_t kQ4ExpBytesLocal = 16u * 8u * kQ4kChunkBytes;
+            const size_t exp_table_bytes = static_cast<size_t>(kNumExperts) * kQ4ExpBytesLocal;
             for (int l = 0; l < kNumLayers; ++l) {
                 const auto &lw = ctx->layers[l];
                 if (lw.is_full_attn) {
@@ -3125,6 +3199,11 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
                     if (!lw.ssm_out_k1.empty()) ctx->get_vk_weight_view(lw.ssm_out_k1.data(), 64, 8);
                     char dn_err[128]{};
                     ctx->vk_dn_states[l] = hearth_vk_deltanet_create(ctx->vk, lw.ssm_conv1d.data(), dn_err, sizeof(dn_err));
+                }
+                if (ctx->resident_experts) {
+                    if (lw.gate_exps_ptr) ctx->get_vk_weight_view_bytes(lw.gate_exps_ptr, exp_table_bytes);
+                    if (lw.up_exps_ptr) ctx->get_vk_weight_view_bytes(lw.up_exps_ptr, exp_table_bytes);
+                    if (lw.down_exps_ptr) ctx->get_vk_weight_view_bytes(lw.down_exps_ptr, exp_table_bytes);
                 }
             }
         }
@@ -3140,6 +3219,15 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
 
 void hearth_qwen4_reset(hearth_qwen4_ctx *ctx) {
     if (ctx) ctx->reset_state();
+}
+
+int hearth_qwen4_gpu_decode(const hearth_qwen4_ctx *ctx) {
+#ifdef HEARTH_NPU_HAS_VULKAN
+    return ctx && ctx->gpu && ctx->token_history.size() < ctx->gpu->capacity;
+#else
+    (void)ctx;
+    return 0;
+#endif
 }
 
 int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
@@ -3158,6 +3246,16 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
         using clock = std::chrono::steady_clock;
         const auto t_wall0 = clock::now();
 
+#ifdef HEARTH_NPU_HAS_VULKAN
+        if (ctx->gpu) {
+            if (hearth_qwen4_gpu_decode(ctx)) {
+                ctx->gpu->sync(false, ctx->token_history.size(), ctx->dn_states, ctx->kv_caches, ctx->ple_conv_hist);
+            } else {
+                // Retain the existing sparse host path beyond the device KV capacity.
+                ctx->sync_host();
+            }
+        }
+#endif
         const int32_t tid = static_cast<int32_t>(
             ((static_cast<int64_t>(token_id) % ctx->vocab_rows) + ctx->vocab_rows) % ctx->vocab_rows);
         ctx->token_history.push_back(tid);
@@ -3173,6 +3271,20 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
             res_hc[3 * kHidden + i] = v;
         }
 
+#ifdef HEARTH_NPU_HAS_VULKAN
+        if (ctx->gpu && ctx->token_history.size() <= ctx->gpu->capacity) {
+            const double gpu_ms = ctx->gpu->step(res_hc, ctx->ple, ctx->token_history, pos,
+                                                 compute_logits ? out_logits_248320 : nullptr);
+            if (out_stats) {
+                *out_stats = {};
+                out_stats->wall_ms = std::chrono::duration<double, std::milli>(clock::now()-t_wall0).count();
+                out_stats->igpu_ms = gpu_ms;
+                out_stats->igpu_dispatches = ctx->gpu->dispatches(compute_logits);
+                out_stats->cpu_ops_ms = out_stats->wall_ms - gpu_ms;
+            }
+            return 0;
+        }
+#endif
         double npu_k_us = 0.0;
         double npu_t_us = 0.0;
         uint32_t dispatches = 0;
@@ -3267,6 +3379,7 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                                                 vk_qkv, vk_gate, vk_o0, vk_o1,
                                                 cur, dn_params, y_attn, &gm,
                                                 vk_err, sizeof(vk_err)) == 0) {
+                        ctx->vk_dn_dirty[l] = true;
                         ctx->step_igpu_ms += gm;
                         ctx->step_igpu_dispatches += 1;
                     } else {
@@ -3351,9 +3464,26 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
             } else {
                 // --- Full GQA Attention + Partial RoPE (64) + Sparse Indexer ---
                 alignas(64) float q_full_f32[8192];
-                if (int rc = ctx->q8nx_hetero_m1(
-                        cur, cur_q16, lw.q_proj_ptr, 256, q_full_f32,
-                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, lw.wbo_q_proj)) return rc;
+                bool q_proj_done_vk = false;
+#ifdef HEARTH_NPU_HAS_VULKAN
+                if (ctx->vk && hearth_vk_is_discrete(ctx->vk)) {
+                    if (const hearth_vk_weight_view *vk_q = ctx->get_vk_weight_view(lw.q_proj_ptr, 256, 8)) {
+                        double gm = 0.0;
+                        char vk_err[128]{};
+                        if (hearth_vk_q8nx_gemm(ctx->vk, vk_q, 0, 256, 8, 1, cur, kHidden,
+                                                q_full_f32, 8192, 0, &gm, vk_err, sizeof(vk_err)) == 0) {
+                            ctx->step_igpu_ms += gm;
+                            ctx->step_igpu_dispatches += 1;
+                            q_proj_done_vk = true;
+                        }
+                    }
+                }
+#endif
+                if (!q_proj_done_vk) {
+                    if (int rc = ctx->q8nx_hetero_m1(
+                            cur, cur_q16, lw.q_proj_ptr, 256, q_full_f32,
+                            npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, lw.wbo_q_proj)) return rc;
+                }
 
                 std::array<float, 512> k_arr{}, v_arr{};
                 q8nx_matvec_cpu(lw.k_proj_ptr, 16, 8, cur, k_arr.data());
@@ -3479,20 +3609,38 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                 down_ptrs[e] = lw.down_exps_ptr + idx * kQ4DownBytes;
             }
 #ifdef HEARTH_NPU_HAS_VULKAN
-            static const bool kIgpuMoe = []() {
+            static const bool kIgpuMoeOptIn = []() {
                 const char *e = std::getenv("HEARTH_NPU_IGPU_MOE");
                 return e && e[0] == '1';
             }();
-            if (ctx->vk && kIgpuMoe) {
+            const bool use_vk_moe = ctx->vk && !ctx->gpu && (ctx->resident_experts || kIgpuMoeOptIn);
+            if (use_vk_moe) {
+                const size_t exp_table_bytes = static_cast<size_t>(kNumExperts) * kQ4ExpBytes;
+                auto resident = [&](const uint8_t *w) {
+                    return ctx->resident_experts ? ctx->get_vk_weight_view_bytes(w, exp_table_bytes) : nullptr;
+                };
+                const auto *gv = resident(lw.gate_exps_ptr);
+                const auto *uv = resident(lw.up_exps_ptr);
+                const auto *dv = resident(lw.down_exps_ptr);
+                uint32_t exp_ids_u32[8];
+                for (int e = 0; e < kTopKExperts; ++e) exp_ids_u32[e] = static_cast<uint32_t>(order[e]);
                 int vk_moe_rc = 0;
                 double vk_moe_ms = 0.0;
                 char vk_moe_err[128]{};
                 ctx->igpu_worker.start([&]() {
-                    vk_moe_rc = hearth_vk_q4k_moe_8exp_ptrs(
-                        ctx->vk, gate_ptrs, up_ptrs, down_ptrs,
-                        top_w, cur, y_ffn,
-                        16u, 8u, 64u, 2u, static_cast<uint32_t>(kQ4ExpBytes),
-                        &vk_moe_ms, vk_moe_err, sizeof(vk_moe_err));
+                    if (gv && uv && dv) {
+                        vk_moe_rc = hearth_vk_q4k_moe_8exp(
+                            ctx->vk, gv, uv, dv, exp_ids_u32,
+                            top_w, cur, y_ffn,
+                            16u, 8u, 64u, 2u, static_cast<uint32_t>(kQ4ExpBytes),
+                            &vk_moe_ms, vk_moe_err, sizeof(vk_moe_err));
+                    } else {
+                        vk_moe_rc = hearth_vk_q4k_moe_8exp_ptrs(
+                            ctx->vk, gate_ptrs, up_ptrs, down_ptrs,
+                            top_w, cur, y_ffn,
+                            16u, 8u, 64u, 2u, static_cast<uint32_t>(kQ4ExpBytes),
+                            &vk_moe_ms, vk_moe_err, sizeof(vk_moe_err));
+                    }
                 });
 
                 alignas(64) float sg_f32[kMoeInter], su_f32[kMoeInter], sh_f32[kMoeInter];
@@ -3537,10 +3685,27 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
                             ctx->output_hc_up, ctx->output_hc_down, head_cur, nullptr);
             pack_x_q8nx_m7_i16(head_cur, head_q16);
 
-            // lm_head is [7760, 8, 8704] (540 MB): NPU steals zero-copy pre-staged tiles from front WHILE 11 Zen 5 VNNI cores steal from back!
-            if (int rc = ctx->q8nx_hetero_m1(
-                    head_cur, head_q16, ctx->lm_head_ptr, 7760, out_logits_248320,
-                    npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, ctx->wbo_lm_head)) return rc;
+            // lm_head is [7760, 8, 8704] (540 MB): run on R9700 VRAM when discrete GPU is present!
+            bool lm_done_vk = false;
+#ifdef HEARTH_NPU_HAS_VULKAN
+            if (ctx->vk && hearth_vk_is_discrete(ctx->vk)) {
+                if (const hearth_vk_weight_view *vk_lm = ctx->get_vk_weight_view(ctx->lm_head_ptr, 7760, 8)) {
+                    double gm = 0.0;
+                    char vk_err[128]{};
+                    if (hearth_vk_q8nx_gemm(ctx->vk, vk_lm, 0, 7760, 8, 1, head_cur, kHidden,
+                                            out_logits_248320, 248320u, 0, &gm, vk_err, sizeof(vk_err)) == 0) {
+                        ctx->step_igpu_ms += gm;
+                        ctx->step_igpu_dispatches += 1;
+                        lm_done_vk = true;
+                    }
+                }
+            }
+#endif
+            if (!lm_done_vk) {
+                if (int rc = ctx->q8nx_hetero_m1(
+                        head_cur, head_q16, ctx->lm_head_ptr, 7760, out_logits_248320,
+                        npu_k_us, npu_t_us, dispatches, err_buf, err_buf_len, ctx->wbo_lm_head)) return rc;
+            }
             lm_head_ms = std::chrono::duration<double, std::milli>(clock::now() - t_lm0).count();
         }
 
@@ -3572,6 +3737,7 @@ int hearth_qwen4_forward_token(hearth_qwen4_ctx *ctx,
 
 int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot) {
     if (!ctx || slot < 0 || slot >= kMaxPrefixSlots) return -1;
+    ctx->sync_host();
     auto &snap = ctx->prefix_slots[slot];
     for (int l = 0; l < kNumLayers; ++l) {
         if ((l % 4) == 3) {
@@ -3599,11 +3765,13 @@ int hearth_qwen4_restore_prefix(hearth_qwen4_ctx *ctx, int slot) {
     }
     ctx->ple_conv_hist = snap.ple_conv_hist;
     ctx->token_history = snap.token_history;
+    ctx->host_replaced();
     return static_cast<int>(ctx->token_history.size());
 }
 
 int hearth_qwen4_save_spec(hearth_qwen4_ctx *ctx) {
     if (!ctx) return -1;
+    ctx->sync_host();
     auto &snap = ctx->spec_snap;
     for (int l = 0; l < kNumLayers; ++l) {
         if ((l % 4) == 3) snap.kv_caches[l] = ctx->kv_caches[l];
@@ -3624,6 +3792,7 @@ int hearth_qwen4_restore_spec(hearth_qwen4_ctx *ctx) {
     }
     ctx->ple_conv_hist = snap.ple_conv_hist;
     ctx->token_history = snap.token_history;
+    ctx->host_replaced();
     return static_cast<int>(ctx->token_history.size());
 }
 
@@ -3631,6 +3800,7 @@ int hearth_qwen4_save_prefix_file(hearth_qwen4_ctx *ctx, const char *path) {
     if (!ctx || !path || !*path) return -1;
     const std::string tmp_path = std::string(path) + ".tmp";
     try {
+        ctx->sync_host();
         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
         if (!out) return -1;
         const char magic[8] = {'H', 'N', 'P', 'U', 'P', 'F', 'X', '2'};
@@ -3752,6 +3922,7 @@ int hearth_qwen4_load_prefix_file(hearth_qwen4_ctx *ctx, const char *path) {
             if (!in.good()) return -1;
         }
         ctx->token_history = std::move(tok_hist);
+        ctx->host_replaced();
         ctx->ple_conv_hist = std::move(ple_hist);
         for (int l = 0; l < kNumLayers; ++l) {
             if ((l % 4) == 3) ctx->kv_caches[l] = std::move(new_kv[l]);
@@ -3792,7 +3963,14 @@ static int qwen4_prefill_core(hearth_qwen4_ctx *ctx,
         const uint32_t evicts_before = hearth_npu_pool_evict_count(ctx->pool);
 
         constexpr int kMaxPrefillBatch = 256;
+        double serial_gpu_ms = 0.0;
         int32_t offset = 0;
+        // Retain batched prefill (and its numeric behavior) for prompts, with
+        // the routed experts evaluated from the device tables when available.
+        if (num_tokens >= 4) {
+            ctx->sync_host();
+            ctx->host_replaced();
+        }
         while (offset + 4 <= num_tokens) {
             if (ctx->cancel_flag.load(std::memory_order_relaxed)) {
                 return 2;
@@ -4160,8 +4338,20 @@ static int qwen4_prefill_core(hearth_qwen4_ctx *ctx,
                     for (int e = 0; e < kTopKExperts; ++e) tw_m[e] /= sum_l;
                 }
 
-                q4k_moe_batch_grouped_cpu(lw.gate_exps_ptr, lw.up_exps_ptr, lw.down_exps_ptr,
-                                          cur.data(), cur_m, top_ids.data(), top_ws.data(), y_ffn.data());
+#ifdef HEARTH_NPU_HAS_VULKAN
+                if (ctx->gpu) {
+                    const auto start = clock::now();
+                    ctx->gpu->prompt_experts(l, cur_m, cur.data(), top_ids.data(), top_ws.data(), y_ffn.data());
+                    const double elapsed = std::chrono::duration<double, std::milli>(clock::now()-start).count();
+                    serial_gpu_ms += elapsed;
+                    ctx->step_igpu_ms += elapsed;
+                    ctx->step_igpu_dispatches += 5;
+                } else
+#endif
+                {
+                    q4k_moe_batch_grouped_cpu(lw.gate_exps_ptr, lw.up_exps_ptr, lw.down_exps_ptr,
+                                              cur.data(), cur_m, top_ids.data(), top_ws.data(), y_ffn.data());
+                }
 
                 // Batched Shared Expert (loads Q8NX weights ONCE for all cur_m tokens via VNNI!)
                 std::vector<float> sg_all(static_cast<size_t>(cur_m) * kMoeInter);
@@ -4222,7 +4412,7 @@ static int qwen4_prefill_core(hearth_qwen4_ctx *ctx,
             offset += cur_m;
         }
 
-        // Process any remaining 1..3 prompt tokens cleanly via heterogeneous single-token forward
+        // Process the last 1..3 positions through the single-token runner.
         for (; offset < num_tokens; ++offset) {
             if (ctx->cancel_flag.load(std::memory_order_relaxed)) {
                 return 2;
@@ -4234,6 +4424,7 @@ static int qwen4_prefill_core(hearth_qwen4_ctx *ctx,
                 dst = out_logits_248320;
             }
             hearth_qwen4_step_stats st{};
+            const bool graph_step = hearth_qwen4_gpu_decode(ctx);
             int rc = hearth_qwen4_forward_token(
                 ctx, token_ids[offset], start_pos + offset, dst ? 1 : 0,
                 dst, &st, err_buf, err_buf_len);
@@ -4242,6 +4433,11 @@ static int qwen4_prefill_core(hearth_qwen4_ctx *ctx,
             npu_t_us += st.npu_total_ms * 1000.0;
             dispatches += st.npu_dispatches;
             lm_head_ms += st.lm_head_ms;
+            if (graph_step) serial_gpu_ms += st.igpu_ms;
+#ifdef HEARTH_NPU_HAS_VULKAN
+            ctx->step_igpu_ms += st.igpu_ms;
+            ctx->step_igpu_dispatches += st.igpu_dispatches;
+#endif
         }
 
         const double wall_ms = std::chrono::duration<double, std::milli>(clock::now() - t_wall0).count();
@@ -4249,7 +4445,7 @@ static int qwen4_prefill_core(hearth_qwen4_ctx *ctx,
             out_stats->wall_ms = wall_ms;
             out_stats->npu_kernel_ms = npu_k_us / 1000.0;
             out_stats->npu_total_ms = npu_t_us / 1000.0;
-            out_stats->cpu_ops_ms = std::max(0.0, wall_ms - (npu_t_us / 1000.0));
+            out_stats->cpu_ops_ms = std::max(0.0, wall_ms - (npu_t_us / 1000.0) - serial_gpu_ms);
             out_stats->lm_head_ms = lm_head_ms;
 #ifdef HEARTH_NPU_HAS_VULKAN
             out_stats->igpu_ms = ctx->step_igpu_ms;
@@ -4278,9 +4474,6 @@ int hearth_qwen4_prefill_tokens(hearth_qwen4_ctx *ctx,
                                 hearth_qwen4_step_stats *out_stats,
                                 char *err_buf,
                                 size_t err_buf_len) {
-#ifdef HEARTH_NPU_HAS_VULKAN
-    if (ctx) ctx->vk_dn_synced = false;
-#endif
     return qwen4_prefill_core(ctx, token_ids, num_tokens, start_pos,
                               out_logits_248320, nullptr, out_stats, err_buf, err_buf_len);
 }

@@ -229,7 +229,14 @@ hearth_qwen4_ctx *hearth_qwen4_open(hearth_npu_pool *pool,
                                     char *err_buf,
                                     size_t err_buf_len);
 
+hearth_qwen4_ctx *hearth_qwen4_open_with_context(hearth_npu_pool *pool,
+                                                 const char *model_dir,
+                                                 const char *kernels_root,
+                                                 uint32_t context_length,
+                                                 char *err_buf,
+                                                 size_t err_buf_len);
 void hearth_qwen4_reset(hearth_qwen4_ctx *ctx);
+int hearth_qwen4_gpu_decode(const hearth_qwen4_ctx *ctx);
 
 // Multi-turn KV + DeltaNet + PLE prefix cache (8 RAM slots + persistent binary disk checkpoints).
 int hearth_qwen4_save_prefix(hearth_qwen4_ctx *ctx, int slot);

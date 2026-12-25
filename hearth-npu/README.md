@@ -32,6 +32,33 @@ cmake -S . -B build/cpp -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cpp -j"$(nproc)"
 ```
 
+## Discrete GPU decoding for Qwen4
+
+Install the Vulkan development headers, driver and `glslc` before configuring
+CMake. The native Qwen4-35B-A3B Q4NX runner prefers a discrete Vulkan GPU with
+at least 24 GiB of available host-visible local memory. It records all 40 layers
+and the vocabulary head at model load and submits them together for each decoded
+token. The model keeps its original Q8NX and Q4_K precision. Batched prompts
+reuse the GPU expert tables alongside CPU and NPU kernels.
+
+The device cache is sized at model load for the requested context, subject to
+available VRAM, the Vulkan buffer range and a 262,144-token cap. Longer contexts
+continue on the host. GPU decode skips host speculative verification. The existing
+hybrid runner remains available with `HEARTH_NPU_GPU_DECODE=0`. The service
+journal reports the GPU name and allocation or the reason for fallback.
+
+To check a running instance, use `python3 deploy/benchmark-qwen4.py`. Add
+`--restart` on an idle user service after rebuilding to measure the current
+model, restart and reload it at the same context length, then benchmark the new
+build. Check for `cpp_vulkan_gpu` and the median generation rate. To run the
+attention regression test independently with a Vulkan driver, including Mesa
+lavapipe, build and run the optional target.
+
+```bash
+cmake --build build/cpp --target qwen4_attention_test
+build/cpp/qwen4_attention_test
+```
+
 ## Verified Hardware Results (`RyzenAI-npu4`, `/dev/accel/accel0`)
 
 | Kernel / Workload | Real Qwen4-35B-A3B Shape | AIE2P Cores | Measured Performance | Accuracy / Verification |

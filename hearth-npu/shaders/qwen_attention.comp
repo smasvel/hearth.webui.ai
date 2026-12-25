@@ -1,0 +1,43 @@
+#version 450
+// Packed projections: Q + gate [8192], K and V [512 each], index K [128], index Q [512].
+// Each workgroup normalizes one head and rotates the first 64 Q/K coordinates.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Projections { float p[]; };
+layout(binding=1,std430) readonly buffer Norms { float norm[]; };
+layout(binding=2,std430) readonly buffer Position { float state[]; };
+layout(binding=3,std430) writeonly buffer Keys { float keys[]; };
+layout(binding=4,std430) writeonly buffer Values { float vals[]; };
+layout(binding=5,std430) writeonly buffer Index { float idx[]; };
+shared float sums[256], v[256];
+
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    uint pos = uint(state[0]);
+    uint n = h<18 ? 256 : 128;
+    uint start = h<16 ? h*256 : (h<18 ? 8192+(h-16)*256 : 9216+(h-18)*128);
+    uint w = h<16 ? 0 : (h<18 ? 256 : (h==18 ? 512 : 640));
+    float raw = t<n ? p[start+t] : 0;
+    sums[t] = raw*raw;
+    barrier();
+    for (uint d=128; d>0; d/=2) {
+        if (t<d) sums[t] += sums[t+d];
+        barrier();
+    }
+    if (t<n) v[t] = raw * inversesqrt(sums[0]/float(n)+1e-6) * norm[w+t];
+    barrier();
+    if (t>=n) return;
+    float y = v[t];
+    if (h!=18 && t<64) {
+        uint j = t%32;
+        y = v[t]*state[1+j] + (t<32 ? -v[t+32] : v[t-32])*state[33+j];
+    }
+    if (h==16 || h==17) {
+        uint i = (h-16)*256+t;
+        keys[pos*512+i] = y;
+        vals[pos*512+i] = p[8704+i];
+    } else if (h==18) {
+        idx[pos*128+t] = y;
+    } else {
+        p[start+t] = y;
+    }
+}

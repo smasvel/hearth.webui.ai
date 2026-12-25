@@ -1,0 +1,49 @@
+#version 450
+// Layer 1 PLE uses only the 16 selected sidecar rows as input.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Residual { float res[]; };
+layout(binding=1,std430) readonly buffer Key { float key[]; };
+layout(binding=2,std430) readonly buffer Value { float val[]; };
+layout(binding=3,std430) readonly buffer KeyNorm { float kn[]; };
+layout(binding=4,std430) readonly buffer QueryNorm { float qn[]; };
+layout(binding=5,std430) readonly buffer ConvNorm { float cn[]; };
+layout(binding=6,std430) readonly buffer ConvWeight { float taps[]; };
+layout(binding=7,std430) buffer History { float hist[]; };
+
+shared vec4 sums[256];
+vec4 reduceSum(vec4 v) {
+    uint t = gl_LocalInvocationID.x;
+    barrier();
+    sums[t] = v;
+    barrier();
+    for (uint d=128; d>0; d/=2) {
+        if (t<d) sums[t] += sums[t+d];
+        barrier();
+    }
+    return sums[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x, base = gl_WorkGroupID.x*2048;
+    vec4 ss = vec4(0);
+    for (uint i=t; i<2048; i+=256) {
+        uint j = base+i;
+        float k = key[j], q = res[j];
+        ss += vec4(k*k,q*q,k*kn[j]*q*qn[j],val[i]*val[i]);
+    }
+    ss = reduceSum(ss);
+    vec2 inv = inversesqrt(ss.xy/2048.0 + 1e-6);
+    float sv = ss.z * inv.x * inv.y * inversesqrt(2048.0);
+    float gate = 1.0/(1.0+exp((sv<0 ? 1.0 : -1.0)*sqrt(max(abs(sv),1e-6))));
+    float scale = inversesqrt(ss.w*gate*gate/2048.0 + 1e-6);
+    for (uint i=t; i<2048; i+=256) {
+        uint j = base+i;
+        float gated = val[i]*gate;
+        for (uint k=0; k<9; ++k) hist[k*8192+j] = hist[(k+1)*8192+j];
+        hist[9*8192+j] = gated*scale*cn[j];
+        float acc = 0;
+        for (uint k=0; k<4; ++k) acc += hist[k*3*8192+j]*taps[k*8192+j];
+        acc = clamp(acc,-40.0,40.0);
+        res[j] += gated + acc/(1.0+exp(-acc));
+    }
+}

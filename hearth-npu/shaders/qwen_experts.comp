@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+// Q4_K: each byte contains two rows. The two 128-expert banks keep every
+// descriptor below the Vulkan minimum maxStorageBufferRange of 128 MiB.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,std430) readonly buffer FirstBank  { uint8_t a[]; };
+layout(binding=1,std430) readonly buffer SecondBank { uint8_t b[]; };
+layout(binding=2,std430) readonly buffer Input { float x[]; };
+layout(binding=3,std430) readonly buffer Routes { float route[]; };
+layout(binding=4,std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Args { uint kc, batch; } pc;
+shared vec2 partial[16][16];
+
+uint getByte(bool high, uint idx) {
+    return high ? uint(b[idx]) : uint(a[idx]);
+}
+
+vec2 bfPair(bool high, uint idx) {
+    uvec2 v = uvec2(getByte(high,idx),getByte(high,idx+2)) |
+             (uvec2(getByte(high,idx+1),getByte(high,idx+3)) << 8);
+    return uintBitsToFloat(v << 16);
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x, e = gl_WorkGroupID.y, token = e/8;
+    if (pc.batch != 0 && token >= uint(route[0])) return;
+    uint t = gl_LocalInvocationID.x, stripe = gl_LocalInvocationID.y;
+    uint id = uint(route[pc.batch == 0 ? e : 1+16*token+e%8]);
+    bool high = id >= 128;
+    uint rb = (id % 128)*606208 + r*pc.kc*4736;
+    uint inputBase = pc.kc == 2 ? e*512 : token*2048;
+    vec2 sum = vec2(0);
+    for (uint kg=stripe; kg<pc.kc*8; kg+=16) {
+        uint blk = rb + (kg/8)*4736;
+        uint sc = blk + (kg%8)*32 + t*2;
+        vec2 scale = bfPair(high,blk+4608+t*4)*vec2(getByte(high,sc),getByte(high,sc+1));
+        vec2 bias = bfPair(high,blk+4672+t*4)*vec2(getByte(high,sc+256),getByte(high,sc+257));
+        uint quants = blk + 512 + (kg%8)*512 + t;
+        vec2 qsum = vec2(0);
+        float sx = 0;
+        for (uint c=0; c<32; ++c) {
+            uint p = getByte(high,quants+c*16);
+            float v = x[inputBase+kg*32+c];
+            sx += v;
+            qsum = fma(vec2(p & 15u,p >> 4),vec2(v),qsum);
+        }
+        sum = fma(qsum,scale,fma(bias,vec2(sx),sum));
+    }
+    partial[stripe][t] = sum;
+    barrier();
+    if (stripe == 0) {
+        vec2 total = partial[0][t];
+        for (uint i=1; i<16; ++i) total += partial[i][t];
+        uint outIdx = (e*gl_NumWorkGroups.x+r)*32+t*2;
+        y[outIdx] = total.x;
+        y[outIdx+1] = total.y;
+    }
+}

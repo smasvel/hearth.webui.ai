@@ -10,7 +10,7 @@ extern "C" {
 typedef struct hearth_vk_ctx hearth_vk_ctx;
 typedef struct hearth_vk_weight_view hearth_vk_weight_view;
 
-// Create a Vulkan compute context on the AMD iGPU (or best non-CPU Vulkan device).
+// Prefer a discrete GPU, then an integrated GPU. Ignore software Vulkan devices.
 // Returns NULL if Vulkan is unavailable or HEARTH_NPU_IGPU=0.
 hearth_vk_ctx *hearth_vk_create(const char *shader_spv_path,
                                 char *err_buf,
@@ -19,6 +19,7 @@ hearth_vk_ctx *hearth_vk_create(const char *shader_spv_path,
 void hearth_vk_destroy(hearth_vk_ctx *ctx);
 
 const char *hearth_vk_device_name(const hearth_vk_ctx *ctx);
+int hearth_vk_is_discrete(const hearth_vk_ctx *ctx);
 
 // Zero-copy import of a host memory region (e.g. mmap-ed Q8NX weight tensor)
 // via VK_EXT_external_memory_host. Automatically page-aligns the base pointer
@@ -99,6 +100,10 @@ void hearth_vk_deltanet_sync_from_host(hearth_vk_ctx *ctx,
                                        hearth_vk_deltanet_state *st,
                                        const float *conv_state_32768,
                                        const float *ssm_state_host_32x128x128);
+void hearth_vk_deltanet_sync_to_host(hearth_vk_ctx *ctx,
+                                     hearth_vk_deltanet_state *st,
+                                     float *conv_state_32768,
+                                     float *ssm_state_host_32x128x128);
 
 // Single-command-buffer GPU DeltaNet layer step:
 // Runs qkv_proj + gate_proj -> conv1d+silu -> Q/K L2 norm -> 32-head recurrence+RMSNorm+gate -> ssm_out (k0+k1)
