@@ -1,0 +1,225 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Inkling-2 MoE router + fast wave32 NVFP4 (type 40) / Q5_K (type 13) / Q8_0 (type 8) expert GEMV + SiTU.
+layout(local_size_x = 32) in;
+
+layout(binding = 0, std430) buffer B0 { uint u0[]; };
+layout(binding = 1, std430) buffer B1 { float f1[]; };
+layout(binding = 2, std430) buffer B2 { float f2[]; };
+layout(binding = 3, std430) buffer B3 { float f3[]; };
+layout(binding = 4, std430) buffer B4 { float f4[]; };
+
+layout(push_constant) uniform Args {
+    uint mode;      // 0=route, 1=gate_up+SiTU, 2=down+accum
+    uint out_dim;   // mode 0: n_exp (128); mode 1: n_ff (1152); mode 2: n_embd (2304)
+    uint in_dim;    // mode 0: n_used (8);  mode 1: n_embd (2304); mode 2: n_ff (1152)
+    uint ggml_type; // 40=NVFP4, 13=Q5_K, 8=Q8_0
+    uint has_scale; // 1 if f3 has per-expert scale
+    float f0;       // mode 0: exp_scale (8.0); mode 1: situ_beta (4.0)
+    float f1;       // mode 1: situ_linear_beta (25.0)
+    uint row_bytes; // bytes per row in u0
+} pc;
+
+shared float sh[64];
+shared float sh_probs[128];
+shared float sh_sel[128];
+
+const float FP4_LUT[16] = float[16](
+    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+    0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0
+);
+
+uint read_u8(uint byte_off) {
+    uint w = u0[byte_off >> 2];
+    return (w >> ((byte_off & 3u) << 3)) & 0xFFu;
+}
+
+uint read_u16(uint byte_off) {
+    return read_u8(byte_off) | (read_u8(byte_off + 1u) << 8);
+}
+
+float fp16_to_f32(uint h) {
+    return unpackHalf2x16(h).x;
+}
+
+float ue4m3_to_f32(uint x) {
+    if (x == 0u || x == 0x7Fu) return 0.0;
+    uint exp_bits = (x >> 3) & 0xFu;
+    uint man = x & 0x7u;
+    if (exp_bits == 0u) {
+        return ldexp(float(man), -10);
+    }
+    return ldexp(1.0 + float(man) * 0.125, int(exp_bits) - 8);
+}
+
+// Fast NVFP4 dot product: 36 bytes = 9 uint32s per 64-element block, 4-byte aligned.
+// Parallelized at 16-element sub-group granularity (nb * 4 sub-groups across 64 threads).
+float dot_row_nvfp4(uint row_base, uint in_dim, uint x_off) {
+    uint t = gl_LocalInvocationID.x;
+    uint row_w = row_base >> 2;
+    uint n_sub = in_dim >> 4; // 16 elements per sub-group
+    float acc = 0.0;
+    for (uint sg = t; sg < n_sub; sg += 32u) {
+        uint b = sg >> 2;
+        uint g = sg & 3u;
+        uint bw = row_w + b * 9u;
+        uint sc_word = u0[bw];
+        float d = ue4m3_to_f32((sc_word >> (g << 3)) & 0xFFu);
+        uint q0 = u0[bw + 1u + g * 2u];
+        uint q1 = u0[bw + 2u + g * 2u];
+        uint xg = x_off + (sg << 4);
+        float s = 0.0;
+        // q0 holds bytes 0..3 -> elems 0..3 (low nibbles) and 8..11 (high nibbles)
+        s += FP4_LUT[q0 & 0xFu] * f1[xg + 0u] + FP4_LUT[(q0 >> 4) & 0xFu] * f1[xg + 8u];
+        s += FP4_LUT[(q0 >> 8) & 0xFu] * f1[xg + 1u] + FP4_LUT[(q0 >> 12) & 0xFu] * f1[xg + 9u];
+        s += FP4_LUT[(q0 >> 16) & 0xFu] * f1[xg + 2u] + FP4_LUT[(q0 >> 20) & 0xFu] * f1[xg + 10u];
+        s += FP4_LUT[(q0 >> 24) & 0xFu] * f1[xg + 3u] + FP4_LUT[(q0 >> 28) & 0xFu] * f1[xg + 11u];
+        // q1 holds bytes 4..7 -> elems 4..7 (low nibbles) and 12..15 (high nibbles)
+        s += FP4_LUT[q1 & 0xFu] * f1[xg + 4u] + FP4_LUT[(q1 >> 4) & 0xFu] * f1[xg + 12u];
+        s += FP4_LUT[(q1 >> 8) & 0xFu] * f1[xg + 5u] + FP4_LUT[(q1 >> 12) & 0xFu] * f1[xg + 13u];
+        s += FP4_LUT[(q1 >> 16) & 0xFu] * f1[xg + 6u] + FP4_LUT[(q1 >> 20) & 0xFu] * f1[xg + 14u];
+        s += FP4_LUT[(q1 >> 24) & 0xFu] * f1[xg + 7u] + FP4_LUT[(q1 >> 28) & 0xFu] * f1[xg + 15u];
+        acc += s * d;
+    }
+    return acc;
+}
+
+float dot_row_q8_0(uint row_base, uint in_dim, uint x_off) {
+    uint t = gl_LocalInvocationID.x;
+    uint nb = in_dim / 32u;
+    float acc = 0.0;
+    for (uint b = t; b < nb; b += 32u) {
+        uint bo = row_base + b * 34u;
+        float d = fp16_to_f32(read_u16(bo));
+        uint xb = x_off + b * 32u;
+        float s = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            int q = int(read_u8(bo + 2u + j));
+            if (q >= 128) q -= 256;
+            s += float(q) * f1[xb + j];
+        }
+        acc += s * d;
+    }
+    return acc;
+}
+
+float dot_row_q5_k(uint row_base, uint in_dim, uint x_off) {
+    uint t = gl_LocalInvocationID.x;
+    uint nb = in_dim / 256u;
+    float acc = 0.0;
+    for (uint b = t; b < nb; b += 32u) {
+        uint bo = row_base + b * 176u;
+        float d = fp16_to_f32(read_u16(bo));
+        float dmin = fp16_to_f32(read_u16(bo + 2u));
+        uint sc_off = bo + 4u;
+        uint qh_off = bo + 16u;
+        uint qs_off = bo + 48u;
+        uint xb = x_off + b * 256u;
+        uint u1 = 1u, u2 = 2u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint is0 = j * 2u;
+            uint is1 = j * 2u + 1u;
+            uint sc0 = (is0 < 4u) ? (read_u8(sc_off + is0) & 63u)
+                                  : ((read_u8(sc_off + is0 + 4u) & 0xFu) | ((read_u8(sc_off + is0 - 4u) >> 6) << 4));
+            uint mn0 = (is0 < 4u) ? (read_u8(sc_off + is0 + 4u) & 63u)
+                                  : ((read_u8(sc_off + is0 + 4u) >> 4) | ((read_u8(sc_off + is0) >> 6) << 4));
+            uint sc1 = (is1 < 4u) ? (read_u8(sc_off + is1) & 63u)
+                                  : ((read_u8(sc_off + is1 + 4u) & 0xFu) | ((read_u8(sc_off + is1 - 4u) >> 6) << 4));
+            uint mn1 = (is1 < 4u) ? (read_u8(sc_off + is1 + 4u) & 63u)
+                                  : ((read_u8(sc_off + is1 + 4u) >> 4) | ((read_u8(sc_off + is1) >> 6) << 4));
+            float s0 = d * float(sc0), m0 = dmin * float(mn0);
+            float s1 = d * float(sc1), m1 = dmin * float(mn1);
+            for (uint l = 0u; l < 32u; ++l) {
+                uint qb = read_u8(qs_off + j * 32u + l);
+                uint qhb = read_u8(qh_off + l);
+                float h1 = ((qhb & u1) != 0u) ? 16.0 : 0.0;
+                float h2 = ((qhb & u2) != 0u) ? 16.0 : 0.0;
+                float v0 = (float(qb & 0xFu) + h1) * s0 - m0;
+                float v1 = (float(qb >> 4) + h2) * s1 - m1;
+                acc += v0 * f1[xb + is0 * 32u + l] + v1 * f1[xb + is1 * 32u + l];
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    return acc;
+}
+
+float dot_row(uint row_base, uint in_dim, uint x_off) {
+    if (pc.ggml_type == 40u) return dot_row_nvfp4(row_base, in_dim, x_off);
+    if (pc.ggml_type == 8u)  return dot_row_q8_0(row_base, in_dim, x_off);
+    return dot_row_q5_k(row_base, in_dim, x_off);
+}
+
+float reduce64(uint t, float v) {
+    return subgroupAdd(v);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        uint n_exp = pc.out_dim;
+        uint n_used = pc.in_dim;
+        for (uint i = t; i < n_exp; i += 32u) {
+            float p = 1.0 / (1.0 + exp(-f1[i]));
+            sh_probs[i] = p;
+            sh_sel[i] = (pc.has_scale != 0u) ? (p + f2[i]) : p;
+        }
+        barrier();
+        if (t == 0u) {
+            float sum_w = 0.0;
+            for (uint k = 0u; k < n_used; ++k) {
+                uint best_i = 0u;
+                float best_v = -1e30;
+                for (uint i = 0u; i < n_exp; ++i) {
+                    if (sh_sel[i] > best_v) {
+                        best_v = sh_sel[i];
+                        best_i = i;
+                    }
+                }
+                sh_sel[best_i] = -1e30;
+                float w = sh_probs[best_i];
+                f4[k * 2u] = uintBitsToFloat(best_i);
+                f4[k * 2u + 1u] = w;
+                sum_w += w;
+            }
+            float inv = pc.f0 / (sum_w + 1e-20);
+            for (uint k = 0u; k < n_used; ++k) {
+                f4[k * 2u + 1u] *= inv;
+            }
+        }
+    } else if (pc.mode == 1u) {
+        uint row = gl_WorkGroupID.x;
+        uint k = gl_WorkGroupID.y;
+        uint eid = floatBitsToUint(f2[k * 2u]);
+        uint exp_stride = 2u * pc.out_dim * pc.row_bytes;
+        uint gate_off = eid * exp_stride + row * pc.row_bytes;
+        uint up_off   = eid * exp_stride + (pc.out_dim + row) * pc.row_bytes;
+        float g_val = reduce64(t, dot_row(gate_off, pc.in_dim, 0u));
+        float u_val = reduce64(t, dot_row(up_off, pc.in_dim, 0u));
+        if (t == 0u) {
+            float sc = (pc.has_scale != 0u) ? f3[eid] : 1.0;
+            g_val *= sc;
+            u_val *= sc;
+            float g_act = pc.f0 * tanh(g_val / pc.f0) / (1.0 + exp(-g_val));
+            float u_act = pc.f1 * tanh(u_val / pc.f1);
+            f4[k * pc.out_dim + row] = g_act * u_act;
+        }
+    } else if (pc.mode == 2u) {
+        // Accumulate all 8 experts in registers, then perform ONE single reduce64.
+        uint row = gl_WorkGroupID.x;
+        uint exp_stride = pc.out_dim * pc.row_bytes;
+        float local_total = 0.0;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint eid = floatBitsToUint(f2[k * 2u]);
+            float w = f2[k * 2u + 1u];
+            float sc = (pc.has_scale != 0u) ? f3[eid] : 1.0;
+            uint row_off = eid * exp_stride + row * pc.row_bytes;
+            local_total += dot_row(row_off, pc.in_dim, k * pc.in_dim) * (sc * w);
+        }
+        float total = reduce64(t, local_total);
+        if (t == 0u) {
+            f4[row] = total;
+        }
+    }
+}

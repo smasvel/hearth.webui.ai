@@ -1,0 +1,82 @@
+#version 450
+// Inkling-2 single-dispatch GQA attention with relative-position bias, sliding window,
+// and zero sink logit (exp(s) / (1 + sum(exp(s)))).
+// Dispatch: (n_head, 1, 1), local_size_x = 128 (head_dim = 128).
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) readonly buffer QBuf { float q[]; };
+layout(binding = 1, std430) readonly buffer RBuf { float r[]; };
+layout(binding = 2, std430) readonly buffer SinkBuf { float sinks[]; };
+layout(binding = 3, std430) readonly buffer RelBiasBuf { float rel_bias[]; }; // (n_extent, n_rel)
+layout(binding = 4, std430) readonly buffer KCache { float k_cache[]; };      // (cap, n_kv, head_dim)
+layout(binding = 5, std430) readonly buffer VCache { float v_cache[]; };      // (cap, n_kv, head_dim)
+layout(binding = 6, std430) readonly buffer PosBuf { float pos_buf[]; };      // [0]=uint pos
+layout(binding = 7, std430) writeonly buffer OutBuf { float out_h[]; };       // (n_head, head_dim)
+
+layout(push_constant) uniform Args {
+    uint n_head;
+    uint n_kv;
+    uint head_dim;
+    uint n_rel;
+    uint n_extent;
+    uint swa_win; // 0 = full causal, >0 = sliding window
+    float scale;
+} pc;
+
+shared float sh[128];
+shared float sh_r[32];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint pos = floatBitsToUint(pos_buf[0]);
+    uint rep = pc.n_head / pc.n_kv;
+    uint kh = h / rep;
+    uint kv_stride = pc.n_kv * pc.head_dim;
+
+    float qv = q[h * pc.head_dim + t];
+    if (t < pc.n_rel) {
+        sh_r[t] = r[h * pc.n_rel + t];
+    }
+    float sink = sinks[h];
+    barrier();
+
+    uint t_start = 0;
+    if (pc.swa_win > 0 && pos >= pc.swa_win) {
+        t_start = pos - pc.swa_win + 1;
+    }
+
+    // Online softmax with zero sink logit: initialize m = 0.0, l = 1.0 (for exp(0 - 0) = 1.0)
+    float m_val = 0.0;
+    float l_val = 1.0;
+    float acc = 0.0;
+
+    for (uint ti = t_start; ti <= pos; ++ti) {
+        uint kv_off = ti * kv_stride + kh * pc.head_dim;
+        float dot = qv * k_cache[kv_off + t];
+        sh[t] = dot;
+        barrier();
+        for (uint d = 64; d > 0; d >>= 1) {
+            if (t < d) sh[t] += sh[t + d];
+            barrier();
+        }
+        float score = sh[0] * pc.scale - sink;
+        uint dist = pos - ti;
+        if (dist < pc.n_extent) {
+            uint rb_off = dist * pc.n_rel;
+            float rb = 0.0;
+            for (uint ri = 0; ri < pc.n_rel; ++ri) {
+                rb += sh_r[ri] * rel_bias[rb_off + ri];
+            }
+            score += rb;
+        }
+        float new_m = max(m_val, score);
+        float exp_old = exp(m_val - new_m);
+        float exp_cur = exp(score - new_m);
+        l_val = l_val * exp_old + exp_cur;
+        acc = acc * exp_old + exp_cur * v_cache[kv_off + t];
+        m_val = new_m;
+    }
+
+    out_h[h * pc.head_dim + t] = acc / (l_val + 1e-12);
+}

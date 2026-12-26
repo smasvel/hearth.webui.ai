@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import os
 import threading
 import time
 from pathlib import Path
@@ -132,6 +133,9 @@ class Inkling2NpuEngine:
         self._available_keys: set[str] = set()
         self._true_shapes: dict[str, list[int]] = {}
         self._expert_types: dict[str, int] = {}
+        self._gpu_ctx: ctypes.c_void_p | None = None
+        self._gpu_logits_buf: np.ndarray | None = None
+        self._gpu_vocab_unpadded: int = 0
 
     @property
     def is_ready(self) -> bool:
@@ -203,13 +207,201 @@ class Inkling2NpuEngine:
             elif self._tokenizer is None and self.gguf_path is None:
                 self._tokenizer = Qwen4Tokenizer(self.tok_path)
             self._loaded_context_length = target_ctx
+            if os.environ.get("HEARTH_NPU_GPU_DECODE", "1") != "0":
+                self._init_gpu_runner(min(target_ctx, 32768))
             return {
                 "loaded": True,
-                "backend": "inkling2_loop_npu",
+                "backend": "inkling2_vulkan_gpu" if self._gpu_ctx else "inkling2_loop_npu",
                 "load_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "loaded_context_length": target_ctx,
                 "max_context_length": max_ctx,
             }
+
+    def _init_gpu_runner(self, max_ctx: int) -> None:
+        lib = self.npu._lib
+        if lib is None or not hasattr(lib, "hearth_inkling2_create"):
+            return
+        if self._gpu_ctx is not None:
+            lib.hearth_inkling2_destroy(self._gpu_ctx)
+            self._gpu_ctx = None
+        cfg = self._config
+        n_phys = int(cfg["num_hidden_layers"])
+        swa_arr = (ctypes.c_int * n_phys)(*[1 if b else 0 for b in cfg["sliding_window_pattern"]])
+
+        lib.hearth_inkling2_create.restype = ctypes.c_void_p
+        lib.hearth_inkling2_create.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_float,
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.hearth_inkling2_destroy.argtypes = [ctypes.c_void_p]
+        lib.hearth_inkling2_destroy.restype = None
+        lib.hearth_inkling2_set_global_weights.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.hearth_inkling2_set_global_weights.restype = ctypes.c_int
+        lib.hearth_inkling2_set_layer_weights.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int,
+        ]
+        lib.hearth_inkling2_set_layer_weights.restype = ctypes.c_int
+        lib.hearth_inkling2_finalize.argtypes = [ctypes.c_void_p]
+        lib.hearth_inkling2_finalize.restype = ctypes.c_int
+        lib.hearth_inkling2_reset_state.argtypes = [ctypes.c_void_p]
+        lib.hearth_inkling2_reset_state.restype = None
+        lib.hearth_inkling2_step.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.hearth_inkling2_step.restype = ctypes.c_int
+
+        vocab_size = int(cfg["vocab_size"])
+        ctx = lib.hearth_inkling2_create(
+            int(cfg["hidden_size"]), n_phys, int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]),
+            int(cfg["head_dim"]), vocab_size, int(max_ctx), int(cfg.get("n_relative", 16)), int(cfg.get("n_relative_extent", 1024)),
+            int(cfg.get("sliding_window", 1024)), int(cfg.get("shortconv_l_cache", 4)), int(cfg.get("attn_res_block_size", 6)),
+            int(cfg.get("expert_count", 128)), int(cfg.get("expert_used_count", 8)), int(cfg.get("expert_feed_forward_length", 1152)),
+            int(cfg.get("loop_start", 0)), int(cfg.get("loop_end", 0)), int(cfg.get("loop_count", 1)), int(cfg.get("loop_gate_rank", 64)),
+            float(cfg.get("rms_norm_eps", 1e-6)), float(cfg.get("qk_clip", 22.6274166)), float(cfg.get("relative_clip", 8.0)),
+            float(cfg.get("log_scale_floor", 8192.0)), float(cfg.get("log_scale_alpha", 0.1)),
+            float(cfg.get("situ_beta", 4.0)), float(cfg.get("situ_linear_beta", 25.0)), float(cfg.get("expert_weights_scale", 8.0)),
+            float(cfg.get("final_logit_softcapping", 30.0) or 0.0),
+            swa_arr,
+        )
+        if not ctx:
+            return
+
+        def _f32(key: str) -> tuple[np.ndarray | None, int]:
+            if key not in self._available_keys:
+                return None, 0
+            arr = np.ascontiguousarray(self._t(key), dtype=np.float32)
+            return arr, int(arr.ctypes.data)
+
+        def _conv_f32(key: str, n_ch: int, n_conv: int) -> tuple[np.ndarray, int]:
+            w = np.asarray(self._t(key), dtype=np.float32)
+            if w.shape != (n_ch, n_conv):
+                w = w.T
+            arr = np.ascontiguousarray(w, dtype=np.float32)
+            return arr, int(arr.ctypes.data)
+
+        def _q8(key: str) -> tuple[np.ndarray, int, int, int]:
+            w = np.ascontiguousarray(self._t(key))
+            return w, int(w.ctypes.data), int(w.shape[0]), int(w.shape[1])
+
+        try:
+            en_a, en_p = _f32("model.embed_norm.weight")
+            or_a, or_p = _f32("model.output_res_query.weight")
+            fn_a, fn_p = _f32("model.norm.weight")
+            lm_a, lm_p, lm_rb, lm_kc = _q8("lm_head.weight")
+            if lib.hearth_inkling2_set_global_weights(ctx, en_p, or_p, fn_p, lm_p, lm_rb, lm_kc) != 0:
+                raise RuntimeError("set_global_weights failed")
+
+            n_ch_e = int(cfg["hidden_size"])
+            n_ch_k = int(cfg["num_key_value_heads"]) * int(cfg["head_dim"])
+            n_conv = int(cfg.get("shortconv_l_cache", 4))
+
+            for ip in range(n_phys):
+                p = f"model.layers.{ip}"
+                keep: list[Any] = []
+                aq = _q8(f"{p}.attn_q.weight"); keep.append(aq[0])
+                ak = _q8(f"{p}.attn_k.weight"); keep.append(ak[0])
+                av = _q8(f"{p}.attn_v.weight"); keep.append(av[0])
+                ar = _q8(f"{p}.attn_rel.weight"); keep.append(ar[0])
+                ag = _q8(f"{p}.attn_gate.weight"); keep.append(ag[0])
+                ao = _q8(f"{p}.attn_output.weight"); keep.append(ao[0])
+
+                arq_a, arq_p = _f32(f"{p}.attn_res_query.weight"); keep.append(arq_a)
+                arq_rows = (1 if arq_a.ndim == 1 else int(arq_a.shape[0])) if arq_a is not None else 0
+                an_a, an_p = _f32(f"{p}.attn_norm.weight"); keep.append(an_a)
+                aqn_a, aqn_p = _f32(f"{p}.attn_q_inp_norm.weight"); keep.append(aqn_a)
+                akn_a, akn_p = _f32(f"{p}.attn_k_inp_norm.weight"); keep.append(akn_a)
+                avn_a, avn_p = _f32(f"{p}.attn_v_inp_norm.weight"); keep.append(avn_a)
+
+                kc_a, kc_p = _conv_f32(f"{p}.attn_k_conv.weight", n_ch_k, n_conv); keep.append(kc_a)
+                vc_a, vc_p = _conv_f32(f"{p}.attn_v_conv.weight", n_ch_k, n_conv); keep.append(vc_a)
+                kcp_a, kcp_p = _f32(f"{p}.attn_k_conv_proj.weight"); keep.append(kcp_a)
+                vcp_a, vcp_p = _f32(f"{p}.attn_v_conv_proj.weight"); keep.append(vcp_a)
+                qc_a, qc_p = _f32(f"{p}.attn_q_clip.weight"); keep.append(qc_a)
+                rc_a, rc_p = _f32(f"{p}.attn_rel_clip.weight"); keep.append(rc_a)
+                sp_a, sp_p = _f32(f"{p}.attn_sink_proj.weight"); keep.append(sp_a)
+                rb_a, rb_p = _f32(f"{p}.attn_rel_bias.weight"); keep.append(rb_a)
+                apc_a, apc_p = _conv_f32(f"{p}.attn_post_conv.weight", n_ch_e, n_conv); keep.append(apc_a)
+
+                frq_a, frq_p = _f32(f"{p}.ffn_res_query.weight"); keep.append(frq_a)
+                fnm_a, fnm_p = _f32(f"{p}.ffn_norm.weight"); keep.append(fnm_a)
+                fgi_a, fgi_p = _f32(f"{p}.ffn_gate_inp.weight"); keep.append(fgi_a)
+                epb_a, epb_p = _f32(f"{p}.exp_probs_b.bias"); keep.append(epb_a)
+
+                gu_k = f"{p}.ffn_gate_up_exps.weight"
+                dn_k = f"{p}.ffn_down_exps.weight"
+                gu_raw = np.ascontiguousarray(self._t(gu_k)); keep.append(gu_raw)
+                dn_raw = np.ascontiguousarray(self._t(dn_k)); keep.append(dn_raw)
+                gus_a, gus_p = _f32(f"{p}.ffn_gate_up_exps.scale"); keep.append(gus_a)
+                dns_a, dns_p = _f32(f"{p}.ffn_down_exps.scale"); keep.append(dns_a)
+                fpc_a, fpc_p = _conv_f32(f"{p}.ffn_post_conv.weight", n_ch_e, n_conv); keep.append(fpc_a)
+
+                ctrl_ptrs: list[int] = []
+                for cname in ("q", "k", "v", "ffn"):
+                    cp = f"{p}.loop_{cname}_ctrl"
+                    da, dp = _f32(f"{cp}_down.weight"); keep.append(da)
+                    ga, gp = _f32(f"{cp}_gain.weight"); keep.append(ga)
+                    fa, fp = _f32(f"{cp}_forget.weight"); keep.append(fa)
+                    ctrl_ptrs.extend([dp, gp, fp])
+                lmq_a, lmq_p = _f32(f"{p}.loop_msg_query.weight"); keep.append(lmq_a)
+                lmq_rows = (1 if lmq_a.ndim == 1 else int(lmq_a.shape[0])) if lmq_a is not None else 0
+
+                rc = lib.hearth_inkling2_set_layer_weights(
+                    ctx, ip,
+                    aq[1], aq[2], aq[3], ak[1], ak[2], ak[3], av[1], av[2], av[3],
+                    ar[1], ar[2], ar[3], ag[1], ag[2], ag[3], ao[1], ao[2], ao[3],
+                    arq_p, arq_rows, an_p, aqn_p, akn_p, avn_p,
+                    kc_p, vc_p, kcp_p, vcp_p, qc_p, rc_p, sp_p, rb_p, apc_p,
+                    frq_p, fnm_p, fgi_p, epb_p,
+                    int(gu_raw.ctypes.data), int(self._expert_types[gu_k]), int(gu_raw.shape[-1]), gus_p,
+                    int(dn_raw.ctypes.data), int(self._expert_types[dn_k]), int(dn_raw.shape[-1]), dns_p,
+                    fpc_p,
+                    *ctrl_ptrs, lmq_p, lmq_rows,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"set_layer_weights({ip}) failed")
+
+            if lib.hearth_inkling2_finalize(ctx) != 0:
+                raise RuntimeError("finalize failed")
+            self._gpu_ctx = ctx
+            self._gpu_logits_buf = np.empty((vocab_size,), dtype=np.float32)
+            self._gpu_vocab_unpadded = int(cfg.get("vocab_size_unpadded") or vocab_size)
+        except Exception:
+            lib.hearth_inkling2_destroy(ctx)
+            self._gpu_ctx = None
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
@@ -217,6 +409,9 @@ class Inkling2NpuEngine:
     def close(self) -> None:
         self._cancel_event.set()
         with self._lock:
+            if self._gpu_ctx is not None and self.npu._lib is not None:
+                self.npu._lib.hearth_inkling2_destroy(self._gpu_ctx)
+                self._gpu_ctx = None
             sf = self._sf
             self._sf = None
             if sf is not None:
@@ -620,8 +815,30 @@ class Inkling2NpuEngine:
             rng = np.random.default_rng(seed)
 
             t_pre0 = time.perf_counter()
-            state = self._new_state()
-            logits = self._forward_tokens(prompt_ids, 0, state, compute_logits=True)
+            use_gpu = self._gpu_ctx is not None and self.npu._lib is not None and self._gpu_logits_buf is not None
+            if use_gpu:
+                lib = self.npu._lib
+                assert lib is not None and self._gpu_logits_buf is not None
+                lib.hearth_inkling2_reset_state(self._gpu_ctx)
+                emb_rows = (
+                    self._sf.get_embedding_rows(prompt_ids)
+                    if hasattr(self._sf, "get_embedding_rows")
+                    else np.ascontiguousarray(self._t("model.embed_tokens.weight")[prompt_ids], dtype=np.float32)
+                )
+                n_p = len(prompt_ids)
+                for idx_p in range(n_p):
+                    row_f32 = np.ascontiguousarray(emb_rows[idx_p], dtype=np.float32)
+                    want_log = 1 if idx_p == n_p - 1 else 0
+                    rc = lib.hearth_inkling2_step(
+                        self._gpu_ctx, int(row_f32.ctypes.data), idx_p, want_log,
+                        int(self._gpu_logits_buf.ctypes.data) if want_log else 0,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"hearth_inkling2_step prefill failed at pos={idx_p}")
+                logits = self._gpu_logits_buf[: self._gpu_vocab_unpadded]
+            else:
+                state = self._new_state()
+                logits = self._forward_tokens(prompt_ids, 0, state, compute_logits=True)
             prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
 
             generated_ids: list[int] = []
@@ -629,6 +846,7 @@ class Inkling2NpuEngine:
             finish_reason = "length"
             t_dec0 = time.perf_counter()
             pos = len(prompt_ids)
+            emb_tbl = None if (not use_gpu or hasattr(self._sf, "get_embedding_rows")) else self._t("model.embed_tokens.weight")
             for step in range(effective_max_tokens):
                 if self._cancel_event.is_set():
                     finish_reason = "cancelled"
@@ -650,7 +868,22 @@ class Inkling2NpuEngine:
                     yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
                 if step + 1 >= effective_max_tokens or self._cancel_event.is_set():
                     break
-                logits = self._forward_tokens([next_id], pos, state, compute_logits=True)
+                if use_gpu:
+                    assert self.npu._lib is not None and self._gpu_logits_buf is not None
+                    row_f32 = (
+                        np.ascontiguousarray(self._sf.get_embedding_rows([next_id])[0], dtype=np.float32)
+                        if emb_tbl is None
+                        else np.ascontiguousarray(emb_tbl[int(next_id) % emb_tbl.shape[0]], dtype=np.float32)
+                    )
+                    rc = self.npu._lib.hearth_inkling2_step(
+                        self._gpu_ctx, int(row_f32.ctypes.data), pos, 1,
+                        int(self._gpu_logits_buf.ctypes.data),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"hearth_inkling2_step decode failed at pos={pos}")
+                    logits = self._gpu_logits_buf[: self._gpu_vocab_unpadded]
+                else:
+                    logits = self._forward_tokens([next_id], pos, state, compute_logits=True)
                 pos += 1
 
             decode_ms = (time.perf_counter() - t_dec0) * 1000.0
@@ -666,7 +899,7 @@ class Inkling2NpuEngine:
                     "total_tokens": len(prompt_ids) + gen_count,
                 },
                 "timings": {
-                    "backend": "inkling2_loop_npu",
+                    "backend": "inkling2_vulkan_gpu" if use_gpu else "inkling2_loop_npu",
                     "prefill_ms": round(prefill_ms, 2),
                     "prefill_tok_per_s": round(len(prompt_ids) / max(prefill_ms / 1000.0, 1e-6), 3),
                     "decode_ms": round(decode_ms, 2),

@@ -56,7 +56,7 @@ public:
 
 private:
     static constexpr uint32_t bindings = 8;
-    static constexpr uint32_t max_sets = 2048;
+    static constexpr uint32_t max_sets = 4096;
     DecodeDevice dev;
     VkPhysicalDeviceMemoryProperties memory{};
     uint32_t local_heap = UINT32_MAX;

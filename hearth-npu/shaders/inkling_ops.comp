@@ -1,0 +1,206 @@
+#version 450
+// Inkling-2 lightweight elementwise, norm, AttnRes mix, ShortConv, L2-clip, KV-write,
+// loop control, generic F32 matvec, and logit softcap kernels.
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) buffer Buf0 { float b0[]; };
+layout(binding = 1, std430) buffer Buf1 { float b1[]; };
+layout(binding = 2, std430) buffer Buf2 { float b2[]; };
+layout(binding = 3, std430) buffer Buf3 { float b3[]; };
+layout(binding = 4, std430) buffer Buf4 { float b4[]; };
+layout(binding = 5, std430) buffer Buf5 { float b5[]; };
+
+layout(push_constant) uniform Args {
+    uint mode;
+    uint p0;
+    uint p1;
+    uint p2;
+    uint p3;
+    float f0;
+    float f1;
+    uint p4;
+} pc;
+
+shared float sh[128];
+shared float sh_scores[32];
+
+float reduce_sum(uint t, float v) {
+    sh[t] = v;
+    barrier();
+    for (uint d = 64; d > 0; d >>= 1) {
+        if (t < d) sh[t] += sh[t + d];
+        barrier();
+    }
+    return sh[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if (pc.mode == 0) {
+        // RMSNorm: b0=in, b1=weight (ignored if p1==0), b2=out; p0=dim, f0=eps, p2=in_off, p3=out_off
+        uint dim = pc.p0;
+        float s = 0.0;
+        for (uint i = t; i < dim; i += 128) {
+            float v = b0[pc.p2 + i];
+            s += v * v;
+        }
+        float inv = inversesqrt(reduce_sum(t, s) / float(dim) + pc.f0);
+        for (uint i = t; i < dim; i += 128) {
+            float v = b0[pc.p2 + i] * inv;
+            if (pc.p1 != 0) v *= b1[i];
+            b2[pc.p3 + i] = v;
+        }
+    } else if (pc.mode == 1) {
+        // AttnRes mix: b0=blocks (num_blocks * dim), b1=cur (dim), b2=query (Q * dim), b3=out (Q * dim)
+        // p0=dim, p1=num_blocks, f0=eps, wg = q_idx (0..Q-1)
+        uint dim = pc.p0;
+        uint nb = pc.p1;
+        uint S = nb + 1;
+        float scale = inversesqrt(float(dim));
+        // Compute scores and save inv_rms in sh_scores[16 + s] in ONE pass
+        for (uint s = 0; s < S; ++s) {
+            float sq = 0.0;
+            float dot = 0.0;
+            for (uint i = t; i < dim; i += 128) {
+                float v = (s < nb) ? b0[(nb - 1 - s) * dim + i] : b1[i];
+                sq += v * v;
+                dot += v * b2[wg * dim + i];
+            }
+            float inv = inversesqrt(reduce_sum(t, sq) / float(dim) + pc.f0);
+            float d = reduce_sum(t, dot);
+            if (t == 0) {
+                sh_scores[s] = d * inv * scale;
+                sh_scores[16 + s] = inv;
+            }
+            barrier();
+        }
+        // Softmax over sh_scores[0..S-1] and fold inv_rms into weights
+        if (t == 0) {
+            float mx = sh_scores[0];
+            for (uint s = 1; s < S; ++s) mx = max(mx, sh_scores[s]);
+            float sum_e = 0.0;
+            for (uint s = 0; s < S; ++s) {
+                sh_scores[s] = exp(sh_scores[s] - mx);
+                sum_e += sh_scores[s];
+            }
+            float inv_e = 1.0 / (sum_e + 1e-12);
+            for (uint s = 0; s < S; ++s) {
+                sh_scores[16 + s] *= sh_scores[s] * inv_e;
+            }
+        }
+        barrier();
+        for (uint i = t; i < dim; i += 128) {
+            float acc = 0.0;
+            for (uint s = 0; s < S; ++s) {
+                float v = (s < nb) ? b0[(nb - 1 - s) * dim + i] : b1[i];
+                acc += sh_scores[16 + s] * v;
+            }
+            b3[wg * dim + i] = acc;
+        }
+    } else if (pc.mode == 2) {
+        // Generic F32 matvec: b0=W (rows * cols), b1=x (cols), b2=y (rows)
+        // p0=cols, p1=in_off, p2=out_off, wg=row
+        uint cols = pc.p0;
+        uint row = wg;
+        float s = 0.0;
+        uint base = row * cols;
+        for (uint i = t; i < cols; i += 128) {
+            s += b0[base + i] * b1[pc.p1 + i];
+        }
+        float sum = reduce_sum(t, s);
+        if (t == 0) b2[pc.p2 + row] = sum;
+    } else if (pc.mode == 3) {
+        // Loop control apply: b0=cur, b1=msg, b2=gain_pre, b3=forget_pre, b4=out
+        // p0=dim, p1=cur_off, p2=msg_off, p3=out_off, p4=gf_off
+        uint idx = wg * 128 + t;
+        if (idx < pc.p0) {
+            float g = tanh(b2[pc.p4 + idx]);
+            float f = tanh(b3[pc.p4 + idx]);
+            b4[pc.p3 + idx] = (1.0 - f) * b0[pc.p1 + idx] + g * b1[pc.p2 + idx];
+        }
+    } else if (pc.mode == 4) {
+        // ShortConv (M=1): b0=cur (n_ch), b1=weight (n_ch * n_conv, row-major [ch, lag]),
+        // b2=dynamic (n_heads * n_conv, optional if p2!=0), b3=conv_buf ((n_conv-1) * n_ch),
+        // b4=out (n_ch). p0=n_ch, p1=n_conv (4), p2=n_heads (0 if static only), f0=scale.
+        uint ch = wg * 128 + t;
+        if (ch < pc.p0) {
+            uint n_ch = pc.p0;
+            uint n_conv = pc.p1;
+            float c0 = b3[0 * n_ch + ch];
+            float c1 = b3[1 * n_ch + ch];
+            float c2 = b3[2 * n_ch + ch];
+            float c3 = b0[ch];
+            // Shift conv_buf
+            b3[0 * n_ch + ch] = c1;
+            b3[1 * n_ch + ch] = c2;
+            b3[2 * n_ch + ch] = c3;
+            uint wb = ch * n_conv;
+            float out_v = c0 * b1[wb + 0] + c1 * b1[wb + 1] + c2 * b1[wb + 2] + c3 * b1[wb + 3];
+            if (pc.p2 != 0) {
+                uint head_dim = n_ch / pc.p2;
+                uint h = ch / head_dim;
+                uint db = h * n_conv;
+                // lag=0 -> c3, lag=1 -> c2, lag=2 -> c1, lag=3 -> c0
+                out_v += c3 * b2[db + 0] + c2 * b2[db + 1] + c1 * b2[db + 2] + c0 * b2[db + 3];
+            }
+            b4[ch] = (c3 + out_v) * pc.f0;
+        }
+    } else if (pc.mode == 5) {
+        // L2 clip per head (in-place or out) + optional scale + optional write to KV cache.
+        // b0=in, b1=clip_weight (ignored if p2==0), b2=out (or kv_cache), b3=pos_buf (uint in float bits if p3!=0)
+        // p0=head_dim, p1=n_heads, p2=has_clip_w, p3=write_kv (1=write at pos*n_heads*head_dim), f0=clip_val (0=rms_norm), f1=tau_flag (1=apply tau from b3[1])
+        uint h = wg;
+        uint hd = pc.p0;
+        uint base = h * hd;
+        float s = 0.0;
+        for (uint i = t; i < hd; i += 128) {
+            float v = b0[base + i];
+            s += v * v;
+        }
+        float sq_sum = reduce_sum(t, s);
+        float mult = 1.0;
+        if (pc.f0 > 0.0) {
+            float norm = sqrt(sq_sum + 1e-12);
+            mult = min(1.0, pc.f0 / norm);
+        } else {
+            mult = inversesqrt(sq_sum / float(hd) + 1e-6);
+        }
+        float tau = (pc.f1 > 0.5) ? b3[1] : 1.0;
+        uint dst_base = base;
+        if (pc.p3 != 0) {
+            uint pos = floatBitsToUint(b3[0]);
+            dst_base = pos * (pc.p1 * hd) + base;
+        }
+        for (uint i = t; i < hd; i += 128) {
+            float v = b0[base + i] * mult;
+            if (pc.p2 != 0) v *= b1[base + i];
+            v *= tau;
+            b2[dst_base + i] = v;
+        }
+    } else if (pc.mode == 6) {
+        // Gate mul: b2[i] = b0[i] * sigmoid(b1[i]); p0=dim
+        uint idx = wg * 128 + t;
+        if (idx < pc.p0) {
+            float g = b1[idx];
+            b2[idx] = b0[idx] / (1.0 + exp(-g));
+        }
+    } else if (pc.mode == 7) {
+        // Copy / Add: p0=dim, p1=in0_off, p2=in1_off, p3=out_off, p4=op (0=copy b0->b2, 1=add b0+b1->b2)
+        uint idx = wg * 128 + t;
+        if (idx < pc.p0) {
+            if (pc.p4 == 0) {
+                b2[pc.p3 + idx] = b0[pc.p1 + idx];
+            } else {
+                b2[pc.p3 + idx] = b0[pc.p1 + idx] + b1[pc.p2 + idx];
+            }
+        }
+    } else if (pc.mode == 8) {
+        // Logit softcapping: b0[i] = f0 * tanh(b0[i] / f0); p0=vocab_size
+        uint idx = wg * 128 + t;
+        if (idx < pc.p0) {
+            b0[idx] = pc.f0 * tanh(b0[idx] / pc.f0);
+        }
+    }
+}
