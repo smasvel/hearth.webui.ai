@@ -1,6 +1,7 @@
 #version 450
-// Inkling-2 lightweight elementwise, norm, AttnRes mix, ShortConv, L2-clip, KV-write,
-// loop control, generic F32 matvec, and logit softcap kernels.
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Inkling-2 lightweight elementwise, norm, AttnRes mix, ShortConv (+fused residual add),
+// L2-clip, KV-write, loop control, generic F32 matvec, and logit softcap kernels.
 layout(local_size_x = 128) in;
 
 layout(binding = 0, std430) buffer Buf0 { float b0[]; };
@@ -25,12 +26,15 @@ shared float sh[128];
 shared float sh_scores[32];
 
 float reduce_sum(uint t, float v) {
-    sh[t] = v;
-    barrier();
-    for (uint d = 64; d > 0; d >>= 1) {
-        if (t < d) sh[t] += sh[t + d];
-        barrier();
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        sh[gl_SubgroupID] = sg;
     }
+    barrier();
+    float total = (t < gl_NumSubgroups) ? sh[t] : 0.0;
+    total = subgroupAdd(total);
+    if (t == 0u) sh[0] = total;
+    barrier();
     return sh[0];
 }
 
@@ -145,7 +149,9 @@ void main() {
                 // lag=0 -> c3, lag=1 -> c2, lag=2 -> c1, lag=3 -> c0
                 out_v += c3 * b2[db + 0] + c2 * b2[db + 1] + c1 * b2[db + 2] + c0 * b2[db + 3];
             }
-            b4[ch] = (c3 + out_v) * pc.f0;
+            float res = (c3 + out_v) * pc.f0;
+            if (pc.p3 != 0u) res += b5[ch];
+            b4[ch] = res;
         }
     } else if (pc.mode == 5) {
         // L2 clip per head (in-place or out) + optional scale + optional write to KV cache.

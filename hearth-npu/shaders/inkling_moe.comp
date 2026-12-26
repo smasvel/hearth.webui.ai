@@ -24,10 +24,12 @@ shared float sh[64];
 shared float sh_probs[128];
 shared float sh_sel[128];
 
-const float FP4_LUT[16] = float[16](
-    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
-    0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0
-);
+// Branchless register-only FP4 decode (avoids const-array scratch spill on RADV).
+float fp4_val(uint nib) {
+    uint m = nib & 7u;
+    float v = (m <= 4u) ? float(m) : ((m == 5u) ? 6.0 : ((m == 6u) ? 8.0 : 12.0));
+    return ((nib & 8u) != 0u) ? -v : v;
+}
 
 uint read_u8(uint byte_off) {
     uint w = u0[byte_off >> 2];
@@ -70,15 +72,15 @@ float dot_row_nvfp4(uint row_base, uint in_dim, uint x_off) {
         uint xg = x_off + (sg << 4);
         float s = 0.0;
         // q0 holds bytes 0..3 -> elems 0..3 (low nibbles) and 8..11 (high nibbles)
-        s += FP4_LUT[q0 & 0xFu] * f1[xg + 0u] + FP4_LUT[(q0 >> 4) & 0xFu] * f1[xg + 8u];
-        s += FP4_LUT[(q0 >> 8) & 0xFu] * f1[xg + 1u] + FP4_LUT[(q0 >> 12) & 0xFu] * f1[xg + 9u];
-        s += FP4_LUT[(q0 >> 16) & 0xFu] * f1[xg + 2u] + FP4_LUT[(q0 >> 20) & 0xFu] * f1[xg + 10u];
-        s += FP4_LUT[(q0 >> 24) & 0xFu] * f1[xg + 3u] + FP4_LUT[(q0 >> 28) & 0xFu] * f1[xg + 11u];
+        s += fp4_val(q0 & 0xFu) * f1[xg + 0u] + fp4_val((q0 >> 4) & 0xFu) * f1[xg + 8u];
+        s += fp4_val((q0 >> 8) & 0xFu) * f1[xg + 1u] + fp4_val((q0 >> 12) & 0xFu) * f1[xg + 9u];
+        s += fp4_val((q0 >> 16) & 0xFu) * f1[xg + 2u] + fp4_val((q0 >> 20) & 0xFu) * f1[xg + 10u];
+        s += fp4_val((q0 >> 24) & 0xFu) * f1[xg + 3u] + fp4_val((q0 >> 28) & 0xFu) * f1[xg + 11u];
         // q1 holds bytes 4..7 -> elems 4..7 (low nibbles) and 12..15 (high nibbles)
-        s += FP4_LUT[q1 & 0xFu] * f1[xg + 4u] + FP4_LUT[(q1 >> 4) & 0xFu] * f1[xg + 12u];
-        s += FP4_LUT[(q1 >> 8) & 0xFu] * f1[xg + 5u] + FP4_LUT[(q1 >> 12) & 0xFu] * f1[xg + 13u];
-        s += FP4_LUT[(q1 >> 16) & 0xFu] * f1[xg + 6u] + FP4_LUT[(q1 >> 20) & 0xFu] * f1[xg + 14u];
-        s += FP4_LUT[(q1 >> 24) & 0xFu] * f1[xg + 7u] + FP4_LUT[(q1 >> 28) & 0xFu] * f1[xg + 15u];
+        s += fp4_val(q1 & 0xFu) * f1[xg + 4u] + fp4_val((q1 >> 4) & 0xFu) * f1[xg + 12u];
+        s += fp4_val((q1 >> 8) & 0xFu) * f1[xg + 5u] + fp4_val((q1 >> 12) & 0xFu) * f1[xg + 13u];
+        s += fp4_val((q1 >> 16) & 0xFu) * f1[xg + 6u] + fp4_val((q1 >> 20) & 0xFu) * f1[xg + 14u];
+        s += fp4_val((q1 >> 24) & 0xFu) * f1[xg + 7u] + fp4_val((q1 >> 28) & 0xFu) * f1[xg + 15u];
         acc += s * d;
     }
     return acc;
@@ -195,8 +197,43 @@ void main() {
         uint exp_stride = 2u * pc.out_dim * pc.row_bytes;
         uint gate_off = eid * exp_stride + row * pc.row_bytes;
         uint up_off   = eid * exp_stride + (pc.out_dim + row) * pc.row_bytes;
-        float g_val = reduce64(t, dot_row(gate_off, pc.in_dim, 0u));
-        float u_val = reduce64(t, dot_row(up_off, pc.in_dim, 0u));
+        float g_acc = 0.0;
+        float u_acc = 0.0;
+        if (pc.ggml_type == 40u) {
+            uint gw_base = gate_off >> 2;
+            uint uw_base = up_off >> 2;
+            uint n_sub = pc.in_dim >> 4;
+            for (uint sg = t; sg < n_sub; sg += 32u) {
+                uint b = sg >> 2;
+                uint g = sg & 3u;
+                uint bw_g = gw_base + b * 9u;
+                uint bw_u = uw_base + b * 9u;
+                float dg = ue4m3_to_f32((u0[bw_g] >> (g << 3)) & 0xFFu);
+                float du = ue4m3_to_f32((u0[bw_u] >> (g << 3)) & 0xFFu);
+                uint gq0 = u0[bw_g + 1u + g * 2u], gq1 = u0[bw_g + 2u + g * 2u];
+                uint uq0 = u0[bw_u + 1u + g * 2u], uq1 = u0[bw_u + 2u + g * 2u];
+                uint xg = sg << 4;
+                float x0 = f1[xg+0u], x1 = f1[xg+1u], x2 = f1[xg+2u], x3 = f1[xg+3u];
+                float x4 = f1[xg+4u], x5 = f1[xg+5u], x6 = f1[xg+6u], x7 = f1[xg+7u];
+                float x8 = f1[xg+8u], x9 = f1[xg+9u], x10 = f1[xg+10u], x11 = f1[xg+11u];
+                float x12 = f1[xg+12u], x13 = f1[xg+13u], x14 = f1[xg+14u], x15 = f1[xg+15u];
+                float sg_v = fp4_val(gq0 & 0xFu)*x0 + fp4_val((gq0>>4)&0xFu)*x8 + fp4_val((gq0>>8)&0xFu)*x1 + fp4_val((gq0>>12)&0xFu)*x9
+                           + fp4_val((gq0>>16)&0xFu)*x2 + fp4_val((gq0>>20)&0xFu)*x10 + fp4_val((gq0>>24)&0xFu)*x3 + fp4_val((gq0>>28)&0xFu)*x11
+                           + fp4_val(gq1 & 0xFu)*x4 + fp4_val((gq1>>4)&0xFu)*x12 + fp4_val((gq1>>8)&0xFu)*x5 + fp4_val((gq1>>12)&0xFu)*x13
+                           + fp4_val((gq1>>16)&0xFu)*x6 + fp4_val((gq1>>20)&0xFu)*x14 + fp4_val((gq1>>24)&0xFu)*x7 + fp4_val((gq1>>28)&0xFu)*x15;
+                float su_v = fp4_val(uq0 & 0xFu)*x0 + fp4_val((uq0>>4)&0xFu)*x8 + fp4_val((uq0>>8)&0xFu)*x1 + fp4_val((uq0>>12)&0xFu)*x9
+                           + fp4_val((uq0>>16)&0xFu)*x2 + fp4_val((uq0>>20)&0xFu)*x10 + fp4_val((uq0>>24)&0xFu)*x3 + fp4_val((uq0>>28)&0xFu)*x11
+                           + fp4_val(uq1 & 0xFu)*x4 + fp4_val((uq1>>4)&0xFu)*x12 + fp4_val((uq1>>8)&0xFu)*x5 + fp4_val((uq1>>12)&0xFu)*x13
+                           + fp4_val((uq1>>16)&0xFu)*x6 + fp4_val((uq1>>20)&0xFu)*x14 + fp4_val((uq1>>24)&0xFu)*x7 + fp4_val((uq1>>28)&0xFu)*x15;
+                g_acc += sg_v * dg;
+                u_acc += su_v * du;
+            }
+        } else {
+            g_acc = dot_row(gate_off, pc.in_dim, 0u);
+            u_acc = dot_row(up_off, pc.in_dim, 0u);
+        }
+        float g_val = reduce64(t, g_acc);
+        float u_val = reduce64(t, u_acc);
         if (t == 0u) {
             float sc = (pc.has_scale != 0u) ? f3[eid] : 1.0;
             g_val *= sc;

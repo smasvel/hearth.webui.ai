@@ -203,10 +203,11 @@ struct hearth_inkling2_ctx {
 
     void dispatch_shortconv(DecodeCommands::Buffer in_b, DecodeCommands::Buffer w_b,
                             DecodeCommands::Buffer dyn_b, uint32_t dyn_heads,
-                            DecodeCommands::Buffer conv_buf, DecodeCommands::Buffer out_b, uint32_t n_ch) {
+                            DecodeCommands::Buffer conv_buf, DecodeCommands::Buffer out_b, uint32_t n_ch,
+                            DecodeCommands::Buffer add_b = {}, bool do_add = false) {
         float scale = 1.0f / std::sqrt(float((dyn_heads ? 2 : 1) * shortconv_l_cache + 1));
-        cmd->dispatch("inkling_ops", {in_b, w_b, dyn_heads ? dyn_b : dummy, conv_buf, out_b, dummy},
-                      {4u, n_ch, uint32_t(shortconv_l_cache), dyn_heads, 0u, f2u(scale), 0u, 0u},
+        cmd->dispatch("inkling_ops", {in_b, w_b, dyn_heads ? dyn_b : dummy, conv_buf, out_b, do_add ? add_b : dummy},
+                      {4u, n_ch, uint32_t(shortconv_l_cache), dyn_heads, do_add ? 1u : 0u, f2u(scale), 0u, 0u},
                       div_ceil(n_ch, 128u));
     }
 
@@ -315,21 +316,18 @@ struct hearth_inkling2_ctx {
                       {H, HKV, HD, uint32_t(n_relative), extent, swa_w, f2u(attn_scale)}, H);
         cmd->barrier();
 
-        // Gate mul -> attn_output -> ShortConv
+        // Gate mul -> attn_output -> ShortConv (fused with inp_sa residual add when ip % block_size != 0)
         cmd->dispatch("inkling_ops", {out_heads, attn_gate_buf, attn_flat, dummy, dummy, dummy},
                       {6u, Q_DIM, 0u, 0u, 0u, 0u, 0u, 0u}, div_ceil(Q_DIM, 128u));
         cmd->barrier();
         dispatch_q8(L.attn_out, attn_flat, attn_out_raw);
         cmd->barrier();
-        dispatch_shortconv(attn_out_raw, L.attn_post_conv, dummy, 0u, S.conv_attn, attn_out, E);
-        cmd->barrier();
-
         if (ip % attn_res_block_size == 0) {
+            dispatch_shortconv(attn_out_raw, L.attn_post_conv, dummy, 0u, S.conv_attn, ffn_inp, E);
             dispatch_copy(inp_sa, 0u, blocks_buf, nb * E, E);
             nb += 1;
-            dispatch_copy(attn_out, 0u, ffn_inp, 0u, E);
         } else {
-            dispatch_add(inp_sa, attn_out, ffn_inp, E);
+            dispatch_shortconv(attn_out_raw, L.attn_post_conv, dummy, 0u, S.conv_attn, ffn_inp, E, inp_sa, true);
         }
         cmd->barrier();
 
@@ -363,10 +361,8 @@ struct hearth_inkling2_ctx {
                        0u, 0u, L.dn_row_bytes}, E);
         cmd->barrier();
 
-        // Post-conv + residual -> cur
-        dispatch_shortconv(moe_out, L.ffn_post_conv, dummy, 0u, S.conv_ffn, ffn_out, E);
-        cmd->barrier();
-        dispatch_add(ffn_inp, ffn_out, cur, E);
+        // Post-conv fused with residual add -> cur
+        dispatch_shortconv(moe_out, L.ffn_post_conv, dummy, 0u, S.conv_ffn, cur, E, ffn_inp, true);
         cmd->barrier();
     }
 };

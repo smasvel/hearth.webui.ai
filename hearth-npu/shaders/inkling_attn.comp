@@ -1,4 +1,5 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // Inkling-2 single-dispatch GQA attention with relative-position bias, sliding window,
 // and zero sink logit (exp(s) / (1 + sum(exp(s)))).
 // Dispatch: (n_head, 1, 1), local_size_x = 128 (head_dim = 128).
@@ -53,13 +54,15 @@ void main() {
 
     for (uint ti = t_start; ti <= pos; ++ti) {
         uint kv_off = ti * kv_stride + kh * pc.head_dim;
-        float dot = qv * k_cache[kv_off + t];
-        sh[t] = dot;
-        barrier();
-        for (uint d = 64; d > 0; d >>= 1) {
-            if (t < d) sh[t] += sh[t + d];
-            barrier();
+        float dot = subgroupAdd(qv * k_cache[kv_off + t]);
+        if (gl_SubgroupInvocationID == 0u) {
+            sh[gl_SubgroupID] = dot;
         }
+        barrier();
+        float score_dot = (t < gl_NumSubgroups) ? sh[t] : 0.0;
+        score_dot = subgroupAdd(score_dot);
+        if (t == 0u) sh[0] = score_dot;
+        barrier();
         float score = sh[0] * pc.scale - sink;
         uint dist = pos - ti;
         if (dist < pc.n_extent) {
