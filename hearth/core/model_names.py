@@ -51,11 +51,11 @@ _VENDOR_PREFIX_RE = re.compile(
     re.I,
 )
 _BLOAT_SUFFIX_RE = re.compile(
-    r"(?:[-_](?:abliterated|uncensored|philadelphia[-_]?class|heretic[-_]?satellite|heretic|gguf|flm|imatrix))+$",
+    r"(?:[-_](?:gguf|flm|imatrix))+$",
     re.I,
 )
 _INLINE_BLOAT_RE = re.compile(
-    r"[-_](?:abliterated|uncensored|philadelphia[-_]?class|heretic[-_]?satellite)(?=[-_]|$)",
+    r"[-_](?:philadelphia[-_]?class)(?=[-_]|$)",
     re.I,
 )
 
@@ -112,9 +112,9 @@ def short_model_name(
     if len(cleaned) >= 3:
         candidate = cleaned
 
-    # Keep dropdown labels compact if a repo name is still unusually long.
-    if len(candidate) > 40:
-        candidate = candidate[:39].rstrip("-_ ") + "…"
+    # Keep dropdown labels compact without chopping off trailing quant/bit-width tags.
+    if len(candidate) > 64:
+        candidate = candidate[:42].rstrip("-_ ") + "…" + candidate[-21:].lstrip("-_ ")
     return candidate
 
 
