@@ -1,0 +1,150 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Dense transformer Vulkan kernels: RMSNorm, bias add, head-norm + RoPE + FP16 KV write,
+// SwiGLU (silu(gate)*up), residual add, and GPU top-256 sampling reduction.
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) buffer B0 { float b0[]; };
+layout(binding = 1, std430) buffer B1 { float b1[]; };
+layout(binding = 2, std430) buffer B2 { float b2[]; };
+layout(binding = 3, std430) buffer B3 { float b3[]; };
+
+layout(push_constant) uniform Args {
+    uint mode;
+    uint p0;
+    uint p1;
+    uint p2;
+    uint p3;
+    float f0;
+    float f1;
+    uint p4;
+} pc;
+
+shared float sh[256];
+shared uint sh_idx[16];
+
+float reduce_sum(uint t, float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sh[gl_SubgroupID] = sg;
+    barrier();
+    float tot = (t < gl_NumSubgroups) ? sh[t] : 0.0;
+    tot = subgroupAdd(tot);
+    if (t == 0u) sh[0] = tot;
+    barrier();
+    return sh[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if (pc.mode == 0u) {
+        // RMSNorm: b0=in, b1=weight, b2=out; p0=dim, f0=eps
+        uint dim = pc.p0;
+        float s = 0.0;
+        for (uint i = t; i < dim; i += 128u) {
+            float v = b0[i];
+            s += v * v;
+        }
+        float inv = inversesqrt(reduce_sum(t, s) / float(dim) + pc.f0);
+        for (uint i = t; i < dim; i += 128u) {
+            b2[i] = b0[i] * inv * b1[i];
+        }
+    } else if (pc.mode == 1u) {
+        // In-place bias add: b0[i] += b1[i]; p0=dim
+        uint idx = wg * 128u + t;
+        if (idx < pc.p0) b0[idx] += b1[idx];
+    } else if (pc.mode == 2u) {
+        // Head-wise optional RMSNorm + RoPE + optional FP16 KV write.
+        // Dispatch: (n_heads, 1, 1)
+        // b0=in/out (n_heads*head_dim), b1=head_norm_w (if p2!=0), b2=kv_cache (if p3!=0), b3=pos_buf ([0]=uint pos)
+        // p0=head_dim, p1=rope_dim (0=NoPE), p2=has_norm, p3=write_kv (0=in-place, 1=write FP16 to b2),
+        // p4=rope_type (0=interleaved, 2=neox half-split), f0=eps, f1=rope_theta
+        uint h = wg;
+        uint hd = pc.p0;
+        uint base = h * hd;
+        for (uint i = t; i < hd; i += 128u) {
+            sh[i] = b0[base + i];
+        }
+        barrier();
+        if (pc.p2 != 0u) {
+            float s = 0.0;
+            for (uint i = t; i < hd; i += 128u) s += sh[i] * sh[i];
+            float inv = inversesqrt(reduce_sum(t, s) / float(hd) + pc.f0);
+            for (uint i = t; i < hd; i += 128u) sh[i] *= inv * b1[i];
+            barrier();
+        }
+        if (pc.p1 > 0u) {
+            uint pos = floatBitsToUint(b3[0]);
+            uint rdim = pc.p1;
+            uint half_r = rdim >> 1;
+            for (uint pair = t; pair < half_r; pair += 128u) {
+                float freq = 1.0 / pow(pc.f1, float(2u * pair) / float(rdim));
+                float ang = float(pos) * freq;
+                float c = cos(ang), s = sin(ang);
+                uint i0 = (pc.p4 == 2u) ? pair : (2u * pair);
+                uint i1 = (pc.p4 == 2u) ? (pair + half_r) : (2u * pair + 1u);
+                float x0 = sh[i0], x1 = sh[i1];
+                sh[i0] = x0 * c - x1 * s;
+                sh[i1] = x0 * s + x1 * c;
+            }
+            barrier();
+        }
+        if (pc.p3 != 0u) {
+            uint pos = floatBitsToUint(b3[0]);
+            uint n_heads = gl_NumWorkGroups.x;
+            uint dst_base = (pos * (n_heads * hd) + base) >> 1;
+            uint half_hd = hd >> 1;
+            for (uint i = t; i < half_hd; i += 128u) {
+                uint packed = packHalf2x16(vec2(sh[2u * i], sh[2u * i + 1u]));
+                b2[dst_base + i] = uintBitsToFloat(packed);
+            }
+        } else {
+            for (uint i = t; i < hd; i += 128u) {
+                b0[base + i] = sh[i];
+            }
+        }
+    } else if (pc.mode == 3u) {
+        // SwiGLU: b2[i] = silu(b0[i]) * b1[i]; p0=dim
+        uint idx = wg * 128u + t;
+        if (idx < pc.p0) {
+            float g = b0[idx];
+            b2[idx] = (g / (1.0 + exp(-g))) * b1[idx];
+        }
+    } else if (pc.mode == 4u) {
+        // Residual add: b0[i] += b1[i]; p0=dim
+        uint idx = wg * 128u + t;
+        if (idx < pc.p0) b0[idx] += b1[idx];
+    } else if (pc.mode == 5u) {
+        // Strided GPU top-256 reduction: dispatch(256, 1, 1)
+        // b0=logits (p0=vocab), b1=out_vals (256), b2=out_ids_as_float (256)
+        float best_v = -1e30;
+        uint best_i = 0u;
+        uint stride = 256u * 128u;
+        for (uint i = wg * 128u + t; i < pc.p0; i += stride) {
+            float v = b0[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        float sg_max = subgroupMax(best_v);
+        if (best_v == sg_max) {
+            sh[gl_SubgroupID] = best_v;
+            sh_idx[gl_SubgroupID] = best_i;
+        }
+        barrier();
+        if (t == 0u) {
+            float g_max = sh[0];
+            uint g_idx = sh_idx[0];
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+                if (sh[s] > g_max) {
+                    g_max = sh[s];
+                    g_idx = sh_idx[s];
+                }
+            }
+            b1[wg] = g_max;
+            b2[wg] = uintBitsToFloat(g_idx);
+        }
+    }
+}

@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Single-dispatch FP16 GQA attention for dense_transformer (supports head_dim up to 256,
+// optional sliding window, and optional fused per-head sigmoid attn_gate).
+// Dispatch: (n_heads, 1, 1), local_size_x = 128.
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) readonly buffer QBuf { float q[]; };
+layout(binding = 1, std430) readonly buffer KCache { uint k_cache[]; }; // FP16 packed
+layout(binding = 2, std430) readonly buffer VCache { uint v_cache[]; }; // FP16 packed
+layout(binding = 3, std430) readonly buffer GateBuf { float gate[]; };  // optional attn_gate
+layout(binding = 4, std430) readonly buffer PosBuf { float pos_buf[]; };
+layout(binding = 5, std430) writeonly buffer OutBuf { float out_h[]; };
+
+layout(push_constant) uniform Args {
+    uint n_head;
+    uint n_kv;
+    uint head_dim;
+    uint swa_win;   // 0 = full causal
+    uint has_gate;  // 1 = multiply by sigmoid(gate)
+    float scale;
+} pc;
+
+shared float sh[16];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint pos = floatBitsToUint(pos_buf[0]);
+    uint rep = pc.n_head / pc.n_kv;
+    uint kh = h / rep;
+    uint hd = pc.head_dim;
+    uint kv_stride_u32 = (pc.n_kv * hd) >> 1;
+    uint hd_u32 = hd >> 1;
+
+    // Support head_dim = 64, 128, or 256 (up to 2 elements per thread)
+    float q0 = (t < hd) ? q[h * hd + t] : 0.0;
+    float q1 = (t + 128u < hd) ? q[h * hd + t + 128u] : 0.0;
+
+    uint t_start = 0u;
+    if (pc.swa_win > 0u && pos >= pc.swa_win) {
+        t_start = pos - pc.swa_win + 1u;
+    }
+
+    float m_val = -1e30;
+    float l_val = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    uint t0_u32 = t >> 1;
+    bool t0_odd = (t & 1u) != 0u;
+    uint t1_u32 = (t + 128u) >> 1;
+
+    for (uint ti = t_start; ti <= pos; ++ti) {
+        uint kv_base = ti * kv_stride_u32 + kh * hd_u32;
+        float dot = 0.0;
+        if (t < hd) {
+            vec2 kp = unpackHalf2x16(k_cache[kv_base + t0_u32]);
+            dot += q0 * (t0_odd ? kp.y : kp.x);
+        }
+        if (t + 128u < hd) {
+            vec2 kp = unpackHalf2x16(k_cache[kv_base + t1_u32]);
+            dot += q1 * (t0_odd ? kp.y : kp.x);
+        }
+        float sg = subgroupAdd(dot);
+        if (gl_SubgroupInvocationID == 0u) sh[gl_SubgroupID] = sg;
+        barrier();
+        float sdot = (t < gl_NumSubgroups) ? sh[t] : 0.0;
+        sdot = subgroupAdd(sdot);
+        if (t == 0u) sh[0] = sdot;
+        barrier();
+
+        float score = sh[0] * pc.scale;
+        float new_m = max(m_val, score);
+        float exp_old = (l_val > 0.0) ? exp(m_val - new_m) : 0.0;
+        float exp_cur = exp(score - new_m);
+        l_val = l_val * exp_old + exp_cur;
+        if (t < hd) {
+            vec2 vp = unpackHalf2x16(v_cache[kv_base + t0_u32]);
+            acc0 = acc0 * exp_old + exp_cur * (t0_odd ? vp.y : vp.x);
+        }
+        if (t + 128u < hd) {
+            vec2 vp = unpackHalf2x16(v_cache[kv_base + t1_u32]);
+            acc1 = acc1 * exp_old + exp_cur * (t0_odd ? vp.y : vp.x);
+        }
+        m_val = new_m;
+    }
+
+    float inv_l = 1.0 / (l_val + 1e-12);
+    if (t < hd) {
+        float v = acc0 * inv_l;
+        if (pc.has_gate != 0u) v /= (1.0 + exp(-gate[h * hd + t]));
+        out_h[h * hd + t] = v;
+    }
+    if (t + 128u < hd) {
+        float v = acc1 * inv_l;
+        if (pc.has_gate != 0u) v /= (1.0 + exp(-gate[h * hd + t + 128u]));
+        out_h[h * hd + t + 128u] = v;
+    }
+}

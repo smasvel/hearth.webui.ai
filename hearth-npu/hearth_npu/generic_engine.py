@@ -420,6 +420,7 @@ class GenericNpuEngine:
         self._tokenizer: Qwen4Tokenizer | None = None
         self._sf: Any = None
         self._loaded_context_length: int | None = None
+        self._dense_gpu_ctx: ctypes.c_void_p | None = None
         self._weights_cache: dict[str, np.ndarray] = {}
         self._f32_cache: dict[str, np.ndarray] = {}
         self._weights_cache_bytes: int = 0
@@ -532,13 +533,156 @@ class GenericNpuEngine:
             elif self._tokenizer is None and self.gguf_path is None:
                 self._tokenizer = Qwen4Tokenizer(self.tok_path)
             self._loaded_context_length = target_ctx
+            if (
+                cfg.get("model_type") == "dense_transformer"
+                and os.environ.get("HEARTH_NPU_GPU_DECODE", "1") != "0"
+            ):
+                self._init_dense_gpu_runner(min(target_ctx, 32768))
             return {
                 "loaded": True,
-                "backend": f"generic_npu_{cfg.get('model_type', 'dense')}",
+                "backend": "dense_vulkan_gpu" if self._dense_gpu_ctx else f"generic_npu_{cfg.get('model_type', 'dense')}",
                 "load_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "loaded_context_length": target_ctx,
                 "max_context_length": max_ctx,
             }
+
+    def _init_dense_gpu_runner(self, max_ctx: int) -> None:
+        lib = self.npu._lib
+        if lib is None or not hasattr(lib, "hearth_dense_create"):
+            return
+        if self._dense_gpu_ctx is not None:
+            lib.hearth_dense_destroy(self._dense_gpu_ctx)
+            self._dense_gpu_ctx = None
+        cfg = self._config
+        n_layers = int(cfg["num_hidden_layers"])
+        head_dim = int(cfg["head_dim"])
+        if head_dim > 256 or (head_dim % 2) != 0:
+            return
+        lib.hearth_dense_create.restype = ctypes.c_void_p
+        lib.hearth_dense_create.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ]
+        lib.hearth_dense_destroy.argtypes = [ctypes.c_void_p]
+        lib.hearth_dense_destroy.restype = None
+        lib.hearth_dense_set_global_weights.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.hearth_dense_set_global_weights.restype = ctypes.c_int
+        lib.hearth_dense_set_layer_weights.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int,
+        ]
+        lib.hearth_dense_set_layer_weights.restype = ctypes.c_int
+        lib.hearth_dense_finalize.argtypes = [ctypes.c_void_p]
+        lib.hearth_dense_finalize.restype = ctypes.c_int
+        lib.hearth_dense_step_topk.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.hearth_dense_step_topk.restype = ctypes.c_int
+
+        source_arch = str(cfg.get("source_architecture") or "").strip().lower()
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        post_eps = float(cfg.get("post_norm_eps") or (1e-8 if source_arch == "muse-glimmer" else eps))
+        rope_theta = float(cfg.get("rope_theta", 10000.0))
+        rope_type_str = _infer_rope_type(cfg)
+        rope_type_int = 2 if rope_type_str == "neox" else 0
+        vocab_size = int(cfg.get("vocab_size_unpadded") or cfg["vocab_size"])
+
+        ctx = lib.hearth_dense_create(
+            int(cfg["hidden_size"]), n_layers, int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]),
+            head_dim, int(cfg["intermediate_size"]), vocab_size, int(max_ctx),
+            rope_type_int, eps, post_eps, rope_theta,
+        )
+        if not ctx:
+            return
+
+        def _f32(key: str) -> tuple[np.ndarray | None, int]:
+            if key not in self._available_keys:
+                return None, 0
+            arr = np.ascontiguousarray(self._get_f32(key), dtype=np.float32)
+            return arr, int(arr.ctypes.data)
+
+        def _q8(key: str) -> tuple[np.ndarray | None, int, int, int]:
+            if key not in self._available_keys:
+                return None, 0, 0, 0
+            w = self._get_tensor(key)
+            if w.ndim != 3 or w.shape[2] != 8704:
+                raise RuntimeError(f"Non-Q8NX weight {key} shape={w.shape}")
+            wc = np.ascontiguousarray(w)
+            return wc, int(wc.ctypes.data), int(wc.shape[0]), int(wc.shape[1])
+
+        try:
+            fn_a, fn_p = _f32("model.norm.weight")
+            lm_key = "lm_head.weight" if "lm_head.weight" in self._available_keys else "model.embed_tokens.weight"
+            lm_a, lm_p, lm_rb, lm_kc = _q8(lm_key)
+            if lib.hearth_dense_set_global_weights(ctx, fn_p, lm_p, lm_rb, lm_kc) != 0:
+                raise RuntimeError("set_global_weights failed")
+
+            sw = int(cfg.get("sliding_window", 0) or 0)
+            pattern = int(cfg.get("sliding_window_pattern", 0) or 0)
+            nope_global = bool(cfg.get("nope_global_layers", source_arch == "muse-glimmer"))
+            base_rope_dim = int(cfg.get("rope_dim", head_dim))
+
+            for il in range(n_layers):
+                p = f"model.layers.{il}"
+                keep: list[Any] = []
+                an_a, an_p = _f32(f"{p}.attn_norm.weight"); keep.append(an_a)
+                ffn_n_k = f"{p}.ffn_norm.weight" if f"{p}.ffn_norm.weight" in self._available_keys else f"{p}.post_attention_norm.weight"
+                fnm_a, fnm_p = _f32(ffn_n_k); keep.append(fnm_a)
+                pan_a, pan_p = _f32(f"{p}.post_attention_norm.weight"); keep.append(pan_a)
+                pfn_a, pfn_p = _f32(f"{p}.post_ffw_norm.weight"); keep.append(pfn_a)
+
+                aq = _q8(f"{p}.attn_q.weight"); keep.append(aq[0])
+                ak = _q8(f"{p}.attn_k.weight"); keep.append(ak[0])
+                av = _q8(f"{p}.attn_v.weight"); keep.append(av[0])
+                ag = _q8(f"{p}.attn_gate.weight"); keep.append(ag[0])
+                ao = _q8(f"{p}.attn_output.weight"); keep.append(ao[0])
+
+                qb_a, qb_p = _f32(f"{p}.attn_q.bias"); keep.append(qb_a)
+                kb_a, kb_p = _f32(f"{p}.attn_k.bias"); keep.append(kb_a)
+                vb_a, vb_p = _f32(f"{p}.attn_v.bias"); keep.append(vb_a)
+                qn_a, qn_p = _f32(f"{p}.attn_q_norm.weight"); keep.append(qn_a)
+                kn_a, kn_p = _f32(f"{p}.attn_k_norm.weight"); keep.append(kn_a)
+
+                fg = _q8(f"{p}.ffn_gate.weight"); keep.append(fg[0])
+                fu = _q8(f"{p}.ffn_up.weight"); keep.append(fu[0])
+                fd = _q8(f"{p}.ffn_down.weight"); keep.append(fd[0])
+
+                is_global = sw > 0 and pattern > 0 and ((il + 1) % pattern) == 0
+                swa_w = sw if (sw > 0 and pattern > 0 and not is_global) else 0
+                rdim = 0 if (nope_global and is_global) else base_rope_dim
+
+                rc = lib.hearth_dense_set_layer_weights(
+                    ctx, il,
+                    an_p, fnm_p, pan_p, pfn_p,
+                    aq[1], aq[2], aq[3], ak[1], ak[2], ak[3], av[1], av[2], av[3],
+                    ag[1], ag[2], ag[3], ao[1], ao[2], ao[3],
+                    qb_p, kb_p, vb_p, qn_p, kn_p,
+                    fg[1], fg[2], fg[3], fu[1], fu[2], fu[3], fd[1], fd[2], fd[3],
+                    swa_w, rdim,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"set_layer_weights({il}) failed")
+
+            if lib.hearth_dense_finalize(ctx) != 0:
+                raise RuntimeError("finalize failed")
+            self._dense_gpu_ctx = ctx
+        except Exception:
+            lib.hearth_dense_destroy(ctx)
+            self._dense_gpu_ctx = None
 
     def request_cancel(self) -> None:
         """Signal any active generation or prefill on this runner to stop cleanly."""
@@ -547,6 +691,9 @@ class GenericNpuEngine:
     def close(self) -> None:
         self._cancel_event.set()
         with self._lock:
+            if self._dense_gpu_ctx is not None and self.npu._lib is not None:
+                self.npu._lib.hearth_dense_destroy(self._dense_gpu_ctx)
+                self._dense_gpu_ctx = None
             self._weights_cache.clear()
             self._f32_cache.clear()
             self._weights_cache_bytes = 0
@@ -1376,6 +1523,100 @@ class GenericNpuEngine:
                 )
             effective_max_tokens = min(max(1, int(max_tokens)), max(1, ctx_limit - len(prompt_ids)))
             rng = np.random.default_rng(seed)
+
+            if self._dense_gpu_ctx is not None and self.npu._lib is not None:
+                lib = self.npu._lib
+                topk_vals = np.empty((256,), dtype=np.float32)
+                topk_ids = np.empty((256,), dtype=np.uint32)
+                t_pre0 = time.perf_counter()
+                emb_rows = (
+                    self._sf.get_embedding_rows(prompt_ids)
+                    if hasattr(self._sf, "get_embedding_rows")
+                    else np.ascontiguousarray(self._get_tensor("model.embed_tokens.weight")[prompt_ids], dtype=np.float32)
+                )
+                n_p = len(prompt_ids)
+                for idx_p in range(n_p):
+                    row_f32 = np.ascontiguousarray(emb_rows[idx_p], dtype=np.float32)
+                    want_log = 1 if idx_p == n_p - 1 else 0
+                    rc = lib.hearth_dense_step_topk(
+                        self._dense_gpu_ctx, int(row_f32.ctypes.data), idx_p, want_log,
+                        int(topk_vals.ctypes.data) if want_log else 0,
+                        int(topk_ids.ctypes.data) if want_log else 0,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"hearth_dense_step_topk prefill failed at pos={idx_p}")
+                prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
+
+                generated_ids: list[int] = []
+                prev_text = ""
+                finish_reason = "length"
+                t_dec0 = time.perf_counter()
+                pos = n_p
+                emb_tbl = None if hasattr(self._sf, "get_embedding_rows") else self._get_tensor("model.embed_tokens.weight")
+                for step in range(effective_max_tokens):
+                    if self._cancel_event.is_set():
+                        finish_reason = "cancelled"
+                        break
+                    vals = topk_vals.copy()
+                    if repetition_penalty != 1.0 and generated_ids:
+                        recent_set = set(generated_ids[-64:])
+                        for ci in range(256):
+                            if int(topk_ids[ci]) in recent_set:
+                                vals[ci] = vals[ci] / repetition_penalty if vals[ci] > 0 else vals[ci] * repetition_penalty
+                    if temperature <= 0.0:
+                        next_id = int(topk_ids[int(np.argmax(vals))])
+                    else:
+                        idx_sel = sample_next_token(
+                            vals, temperature=temperature, top_k=min(top_k, 256), top_p=top_p,
+                            repetition_penalty=1.0, frequency_penalty=0.0, presence_penalty=0.0,
+                            recent_tokens=[], rng=rng,
+                        )
+                        next_id = int(topk_ids[idx_sel])
+                    if next_id in tok.stop_token_ids:
+                        finish_reason = "stop"
+                        break
+                    generated_ids.append(next_id)
+                    full_text = tok.decode(generated_ids, skip_special=True)
+                    delta = full_text[len(prev_text):]
+                    prev_text = full_text
+                    if delta:
+                        yield {"type": "token", "step": step, "token_id": next_id, "text": delta}
+                    if step + 1 >= effective_max_tokens or self._cancel_event.is_set():
+                        break
+                    row_f32 = (
+                        np.ascontiguousarray(self._sf.get_embedding_rows([next_id])[0], dtype=np.float32)
+                        if emb_tbl is None
+                        else np.ascontiguousarray(emb_tbl[int(next_id) % emb_tbl.shape[0]], dtype=np.float32)
+                    )
+                    rc = lib.hearth_dense_step_topk(
+                        self._dense_gpu_ctx, int(row_f32.ctypes.data), pos, 1,
+                        int(topk_vals.ctypes.data), int(topk_ids.ctypes.data),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"hearth_dense_step_topk decode failed at pos={pos}")
+                    pos += 1
+
+                decode_ms = (time.perf_counter() - t_dec0) * 1000.0
+                gen_count = len(generated_ids)
+                yield {
+                    "type": "done",
+                    "finish_reason": finish_reason,
+                    "text": prev_text,
+                    "generated_ids": generated_ids,
+                    "usage": {
+                        "prompt_tokens": n_p,
+                        "completion_tokens": gen_count,
+                        "total_tokens": n_p + gen_count,
+                    },
+                    "timings": {
+                        "backend": "dense_vulkan_gpu",
+                        "prefill_ms": round(prefill_ms, 2),
+                        "prefill_tok_per_s": round(n_p / max(prefill_ms / 1000.0, 1e-6), 3),
+                        "decode_ms": round(decode_ms, 2),
+                        "decode_tok_per_s": round(gen_count / max(decode_ms / 1000.0, 1e-6), 3),
+                    },
+                }
+                return
 
             t_prefill0 = time.perf_counter()
             prefill_npu_ms = 0.0
