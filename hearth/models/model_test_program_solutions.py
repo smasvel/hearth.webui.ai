@@ -66,7 +66,7 @@ def _make(
         "suite": "coding_ext",
         "stream": False,
         "prompt": prompt,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "validator": _v_code(req_all, req_groups, min_chars=min_chars),
         "validator_error": f"Program solution failed {cid} structural/language checks.",
     }

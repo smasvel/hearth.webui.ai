@@ -38,7 +38,7 @@ def _pack(label: str, specs: list[tuple[str, str, str, tuple[str, ...], tuple[tu
             "suite": "coding_ext",
             "stream": False,
             "prompt": prompt,
-            "max_tokens": 1024,
+            "max_tokens": 2048,
             "validator": _v_code(ra, rg),
             "validator_error": f"Native program solution failed {cid} validation.",
         }

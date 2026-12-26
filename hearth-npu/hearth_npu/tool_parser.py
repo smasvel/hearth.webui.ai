@@ -20,6 +20,7 @@ Supports both:
 """
 from __future__ import annotations
 
+import ast
 import json
 import re
 from typing import Any
@@ -79,7 +80,10 @@ def _coerce_param_value(raw: str, prop_schema: dict[str, Any] | None) -> Any:
                 return val
     if expected == "number":
         try:
-            return float(stripped)
+            f = float(stripped)
+            if f.is_integer() and "." not in stripped and "e" not in stripped.lower():
+                return int(f)
+            return f
         except ValueError:
             return val
     if expected == "boolean":
@@ -90,14 +94,15 @@ def _coerce_param_value(raw: str, prop_schema: dict[str, Any] | None) -> Any:
             return False
         return val
     if expected in ("array", "object"):
-        try:
-            parsed = json.loads(stripped)
-            if (expected == "array" and isinstance(parsed, list)) or (
-                expected == "object" and isinstance(parsed, dict)
-            ):
-                return parsed
-        except ValueError:
-            pass
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                parsed = loader(stripped)
+                if (expected == "array" and isinstance(parsed, list)) or (
+                    expected == "object" and isinstance(parsed, dict)
+                ):
+                    return parsed
+            except (ValueError, SyntaxError):
+                pass
         return val
     return val
 

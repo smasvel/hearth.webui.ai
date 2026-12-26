@@ -587,7 +587,7 @@ def build_cross_ecosystem_challenges(label: str) -> list[dict[str, Any]]:
                 "suite": "coding_ext",
                 "stream": False,
                 "prompt": prompt,
-                "max_tokens": 1024,
+                "max_tokens": 2048,
                 "validator": _v_code((), groups, min_chars=50),
                 "validator_error": f"{lang_name} program solution failed {cid} language/structure validation.",
             })
