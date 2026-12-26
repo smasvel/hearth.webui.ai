@@ -2,16 +2,19 @@
 
 **A self-hosted workspace for local AI chat, model evaluation, and coding agents — including [Hearth-NPU](#hearth-npu-custom-c-kernels), a built-from-scratch C++20 and MLIR-AIE kernel runtime for AMD Ryzen AI XDNA2 NPUs.**
 
-> **Live GPU Benchmark (AMD Radeon AI PRO R9700 + Ryzen AI 9 HX 470):** Identical 128-token prompt (`temperature=0`, 3 runs) across all four local backends on `Qwen4-35B-A3B`:
+> **Live GPU Benchmark (AMD Radeon AI PRO R9700 + Ryzen AI 9 HX 470):** Identical 128-token prompt (`temperature=0`, 3 runs) across all backends and Hearth-NPU architectures:
 >
-> | Backend | Model / Config | Median Decode | Peak Decode |
+> | Model | Backend / Path | Median Decode | Peak Decode |
 > |---|---|---|---|
-> | **Hearth-NPU** (`cpp_vulkan_gpu`) | `Qwen4-35B-A3B-NPU2` (100k ctx) | **84.23 tok/s** | **92.03 tok/s** |
-> | **`llama.cpp`** (`b12977`, `-ngl 99`) | `Qwen4-35B-A3B-Q4_K_M` (32k ctx) | **87.19 tok/s** | **89.30 tok/s** |
-> | **Lemonade** (`llamacpp` recipe) | `Qwen4-35B-A3B-NVFP4-MTP-LOW` | **74.93 tok/s** | **88.71 tok/s** |
-> | **LM Studio** (`--gpu max`) | `Qwen4-35B-A3B-Q4_K_M` (32k ctx) | **71.53 tok/s** | **80.57 tok/s** |
-| **Hearth-NPU** (`inkling2_vulkan_gpu`) | `Inkling-2-Mini-UD-Q4_K_M-NPU2` (48 looped layers) | **44.07 tok/s** | **44.07 tok/s** |
-| **`llama.cpp`** (`b12977`, `-ngl 99`) | `Inkling-2-Mini-UD-Q4_K_M` (32k ctx) | **41.69 tok/s** | **41.85 tok/s** |
+> | `Qwen3.8-2B-Q8_0` | **Hearth-NPU** (`qwen35_vulkan_gpu`) | **160.3 tok/s** | **164.13 tok/s** (`211.2 tok/s` prefill) |
+> | `Qwen3.8-2B-Q8_0` | `llama.cpp` (`b12977`, `-ngl 99`) | 146.84 tok/s | 147.68 tok/s |
+> | `Qwen4-35B-A3B` | **Hearth-NPU** (`cpp_vulkan_gpu`, 100k ctx) | **86.68 tok/s** | **92.03 tok/s** |
+> | `Qwen4-35B-A3B` | `llama.cpp` (`b12977`, `-ngl 99`, 32k ctx) | 87.19 tok/s | 89.30 tok/s |
+> | `Qwen4-35B-A3B` | Lemonade (`llamacpp` recipe, NVFP4-MTP) | 74.93 tok/s | 88.71 tok/s |
+> | `Qwen4-35B-A3B` | LM Studio (`--gpu max`, 32k ctx) | 71.53 tok/s | 80.57 tok/s |
+> | `Ornith-1.5-9B-Q4_K_M` | **Hearth-NPU** (`qwen35_vulkan_gpu`, 32L) | **54.63 tok/s** | **55.38 tok/s** (`63.1 tok/s` prefill) |
+> | `Inkling-2-Mini-UD-Q4_K_M` | **Hearth-NPU** (`inkling2_vulkan_gpu`, 48L, 32k FP16 KV) | **44.07 tok/s** | **44.07 tok/s** (`54.5 tok/s` prefill) |
+> | `Inkling-2-Mini-UD-Q4_K_M` | `llama.cpp` (`b12977`, `-ngl 99`, 32k ctx) | 41.69 tok/s | 41.85 tok/s |
 
 [Install Hearth](#installation) · [Features](#features) ·
 [Supported backends](#supported-model-backends) ·
