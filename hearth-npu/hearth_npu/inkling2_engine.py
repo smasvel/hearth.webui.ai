@@ -287,6 +287,10 @@ class Inkling2NpuEngine:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.hearth_inkling2_step_topk.restype = ctypes.c_int
+        lib.hearth_inkling2_prefill_topk.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.hearth_inkling2_prefill_topk.restype = ctypes.c_int
 
         vocab_unpadded = int(cfg.get("vocab_size_unpadded") or cfg["vocab_size"])
         vocab_size = vocab_unpadded
@@ -827,22 +831,19 @@ class Inkling2NpuEngine:
                 lib.hearth_inkling2_reset_state(self._gpu_ctx)
                 topk_vals = np.empty((256,), dtype=np.float32)
                 topk_ids = np.empty((256,), dtype=np.uint32)
-                emb_rows = (
+                emb_rows = np.ascontiguousarray(
                     self._sf.get_embedding_rows(prompt_ids)
                     if hasattr(self._sf, "get_embedding_rows")
-                    else np.ascontiguousarray(self._t("model.embed_tokens.weight")[prompt_ids], dtype=np.float32)
+                    else self._t("model.embed_tokens.weight")[prompt_ids],
+                    dtype=np.float32,
                 )
                 n_p = len(prompt_ids)
-                for idx_p in range(n_p):
-                    row_f32 = np.ascontiguousarray(emb_rows[idx_p], dtype=np.float32)
-                    want_log = 1 if idx_p == n_p - 1 else 0
-                    rc = lib.hearth_inkling2_step_topk(
-                        self._gpu_ctx, int(row_f32.ctypes.data), idx_p, want_log,
-                        int(topk_vals.ctypes.data) if want_log else 0,
-                        int(topk_ids.ctypes.data) if want_log else 0,
-                    )
-                    if rc != 0:
-                        raise RuntimeError(f"hearth_inkling2_step_topk prefill failed at pos={idx_p}")
+                rc = lib.hearth_inkling2_prefill_topk(
+                    self._gpu_ctx, int(emb_rows.ctypes.data), n_p, 0,
+                    int(topk_vals.ctypes.data), int(topk_ids.ctypes.data),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"hearth_inkling2_prefill_topk failed rc={rc}")
                 logits = None
             else:
                 state = self._new_state()

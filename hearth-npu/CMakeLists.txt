@@ -23,7 +23,7 @@ if(Vulkan_FOUND AND GLSLC_EXECUTABLE)
     set(HEARTH_VK_SHADERS q8nx_gemm q8nx_gemv q4k_gemv q4k_moe_gate_up q4k_moe_down
         deltanet_conv_norm deltanet_recurrence qwen_matvec qwen_mix qwen_route qwen_experts
         qwen_ple qwen_attention qwen_index qwen_select qwen_scores qwen_context qwen_gemv
-        inkling_ops inkling_attn inkling_moe dense_ops dense_attn qwen35_deltanet)
+        inkling_ops inkling_attn inkling_moe dense_ops dense_attn qwen35_deltanet std_moe)
     set(HEARTH_VK_SPV_OUTPUTS)
     foreach(SH ${HEARTH_VK_SHADERS})
         set(SOURCE_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SH}.comp")

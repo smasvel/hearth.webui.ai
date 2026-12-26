@@ -4,7 +4,7 @@
 class Qwen4Gpu {
     using Buffer = DecodeCommands::Buffer;
     DecodeCommands cmd;
-    Buffer residual{}, normed{}, low{}, gate{}, cur{}, result{}, logits{};
+    Buffer residual{}, normed{}, low{}, gate{}, cur{}, result{}, logits{}, topk_vals{}, topk_ids{}, dummy{};
     Buffer qkv{}, z{}, conv{}, gated{}, ple_input{}, ple_history{}, position{};
     Buffer router{}, routes{}, expert_gate{}, expert_up{}, hidden{}, expert_down{}, shared_down{};
     Buffer scores{}, index_scores{}, selected{}, index_grid{};
@@ -195,7 +195,10 @@ public:
         gate = floats(kHcDim);
         cur = floats(kHidden);
         result = floats(kHidden);
-        logits = cmd.allocate(kVocabSize*sizeof(float), nullptr, true);
+        logits = floats(kVocabSize);
+        topk_vals = cmd.allocate(256u * sizeof(float), nullptr, true);
+        topk_ids = cmd.allocate(256u * sizeof(uint32_t), nullptr, true);
+        dummy = floats(16);
         qkv = floats(9856);
         z = floats(4096);
         conv = floats(8192);
@@ -228,6 +231,9 @@ public:
         cmd.begin_head();
         mix(output_norm, output_down, output_up, true);
         q8(lm_head, 7760, 8, cur, logits);
+        cmd.barrier();
+        cmd.dispatch("dense_ops", {logits, topk_vals, topk_ids, dummy},
+                     {5u, uint32_t(kVocabSize), 0u, 0u, 0u, 0u, 0u, 0u}, 256u);
         cmd.finish();
         record_prompt_experts();
     }
@@ -310,7 +316,14 @@ public:
         const auto start = std::chrono::steady_clock::now();
         cmd.run(out != nullptr);
         host_current = false;
-        if (out) std::memcpy(out, logits.mapped, logits.bytes);
+        if (out) {
+            std::fill_n(out, kVocabSize, -1e30f);
+            const auto *tv = static_cast<const float *>(topk_vals.mapped);
+            const auto *ti = static_cast<const uint32_t *>(topk_ids.mapped);
+            for (int i = 0; i < 256; ++i) {
+                if (ti[i] < uint32_t(kVocabSize)) out[ti[i]] = tv[i];
+            }
+        }
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
 };

@@ -605,6 +605,10 @@ class GenericNpuEngine:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.hearth_qwen35_step_topk.restype = ctypes.c_int
+        lib.hearth_qwen35_prefill_topk.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.hearth_qwen35_prefill_topk.restype = ctypes.c_int
 
         eps = float(cfg.get("rms_norm_eps", 1e-6))
         rope_theta = float(cfg.get("rope_theta", 10000000.0))
@@ -754,6 +758,10 @@ class GenericNpuEngine:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.hearth_dense_step_topk.restype = ctypes.c_int
+        lib.hearth_dense_prefill_topk.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.hearth_dense_prefill_topk.restype = ctypes.c_int
 
         source_arch = str(cfg.get("source_architecture") or "").strip().lower()
         eps = float(cfg.get("rms_norm_eps", 1e-6))
@@ -1699,22 +1707,20 @@ class GenericNpuEngine:
                 topk_vals = np.empty((256,), dtype=np.float32)
                 topk_ids = np.empty((256,), dtype=np.uint32)
                 t_pre0 = time.perf_counter()
-                emb_rows = (
+                prefill_fn = lib.hearth_qwen35_prefill_topk if is_q35 else lib.hearth_dense_prefill_topk
+                emb_rows = np.ascontiguousarray(
                     self._sf.get_embedding_rows(prompt_ids)
                     if hasattr(self._sf, "get_embedding_rows")
-                    else np.ascontiguousarray(self._get_tensor("model.embed_tokens.weight")[prompt_ids], dtype=np.float32)
+                    else self._get_tensor("model.embed_tokens.weight")[prompt_ids],
+                    dtype=np.float32,
                 )
                 n_p = len(prompt_ids)
-                for idx_p in range(n_p):
-                    row_f32 = np.ascontiguousarray(emb_rows[idx_p], dtype=np.float32)
-                    want_log = 1 if idx_p == n_p - 1 else 0
-                    rc = step_fn(
-                        gpu_ctx, int(row_f32.ctypes.data), idx_p, want_log,
-                        int(topk_vals.ctypes.data) if want_log else 0,
-                        int(topk_ids.ctypes.data) if want_log else 0,
-                    )
-                    if rc != 0:
-                        raise RuntimeError(f"GPU prefill step failed at pos={idx_p}")
+                rc = prefill_fn(
+                    gpu_ctx, int(emb_rows.ctypes.data), n_p, 0,
+                    int(topk_vals.ctypes.data), int(topk_ids.ctypes.data),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"GPU prefill_topk failed rc={rc}")
                 prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
 
                 generated_ids: list[int] = []

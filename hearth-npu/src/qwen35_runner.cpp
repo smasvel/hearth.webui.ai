@@ -452,5 +452,33 @@ int hearth_qwen35_step_topk(
     }
 }
 
+int hearth_qwen35_prefill_topk(
+    hearth_qwen35_ctx *ctx,
+    const float *embeds_f32, int n_tokens, int start_pos,
+    float *out_vals, uint32_t *out_ids
+) {
+    if (!ctx || !ctx->finalized || n_tokens <= 0 || start_pos < 0 || start_pos + n_tokens > ctx->max_context) return -1;
+    try {
+        const size_t E = size_t(ctx->hidden_size);
+        for (int i = 0; i < n_tokens; ++i) {
+            const int pos = start_pos + i;
+            const bool last = (i == n_tokens - 1);
+            std::memcpy(ctx->x_buf.mapped, embeds_f32 + size_t(i) * E, E * sizeof(float));
+            auto *pb = static_cast<float *>(ctx->pos_buf.mapped);
+            uint32_t upos = uint32_t(pos);
+            std::memcpy(&pb[0], &upos, sizeof(uint32_t));
+            ctx->cmd->run(last);
+        }
+        if (out_vals && out_ids) {
+            std::memcpy(out_vals, ctx->topk_vals.mapped, 256u * sizeof(float));
+            std::memcpy(out_ids, ctx->topk_ids.mapped, 256u * sizeof(uint32_t));
+        }
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[hearth-npu] Qwen35Gpu prefill_topk failed: %s\n", e.what());
+        return -1;
+    }
+}
+
 } // extern "C"
 #endif // HEARTH_NPU_HAS_VULKAN

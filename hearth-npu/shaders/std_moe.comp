@@ -1,0 +1,168 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Standard MoE Vulkan kernel for Qwen3-MoE (qwen3moe) and Mixtral (mixtral):
+// mode 0: Softmax top-K router (n_exp <= 256, n_used <= 16)
+// mode 1: Expert gate/up GEMV (Q4_K type 12 / Q8_0 type 8) + fused SwiGLU -> hidden
+// mode 2: Expert down GEMV + weighted sum -> moe_out
+layout(local_size_x = 32) in;
+
+layout(binding = 0, std430) buffer B0 { uint u0[]; };
+layout(binding = 1, std430) buffer B1 { float f1[]; };
+layout(binding = 2, std430) buffer B2 { float f2[]; };
+layout(binding = 3, std430) buffer B3 { uint u3[]; };
+layout(binding = 4, std430) buffer B4 { float f4[]; };
+
+layout(push_constant) uniform Args {
+    uint mode;      // 0=route, 1=gate+up+SwiGLU, 2=down+accum
+    uint out_dim;   // mode 0: n_exp; mode 1: n_ff; mode 2: n_embd
+    uint in_dim;    // mode 0: n_used; mode 1: n_embd; mode 2: n_ff
+    uint ggml_type; // 12=Q4_K, 8=Q8_0
+    uint renorm;    // mode 0: 1=renormalize top-K weights
+    uint n_used;    // mode 2: active expert count
+    uint row_bytes; // bytes per row in u0 (and u3)
+    uint pad0;
+} pc;
+
+shared float sh_logits[256];
+
+uint read_u8_0(uint byte_off) {
+    uint w = u0[byte_off >> 2];
+    return (w >> ((byte_off & 3u) << 3)) & 0xFFu;
+}
+uint read_u16_0(uint byte_off) { return read_u8_0(byte_off) | (read_u8_0(byte_off + 1u) << 8); }
+
+uint read_u8_3(uint byte_off) {
+    uint w = u3[byte_off >> 2];
+    return (w >> ((byte_off & 3u) << 3)) & 0xFFu;
+}
+uint read_u16_3(uint byte_off) { return read_u8_3(byte_off) | (read_u8_3(byte_off + 1u) << 8); }
+
+float dot_q4k_0(uint row_base, uint in_dim, uint x_off) {
+    uint t = gl_LocalInvocationID.x;
+    uint nb = in_dim / 256u;
+    uint n_sub = nb * 4u;
+    float acc = 0.0;
+    for (uint sg = t; sg < n_sub; sg += 32u) {
+        uint b = sg >> 2;
+        uint j = sg & 3u;
+        uint bo = row_base + b * 144u;
+        float d = unpackHalf2x16(read_u16_0(bo)).x;
+        float dmin = unpackHalf2x16(read_u16_0(bo + 2u)).x;
+        uint sc_off = bo + 4u;
+        uint qs_off = bo + 16u;
+        uint xb = x_off + b * 256u;
+        uint is0 = j * 2u, is1 = j * 2u + 1u;
+        uint sc0 = (is0 < 4u) ? (read_u8_0(sc_off + is0) & 63u)
+                              : ((read_u8_0(sc_off + is0 + 4u) & 0xFu) | ((read_u8_0(sc_off + is0 - 4u) >> 6) << 4));
+        uint mn0 = (is0 < 4u) ? (read_u8_0(sc_off + is0 + 4u) & 63u)
+                              : ((read_u8_0(sc_off + is0 + 4u) >> 4) | ((read_u8_0(sc_off + is0) >> 6) << 4));
+        uint sc1 = (is1 < 4u) ? (read_u8_0(sc_off + is1) & 63u)
+                              : ((read_u8_0(sc_off + is1 + 4u) & 0xFu) | ((read_u8_0(sc_off + is1 - 4u) >> 6) << 4));
+        uint mn1 = (is1 < 4u) ? (read_u8_0(sc_off + is1 + 4u) & 63u)
+                              : ((read_u8_0(sc_off + is1 + 4u) >> 4) | ((read_u8_0(sc_off + is1) >> 6) << 4));
+        float s0 = d * float(sc0), m0 = dmin * float(mn0);
+        float s1 = d * float(sc1), m1 = dmin * float(mn1);
+        for (uint l = 0u; l < 32u; ++l) {
+            uint qb = read_u8_0(qs_off + j * 32u + l);
+            acc += (float(qb & 0xFu) * s0 - m0) * f1[xb + is0 * 32u + l]
+                 + (float(qb >> 4) * s1 - m1) * f1[xb + is1 * 32u + l];
+        }
+    }
+    return acc;
+}
+
+float dot_q4k_3(uint row_base, uint in_dim, uint x_off) {
+    uint t = gl_LocalInvocationID.x;
+    uint nb = in_dim / 256u;
+    uint n_sub = nb * 4u;
+    float acc = 0.0;
+    for (uint sg = t; sg < n_sub; sg += 32u) {
+        uint b = sg >> 2;
+        uint j = sg & 3u;
+        uint bo = row_base + b * 144u;
+        float d = unpackHalf2x16(read_u16_3(bo)).x;
+        float dmin = unpackHalf2x16(read_u16_3(bo + 2u)).x;
+        uint sc_off = bo + 4u;
+        uint qs_off = bo + 16u;
+        uint xb = x_off + b * 256u;
+        uint is0 = j * 2u, is1 = j * 2u + 1u;
+        uint sc0 = (is0 < 4u) ? (read_u8_3(sc_off + is0) & 63u)
+                              : ((read_u8_3(sc_off + is0 + 4u) & 0xFu) | ((read_u8_3(sc_off + is0 - 4u) >> 6) << 4));
+        uint mn0 = (is0 < 4u) ? (read_u8_3(sc_off + is0 + 4u) & 63u)
+                              : ((read_u8_3(sc_off + is0 + 4u) >> 4) | ((read_u8_3(sc_off + is0) >> 6) << 4));
+        uint sc1 = (is1 < 4u) ? (read_u8_3(sc_off + is1) & 63u)
+                              : ((read_u8_3(sc_off + is1 + 4u) & 0xFu) | ((read_u8_3(sc_off + is1 - 4u) >> 6) << 4));
+        uint mn1 = (is1 < 4u) ? (read_u8_3(sc_off + is1 + 4u) & 63u)
+                              : ((read_u8_3(sc_off + is1 + 4u) >> 4) | ((read_u8_3(sc_off + is1) >> 6) << 4));
+        float s0 = d * float(sc0), m0 = dmin * float(mn0);
+        float s1 = d * float(sc1), m1 = dmin * float(mn1);
+        for (uint l = 0u; l < 32u; ++l) {
+            uint qb = read_u8_3(qs_off + j * 32u + l);
+            acc += (float(qb & 0xFu) * s0 - m0) * f1[xb + is0 * 32u + l]
+                 + (float(qb >> 4) * s1 - m1) * f1[xb + is1 * 32u + l];
+        }
+    }
+    return acc;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        // Softmax top-K router: f1=logits (n_exp), f4=routes ([eid, weight] * n_used)
+        uint n_exp = pc.out_dim;
+        uint n_used = pc.in_dim;
+        for (uint i = t; i < n_exp; i += 32u) sh_logits[i] = f1[i];
+        barrier();
+        if (t == 0u) {
+            float mx = sh_logits[0];
+            for (uint i = 1u; i < n_exp; ++i) mx = max(mx, sh_logits[i]);
+            float sum_e = 0.0;
+            for (uint i = 0u; i < n_exp; ++i) {
+                sh_logits[i] = exp(sh_logits[i] - mx);
+                sum_e += sh_logits[i];
+            }
+            float inv_e = 1.0 / (sum_e + 1e-20);
+            for (uint i = 0u; i < n_exp; ++i) sh_logits[i] *= inv_e;
+            float top_sum = 0.0;
+            for (uint k = 0u; k < n_used; ++k) {
+                uint bi = 0u;
+                float bv = -1.0;
+                for (uint i = 0u; i < n_exp; ++i) {
+                    if (sh_logits[i] > bv) { bv = sh_logits[i]; bi = i; }
+                }
+                sh_logits[bi] = -1.0;
+                f4[k * 2u] = uintBitsToFloat(bi);
+                f4[k * 2u + 1u] = bv;
+                top_sum += bv;
+            }
+            if (pc.renorm != 0u && top_sum > 0.0) {
+                float inv = 1.0 / top_sum;
+                for (uint k = 0u; k < n_used; ++k) f4[k * 2u + 1u] *= inv;
+            }
+        }
+    } else if (pc.mode == 1u) {
+        // u0=gate_exps, u3=up_exps, f1=xn, f2=routes, f4=hidden (n_used * n_ff)
+        uint row = gl_WorkGroupID.x;
+        uint k = gl_WorkGroupID.y;
+        uint eid = floatBitsToUint(f2[k * 2u]);
+        uint exp_stride = pc.out_dim * pc.row_bytes;
+        uint off = eid * exp_stride + row * pc.row_bytes;
+        float gv = subgroupAdd(dot_q4k_0(off, pc.in_dim, 0u));
+        float uv = subgroupAdd(dot_q4k_3(off, pc.in_dim, 0u));
+        if (t == 0u) {
+            f4[k * pc.out_dim + row] = (gv / (1.0 + exp(-gv))) * uv;
+        }
+    } else if (pc.mode == 2u) {
+        // u0=down_exps, f1=hidden, f2=routes, f4=moe_out
+        uint row = gl_WorkGroupID.x;
+        uint exp_stride = pc.out_dim * pc.row_bytes;
+        float acc = 0.0;
+        for (uint k = 0u; k < pc.n_used; ++k) {
+            uint eid = floatBitsToUint(f2[k * 2u]);
+            float w = f2[k * 2u + 1u];
+            acc += dot_q4k_0(eid * exp_stride + row * pc.row_bytes, pc.in_dim, k * pc.in_dim) * w;
+        }
+        float tot = subgroupAdd(acc);
+        if (t == 0u) f4[row] = tot;
+    }
+}
