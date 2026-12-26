@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 from pathlib import Path
 import resource
 import threading
@@ -201,14 +202,26 @@ def discover_models(
     """Return both pre-converted Q4NX models and directly loadable `.gguf` models."""
     q4nx = discover_q4nx_models(Path(models_dir) if models_dir is not None else None)
     seen = {m["id"] for m in q4nx}
+    # Normalize pre-converted Q4NX IDs (stripping trailing -NPU2) so a raw .gguf
+    # discovered from ~/.lmstudio/models is hidden when its -NPU2 Q4NX copy exists.
+    q4nx_bases = set()
+    for m in q4nx:
+        low = m["id"].lower()
+        q4nx_bases.add(low)
+        if low.endswith("-npu2"):
+            q4nx_bases.add(low[:-5])
     # When an explicit models_dir is given without explicit gguf_dirs (e.g. unit tests),
     # also scan models_dir itself for `.gguf` files rather than leaking host-home GGUFs.
     effective_gguf_dirs = gguf_dirs if gguf_dirs is not None else ([models_dir] if models_dir is not None else None)
     ggufs = discover_gguf_models(effective_gguf_dirs)
     out = list(q4nx)
     for item in ggufs:
-        if item["id"] not in seen:
-            seen.add(item["id"])
+        gid = item["id"]
+        glow = gid.lower()
+        # Strip common trailing quant suffix (e.g. -q4_k_m, -q8_0) to match base -NPU2 Q4NX
+        gbase = re.sub(r"[-_](?:ud[-_])?(?:q[2-8]_[0-9a-z_]+|iq[1-4]_[a-z]+|bf16|f16|nvfp4.*)$", "", glow)
+        if gid not in seen and glow not in q4nx_bases and gbase not in q4nx_bases:
+            seen.add(gid)
             out.append(item)
     return out
 
