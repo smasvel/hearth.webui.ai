@@ -283,8 +283,13 @@ class Inkling2NpuEngine:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.hearth_inkling2_step.restype = ctypes.c_int
+        lib.hearth_inkling2_step_topk.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.hearth_inkling2_step_topk.restype = ctypes.c_int
 
-        vocab_size = int(cfg["vocab_size"])
+        vocab_unpadded = int(cfg.get("vocab_size_unpadded") or cfg["vocab_size"])
+        vocab_size = vocab_unpadded
         ctx = lib.hearth_inkling2_create(
             int(cfg["hidden_size"]), n_phys, int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]),
             int(cfg["head_dim"]), vocab_size, int(max_ctx), int(cfg.get("n_relative", 16)), int(cfg.get("n_relative_extent", 1024)),
@@ -818,8 +823,10 @@ class Inkling2NpuEngine:
             use_gpu = self._gpu_ctx is not None and self.npu._lib is not None and self._gpu_logits_buf is not None
             if use_gpu:
                 lib = self.npu._lib
-                assert lib is not None and self._gpu_logits_buf is not None
+                assert lib is not None
                 lib.hearth_inkling2_reset_state(self._gpu_ctx)
+                topk_vals = np.empty((256,), dtype=np.float32)
+                topk_ids = np.empty((256,), dtype=np.uint32)
                 emb_rows = (
                     self._sf.get_embedding_rows(prompt_ids)
                     if hasattr(self._sf, "get_embedding_rows")
@@ -829,13 +836,14 @@ class Inkling2NpuEngine:
                 for idx_p in range(n_p):
                     row_f32 = np.ascontiguousarray(emb_rows[idx_p], dtype=np.float32)
                     want_log = 1 if idx_p == n_p - 1 else 0
-                    rc = lib.hearth_inkling2_step(
+                    rc = lib.hearth_inkling2_step_topk(
                         self._gpu_ctx, int(row_f32.ctypes.data), idx_p, want_log,
-                        int(self._gpu_logits_buf.ctypes.data) if want_log else 0,
+                        int(topk_vals.ctypes.data) if want_log else 0,
+                        int(topk_ids.ctypes.data) if want_log else 0,
                     )
                     if rc != 0:
-                        raise RuntimeError(f"hearth_inkling2_step prefill failed at pos={idx_p}")
-                logits = self._gpu_logits_buf[: self._gpu_vocab_unpadded]
+                        raise RuntimeError(f"hearth_inkling2_step_topk prefill failed at pos={idx_p}")
+                logits = None
             else:
                 state = self._new_state()
                 logits = self._forward_tokens(prompt_ids, 0, state, compute_logits=True)
@@ -851,12 +859,29 @@ class Inkling2NpuEngine:
                 if self._cancel_event.is_set():
                     finish_reason = "cancelled"
                     break
-                assert logits is not None
-                next_id = sample_next_token(
-                    logits, temperature=temperature, top_k=top_k, top_p=top_p,
-                    repetition_penalty=repetition_penalty, frequency_penalty=frequency_penalty,
-                    presence_penalty=presence_penalty, recent_tokens=generated_ids, rng=rng,
-                )
+                if use_gpu:
+                    vals = topk_vals.copy()
+                    if repetition_penalty != 1.0 and generated_ids:
+                        recent_set = set(generated_ids[-64:])
+                        for ci in range(256):
+                            if int(topk_ids[ci]) in recent_set:
+                                vals[ci] = vals[ci] / repetition_penalty if vals[ci] > 0 else vals[ci] * repetition_penalty
+                    if temperature <= 0.0:
+                        next_id = int(topk_ids[int(np.argmax(vals))])
+                    else:
+                        idx_sel = sample_next_token(
+                            vals, temperature=temperature, top_k=min(top_k, 256), top_p=top_p,
+                            repetition_penalty=1.0, frequency_penalty=0.0, presence_penalty=0.0,
+                            recent_tokens=[], rng=rng,
+                        )
+                        next_id = int(topk_ids[idx_sel])
+                else:
+                    assert logits is not None
+                    next_id = sample_next_token(
+                        logits, temperature=temperature, top_k=top_k, top_p=top_p,
+                        repetition_penalty=repetition_penalty, frequency_penalty=frequency_penalty,
+                        presence_penalty=presence_penalty, recent_tokens=generated_ids, rng=rng,
+                    )
                 if next_id in tok.stop_token_ids:
                     finish_reason = "stop"
                     break
@@ -869,19 +894,18 @@ class Inkling2NpuEngine:
                 if step + 1 >= effective_max_tokens or self._cancel_event.is_set():
                     break
                 if use_gpu:
-                    assert self.npu._lib is not None and self._gpu_logits_buf is not None
+                    assert self.npu._lib is not None
                     row_f32 = (
                         np.ascontiguousarray(self._sf.get_embedding_rows([next_id])[0], dtype=np.float32)
                         if emb_tbl is None
                         else np.ascontiguousarray(emb_tbl[int(next_id) % emb_tbl.shape[0]], dtype=np.float32)
                     )
-                    rc = self.npu._lib.hearth_inkling2_step(
+                    rc = self.npu._lib.hearth_inkling2_step_topk(
                         self._gpu_ctx, int(row_f32.ctypes.data), pos, 1,
-                        int(self._gpu_logits_buf.ctypes.data),
+                        int(topk_vals.ctypes.data), int(topk_ids.ctypes.data),
                     )
                     if rc != 0:
-                        raise RuntimeError(f"hearth_inkling2_step decode failed at pos={pos}")
-                    logits = self._gpu_logits_buf[: self._gpu_vocab_unpadded]
+                        raise RuntimeError(f"hearth_inkling2_step_topk decode failed at pos={pos}")
                 else:
                     logits = self._forward_tokens([next_id], pos, state, compute_logits=True)
                 pos += 1

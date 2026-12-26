@@ -208,5 +208,42 @@ void main() {
         if (idx < pc.p0) {
             b0[idx] = pc.f0 * tanh(b0[idx] / pc.f0);
         }
+    } else if (pc.mode == 9) {
+        // Strided GPU top-256 reduction: dispatch(256, 1, 1), local_size_x=128
+        // b0=logits (p0=vocab_unpadded), b1=out_vals (256), b2=out_ids_as_float (256)
+        float best_v = -1e30;
+        uint best_i = 0u;
+        uint stride = 256u * 128u;
+        for (uint i = wg * 128u + t; i < pc.p0; i += stride) {
+            float v = b0[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        sh[t] = best_v;
+        // Store index in sh_scores? We have 128 threads, so do a simple 2-step reduction with sh[]
+        // Pack into 128-element shared arrays: reuse sh[128] for val and use a second shared uint array.
+        barrier();
+        // Reduce across 128 threads in shared memory
+        // (Use subgroupMax first for speed)
+        float sg_max = subgroupMax(best_v);
+        if (best_v == sg_max) {
+            sh[gl_SubgroupID] = best_v;
+            sh_scores[gl_SubgroupID] = uintBitsToFloat(best_i);
+        }
+        barrier();
+        if (t == 0u) {
+            float g_max = sh[0];
+            uint g_idx = floatBitsToUint(sh_scores[0]);
+            for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+                if (sh[s] > g_max) {
+                    g_max = sh[s];
+                    g_idx = floatBitsToUint(sh_scores[s]);
+                }
+            }
+            b1[wg] = g_max;
+            b2[wg] = uintBitsToFloat(g_idx);
+        }
     }
 }

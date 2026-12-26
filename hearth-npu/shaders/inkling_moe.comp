@@ -108,8 +108,11 @@ float dot_row_q8_0(uint row_base, uint in_dim, uint x_off) {
 float dot_row_q5_k(uint row_base, uint in_dim, uint x_off) {
     uint t = gl_LocalInvocationID.x;
     uint nb = in_dim / 256u;
+    uint n_sub = nb * 4u; // 4 sub-pairs (64 elems each) per Q5_K block -> 36 sub-pairs across 32 threads
     float acc = 0.0;
-    for (uint b = t; b < nb; b += 32u) {
+    for (uint sg = t; sg < n_sub; sg += 32u) {
+        uint b = sg >> 2;
+        uint j = sg & 3u;
         uint bo = row_base + b * 176u;
         float d = fp16_to_f32(read_u16(bo));
         float dmin = fp16_to_f32(read_u16(bo + 2u));
@@ -117,31 +120,28 @@ float dot_row_q5_k(uint row_base, uint in_dim, uint x_off) {
         uint qh_off = bo + 16u;
         uint qs_off = bo + 48u;
         uint xb = x_off + b * 256u;
-        uint u1 = 1u, u2 = 2u;
-        for (uint j = 0u; j < 4u; ++j) {
-            uint is0 = j * 2u;
-            uint is1 = j * 2u + 1u;
-            uint sc0 = (is0 < 4u) ? (read_u8(sc_off + is0) & 63u)
-                                  : ((read_u8(sc_off + is0 + 4u) & 0xFu) | ((read_u8(sc_off + is0 - 4u) >> 6) << 4));
-            uint mn0 = (is0 < 4u) ? (read_u8(sc_off + is0 + 4u) & 63u)
-                                  : ((read_u8(sc_off + is0 + 4u) >> 4) | ((read_u8(sc_off + is0) >> 6) << 4));
-            uint sc1 = (is1 < 4u) ? (read_u8(sc_off + is1) & 63u)
-                                  : ((read_u8(sc_off + is1 + 4u) & 0xFu) | ((read_u8(sc_off + is1 - 4u) >> 6) << 4));
-            uint mn1 = (is1 < 4u) ? (read_u8(sc_off + is1 + 4u) & 63u)
-                                  : ((read_u8(sc_off + is1 + 4u) >> 4) | ((read_u8(sc_off + is1) >> 6) << 4));
-            float s0 = d * float(sc0), m0 = dmin * float(mn0);
-            float s1 = d * float(sc1), m1 = dmin * float(mn1);
-            for (uint l = 0u; l < 32u; ++l) {
-                uint qb = read_u8(qs_off + j * 32u + l);
-                uint qhb = read_u8(qh_off + l);
-                float h1 = ((qhb & u1) != 0u) ? 16.0 : 0.0;
-                float h2 = ((qhb & u2) != 0u) ? 16.0 : 0.0;
-                float v0 = (float(qb & 0xFu) + h1) * s0 - m0;
-                float v1 = (float(qb >> 4) + h2) * s1 - m1;
-                acc += v0 * f1[xb + is0 * 32u + l] + v1 * f1[xb + is1 * 32u + l];
-            }
-            u1 <<= 2;
-            u2 <<= 2;
+        uint u1 = 1u << (j * 2u);
+        uint u2 = u1 << 1;
+        uint is0 = j * 2u;
+        uint is1 = j * 2u + 1u;
+        uint sc0 = (is0 < 4u) ? (read_u8(sc_off + is0) & 63u)
+                              : ((read_u8(sc_off + is0 + 4u) & 0xFu) | ((read_u8(sc_off + is0 - 4u) >> 6) << 4));
+        uint mn0 = (is0 < 4u) ? (read_u8(sc_off + is0 + 4u) & 63u)
+                              : ((read_u8(sc_off + is0 + 4u) >> 4) | ((read_u8(sc_off + is0) >> 6) << 4));
+        uint sc1 = (is1 < 4u) ? (read_u8(sc_off + is1) & 63u)
+                              : ((read_u8(sc_off + is1 + 4u) & 0xFu) | ((read_u8(sc_off + is1 - 4u) >> 6) << 4));
+        uint mn1 = (is1 < 4u) ? (read_u8(sc_off + is1 + 4u) & 63u)
+                              : ((read_u8(sc_off + is1 + 4u) >> 4) | ((read_u8(sc_off + is1) >> 6) << 4));
+        float s0 = d * float(sc0), m0 = dmin * float(mn0);
+        float s1 = d * float(sc1), m1 = dmin * float(mn1);
+        for (uint l = 0u; l < 32u; ++l) {
+            uint qb = read_u8(qs_off + j * 32u + l);
+            uint qhb = read_u8(qh_off + l);
+            float h1 = ((qhb & u1) != 0u) ? 16.0 : 0.0;
+            float h2 = ((qhb & u2) != 0u) ? 16.0 : 0.0;
+            float v0 = (float(qb & 0xFu) + h1) * s0 - m0;
+            float v1 = (float(qb >> 4) + h2) * s1 - m1;
+            acc += v0 * f1[xb + is0 * 32u + l] + v1 * f1[xb + is1 * 32u + l];
         }
     }
     return acc;

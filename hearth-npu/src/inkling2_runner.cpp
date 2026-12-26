@@ -119,7 +119,7 @@ struct hearth_inkling2_ctx {
     DecodeCommands::Buffer q_buf{}, k_raw{}, v_raw{}, k_dyn{}, v_dyn{}, k_buf{}, v_buf{}, r_buf{};
     DecodeCommands::Buffer sinks{}, out_heads{}, attn_gate_buf{}, attn_flat{}, attn_out_raw{}, attn_out{};
     DecodeCommands::Buffer router_logits{}, routes{}, moe_hidden{}, moe_out{}, ffn_out{};
-    DecodeCommands::Buffer cur_out{}, logits_buf{};
+    DecodeCommands::Buffer cur_out{}, logits_buf{}, topk_vals{}, topk_ids{};
     std::vector<SlotState> slots;
     bool finalized = false;
 
@@ -610,7 +610,9 @@ int hearth_inkling2_finalize(hearth_inkling2_ctx *ctx) {
         ctx->moe_out = ctx->alloc_f32(E);
         ctx->ffn_out = ctx->alloc_f32(E);
         ctx->cur_out = ctx->alloc_f32(E);
-        ctx->logits_buf = ctx->cmd->allocate(size_t(ctx->lm_head_rb) * 32u * sizeof(float), nullptr, true);
+        ctx->logits_buf = ctx->alloc_f32(size_t(ctx->lm_head_rb) * 32u);
+        ctx->topk_vals = ctx->cmd->allocate(256u * sizeof(float), nullptr, true);
+        ctx->topk_ids = ctx->cmd->allocate(256u * sizeof(uint32_t), nullptr, true);
 
         ctx->slots.resize(n_slots);
         for (int il = 0; il < n_slots; ++il) {
@@ -689,7 +691,10 @@ int hearth_inkling2_finalize(hearth_inkling2_ctx *ctx) {
             ctx->cmd->dispatch("inkling_ops", {ctx->logits_buf, ctx->dummy, ctx->dummy, ctx->dummy, ctx->dummy, ctx->dummy},
                                {8u, uint32_t(ctx->vocab_size), 0u, 0u, 0u, f2u(ctx->final_logit_softcapping), 0u, 0u},
                                div_ceil(uint32_t(ctx->vocab_size), 128u));
+            ctx->cmd->barrier();
         }
+        ctx->cmd->dispatch("inkling_ops", {ctx->logits_buf, ctx->topk_vals, ctx->topk_ids, ctx->dummy, ctx->dummy, ctx->dummy},
+                           {9u, uint32_t(ctx->vocab_size), 0u, 0u, 0u, 0u, 0u, 0u}, 256u);
         ctx->cmd->finish();
         ctx->finalized = true;
         return 0;
@@ -733,6 +738,32 @@ int hearth_inkling2_step(
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[hearth-npu] Inkling2Gpu step failed: %s\n", e.what());
+        return -1;
+    }
+}
+
+int hearth_inkling2_step_topk(
+    hearth_inkling2_ctx *ctx,
+    const float *embed_f32, int pos, int compute_logits,
+    float *out_vals, uint32_t *out_ids
+) {
+    if (!ctx || !ctx->finalized || pos < 0 || pos >= ctx->max_context) return -1;
+    try {
+        std::memcpy(ctx->cur.mapped, embed_f32, size_t(ctx->hidden_size) * sizeof(float));
+        auto *pb = static_cast<float *>(ctx->pos_buf.mapped);
+        uint32_t upos = uint32_t(pos);
+        std::memcpy(&pb[0], &upos, sizeof(uint32_t));
+        float ratio = std::max(1.0f, (float(pos) + 1.0f) / ctx->log_scale_floor);
+        pb[1] = 1.0f + ctx->log_scale_alpha * std::log(ratio);
+
+        ctx->cmd->run(compute_logits != 0);
+        if (compute_logits && out_vals && out_ids) {
+            std::memcpy(out_vals, ctx->topk_vals.mapped, 256u * sizeof(float));
+            std::memcpy(out_ids, ctx->topk_ids.mapped, 256u * sizeof(uint32_t));
+        }
+        return 0;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[hearth-npu] Inkling2Gpu step_topk failed: %s\n", e.what());
         return -1;
     }
 }

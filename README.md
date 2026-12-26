@@ -10,6 +10,8 @@
 > | **`llama.cpp`** (`b12977`, `-ngl 99`) | `Qwen4-35B-A3B-Q4_K_M` (32k ctx) | **87.19 tok/s** | **89.30 tok/s** |
 > | **Lemonade** (`llamacpp` recipe) | `Qwen4-35B-A3B-NVFP4-MTP-LOW` | **74.93 tok/s** | **88.71 tok/s** |
 > | **LM Studio** (`--gpu max`) | `Qwen4-35B-A3B-Q4_K_M` (32k ctx) | **71.53 tok/s** | **80.57 tok/s** |
+| **Hearth-NPU** (`inkling2_vulkan_gpu`) | `Inkling-2-Mini-UD-Q4_K_M-NPU2` (48 looped layers) | **44.07 tok/s** | **44.07 tok/s** |
+| **`llama.cpp`** (`b12977`, `-ngl 99`) | `Inkling-2-Mini-UD-Q4_K_M` (32k ctx) | **41.69 tok/s** | **41.85 tok/s** |
 
 [Install Hearth](#installation) · [Features](#features) ·
 [Supported backends](#supported-model-backends) ·
