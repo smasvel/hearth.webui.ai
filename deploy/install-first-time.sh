@@ -214,4 +214,11 @@ if command -v caddy >/dev/null; then
       echo "  sudo python3 $project_dir/tools/caddy_gateway_setup.py --system-file /etc/caddy/Caddyfile"
     fi
   fi
+  if [[ -f "$project_dir/tools/restrict_backend_listeners.py" ]]; then
+    python3 "$project_dir/tools/restrict_backend_listeners.py" || true
+  fi
+fi
+if [[ -x "$project_dir/deploy/setup-ufw-allowlist.sh" ]]; then
+  echo "To lock down LAN access with UFW after configuring Settings -> Network & Access -> Only allow listed IPs:"
+  echo "  sudo $project_dir/deploy/setup-ufw-allowlist.sh --from-hearth"
 fi
