@@ -174,16 +174,27 @@ void main() {
             mult = inversesqrt(sq_sum / float(hd) + 1e-6);
         }
         float tau = (pc.f1 > 0.5) ? b3[1] : 1.0;
-        uint dst_base = base;
-        if (pc.p3 != 0) {
+        if (pc.p3 != 0u) {
+            // Pack as FP16 pairs (hd / 2 uint32s per head) for 2x smaller KV cache & 2x attention bandwidth
+            for (uint i = t; i < hd; i += 128u) {
+                float v = b0[base + i] * mult;
+                if (pc.p2 != 0u) v *= b1[base + i];
+                sh[i] = v * tau;
+            }
+            barrier();
             uint pos = floatBitsToUint(b3[0]);
-            dst_base = pos * (pc.p1 * hd) + base;
-        }
-        for (uint i = t; i < hd; i += 128) {
-            float v = b0[base + i] * mult;
-            if (pc.p2 != 0) v *= b1[base + i];
-            v *= tau;
-            b2[dst_base + i] = v;
+            uint dst_base = (pos * (pc.p1 * hd) + base) >> 1;
+            uint half_hd = hd >> 1;
+            for (uint i = t; i < half_hd; i += 128u) {
+                uint packed = packHalf2x16(vec2(sh[2u * i], sh[2u * i + 1u]));
+                b2[dst_base + i] = uintBitsToFloat(packed);
+            }
+        } else {
+            for (uint i = t; i < hd; i += 128u) {
+                float v = b0[base + i] * mult;
+                if (pc.p2 != 0u) v *= b1[base + i];
+                b2[base + i] = v * tau;
+            }
         }
     } else if (pc.mode == 6) {
         // Gate mul: b2[i] = b0[i] * sigmoid(b1[i]); p0=dim

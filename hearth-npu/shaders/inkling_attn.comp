@@ -9,8 +9,8 @@ layout(binding = 0, std430) readonly buffer QBuf { float q[]; };
 layout(binding = 1, std430) readonly buffer RBuf { float r[]; };
 layout(binding = 2, std430) readonly buffer SinkBuf { float sinks[]; };
 layout(binding = 3, std430) readonly buffer RelBiasBuf { float rel_bias[]; }; // (n_extent, n_rel)
-layout(binding = 4, std430) readonly buffer KCache { float k_cache[]; };      // (cap, n_kv, head_dim)
-layout(binding = 5, std430) readonly buffer VCache { float v_cache[]; };      // (cap, n_kv, head_dim)
+layout(binding = 4, std430) readonly buffer KCache { uint k_cache[]; };       // FP16 packed: (cap, n_kv, head_dim/2)
+layout(binding = 5, std430) readonly buffer VCache { uint v_cache[]; };       // FP16 packed: (cap, n_kv, head_dim/2)
 layout(binding = 6, std430) readonly buffer PosBuf { float pos_buf[]; };      // [0]=uint pos
 layout(binding = 7, std430) writeonly buffer OutBuf { float out_h[]; };       // (n_head, head_dim)
 
@@ -33,7 +33,10 @@ void main() {
     uint pos = floatBitsToUint(pos_buf[0]);
     uint rep = pc.n_head / pc.n_kv;
     uint kh = h / rep;
-    uint kv_stride = pc.n_kv * pc.head_dim;
+    uint kv_stride_u32 = (pc.n_kv * pc.head_dim) >> 1;
+    uint hd_u32 = pc.head_dim >> 1;
+    uint t_u32 = t >> 1;
+    bool t_odd = (t & 1u) != 0u;
 
     float qv = q[h * pc.head_dim + t];
     if (t < pc.n_rel) {
@@ -53,8 +56,10 @@ void main() {
     float acc = 0.0;
 
     for (uint ti = t_start; ti <= pos; ++ti) {
-        uint kv_off = ti * kv_stride + kh * pc.head_dim;
-        float dot = subgroupAdd(qv * k_cache[kv_off + t]);
+        uint kv_off = ti * kv_stride_u32 + kh * hd_u32 + t_u32;
+        vec2 kp = unpackHalf2x16(k_cache[kv_off]);
+        float kv = t_odd ? kp.y : kp.x;
+        float dot = subgroupAdd(qv * kv);
         if (gl_SubgroupInvocationID == 0u) {
             sh[gl_SubgroupID] = dot;
         }
@@ -77,7 +82,9 @@ void main() {
         float exp_old = exp(m_val - new_m);
         float exp_cur = exp(score - new_m);
         l_val = l_val * exp_old + exp_cur;
-        acc = acc * exp_old + exp_cur * v_cache[kv_off + t];
+        vec2 vp = unpackHalf2x16(v_cache[kv_off]);
+        float vv = t_odd ? vp.y : vp.x;
+        acc = acc * exp_old + exp_cur * vv;
         m_val = new_m;
     }
 

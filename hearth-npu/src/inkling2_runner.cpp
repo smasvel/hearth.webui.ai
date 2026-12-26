@@ -616,8 +616,9 @@ int hearth_inkling2_finalize(hearth_inkling2_ctx *ctx) {
 
         ctx->slots.resize(n_slots);
         for (int il = 0; il < n_slots; ++il) {
-            ctx->slots[il].k_cache = ctx->alloc_f32(size_t(ctx->max_context) * K_DIM);
-            ctx->slots[il].v_cache = ctx->alloc_f32(size_t(ctx->max_context) * K_DIM);
+            // FP16 KV cache (2 bytes/elem = K_DIM/2 uint32s per token) -> 2x smaller VRAM & 2x bandwidth
+            ctx->slots[il].k_cache = ctx->alloc_f32((size_t(ctx->max_context) * K_DIM) / 2u);
+            ctx->slots[il].v_cache = ctx->alloc_f32((size_t(ctx->max_context) * K_DIM) / 2u);
             ctx->slots[il].conv_k = ctx->alloc_f32((NC - 1) * K_DIM);
             ctx->slots[il].conv_v = ctx->alloc_f32((NC - 1) * K_DIM);
             ctx->slots[il].conv_attn = ctx->alloc_f32((NC - 1) * E);
