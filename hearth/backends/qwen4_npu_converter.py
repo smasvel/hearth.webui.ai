@@ -1050,6 +1050,28 @@ def _dequant_raw_to_bf16(np, torch, raw: bytes, entry: GgufTensorEntry):
             - u.unsqueeze(-1)
         ).reshape(pt_shape)
         return w.to(torch.bfloat16).contiguous()
+    if tname == "Q6_K":
+        # Q6_K: 256 elements per 210-byte block (ql[128], qh[64], scales[16] int8, d[2] fp16)
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 210)
+        nb = b.shape[0]
+        ql = b[:, 0:128].reshape(nb, 2, 64)
+        qh = b[:, 128:192].reshape(nb, 2, 32)
+        sc = b[:, 192:208].view(np.int8).astype(np.float32).reshape(nb, 2, 8)
+        d = b[:, 208:210].copy().view(np.float16).astype(np.float32).reshape(nb, 1, 1)
+        out = np.empty((nb, 2, 128), dtype=np.float32)
+        q1 = ((ql[:, :, 0:32] & 0xF) | (((qh[:, :, 0:32] >> 0) & 3) << 4)).astype(np.int32) - 32
+        q2 = ((ql[:, :, 32:64] & 0xF) | (((qh[:, :, 0:32] >> 2) & 3) << 4)).astype(np.int32) - 32
+        q3 = ((ql[:, :, 0:32] >> 4) | (((qh[:, :, 0:32] >> 4) & 3) << 4)).astype(np.int32) - 32
+        q4 = ((ql[:, :, 32:64] >> 4) | (((qh[:, :, 0:32] >> 6) & 3) << 4)).astype(np.int32) - 32
+        out[:, :, 0:16] = d * sc[:, :, 0:1] * q1[:, :, 0:16]
+        out[:, :, 16:32] = d * sc[:, :, 1:2] * q1[:, :, 16:32]
+        out[:, :, 32:48] = d * sc[:, :, 2:3] * q2[:, :, 0:16]
+        out[:, :, 48:64] = d * sc[:, :, 3:4] * q2[:, :, 16:32]
+        out[:, :, 64:80] = d * sc[:, :, 4:5] * q3[:, :, 0:16]
+        out[:, :, 80:96] = d * sc[:, :, 5:6] * q3[:, :, 16:32]
+        out[:, :, 96:112] = d * sc[:, :, 6:7] * q4[:, :, 0:16]
+        out[:, :, 112:128] = d * sc[:, :, 7:8] * q4[:, :, 16:32]
+        return torch.from_numpy(out.reshape(pt_shape)).to(torch.bfloat16).contiguous()
     raise Qwen4NpuError(f"Cannot dequantize {entry.name} ({tname}) to BF16 directly.")
 
 

@@ -1,0 +1,136 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Qwen3.5 / Qwen3.8 Gated DeltaNet Vulkan kernels (parameterized for any n_kh, n_vh, k_dim=128, v_dim=128).
+// mode 0: Conv1D (kernel=4) + SiLU -> qkv_conv; dispatch(div_ceil(qkv_dim, 128), 1, 1)
+// mode 1: L2-norm Q (scaled by 1/sqrt(k_dim)) & K; dispatch(2 * n_kh, 1, 1)
+// mode 2: DeltaNet recurrence + RMSNorm + * silu(z); dispatch(n_vh, 1, 1)
+// mode 3: Split interleaved (n_heads, 2, head_dim) q_proj -> q_buf + gate_buf; dispatch(div_ceil(n_heads*head_dim, 128), 1, 1)
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) buffer B0 { float b0[]; };
+layout(binding = 1, std430) buffer B1 { float b1[]; };
+layout(binding = 2, std430) buffer B2 { float b2[]; };
+layout(binding = 3, std430) buffer B3 { float b3[]; };
+layout(binding = 4, std430) buffer B4 { float b4[]; };
+layout(binding = 5, std430) buffer B5 { float b5[]; };
+layout(binding = 6, std430) buffer B6 { float b6[]; };
+
+layout(push_constant) uniform Args {
+    uint mode;
+    uint p0;
+    uint p1;
+    uint p2;
+    uint p3;
+    float f0;
+    float f1;
+    uint p4;
+} pc;
+
+shared float sh[128];
+shared float sh_q[128];
+shared float sh_k[128];
+
+float reduce_sum(uint t, float v) {
+    float sg = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sh[gl_SubgroupID] = sg;
+    barrier();
+    float tot = (t < gl_NumSubgroups) ? sh[t] : 0.0;
+    tot = subgroupAdd(tot);
+    if (t == 0u) sh[0] = tot;
+    barrier();
+    return sh[0];
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if (pc.mode == 0u) {
+        // Conv1D (k=4) + SiLU: b0=qkv, b1=conv_buf (4*qkv_dim), b2=conv_w (4*qkv_dim, row-major [lag, ch]), b3=qkv_conv
+        // p0=qkv_dim
+        uint ch = wg * 128u + t;
+        if (ch < pc.p0) {
+            uint D = pc.p0;
+            float c1 = b1[1u * D + ch];
+            float c2 = b1[2u * D + ch];
+            float c3 = b1[3u * D + ch];
+            float c4 = b0[ch];
+            b1[0u * D + ch] = c1;
+            b1[1u * D + ch] = c2;
+            b1[2u * D + ch] = c3;
+            b1[3u * D + ch] = c4;
+            float v = c1 * b2[0u * D + ch] + c2 * b2[1u * D + ch] + c3 * b2[2u * D + ch] + c4 * b2[3u * D + ch];
+            b3[ch] = v / (1.0 + exp(-v));
+        }
+    } else if (pc.mode == 1u) {
+        // L2-norm Q (wg < n_kh, scaled by 1/sqrt(k_dim)) and K (wg >= n_kh) in-place in b0 (qkv_conv)
+        // p0=n_kh, p1=k_dim (128)
+        uint n_kh = pc.p0;
+        uint kd = pc.p1;
+        uint base = wg * kd;
+        float v = b0[base + t];
+        float sq = reduce_sum(t, v * v);
+        float inv = inversesqrt(sq + 1e-12);
+        if (wg < n_kh) inv *= inversesqrt(float(kd));
+        b0[base + t] = v * inv;
+    } else if (pc.mode == 2u) {
+        // DeltaNet recurrence + RMSNorm + * silu(z)
+        // Dispatch: (n_vh, 1, 1), local_size_x=128 (k_dim=128, v_dim=128)
+        // b0=qkv_conv, b1=z, b2=ssm_state (n_vh*128*128), b3=alpha_beta_params ([0..n_vh-1]=alpha, [n_vh..2*n_vh-1]=beta),
+        // b4=ssm_consts ([0..n_vh-1]=ssm_a, [n_vh..2*n_vh-1]=dt_bias, [2*n_vh..2*n_vh+127]=ssm_norm), b5=y_gated
+        // p0=n_kh, p1=n_vh, p2=k_dim (128), f0=eps
+        uint vh = wg;
+        uint n_kh = pc.p0;
+        uint n_vh = pc.p1;
+        uint kh = vh % n_kh; // tiled [0..n_kh-1, 0..n_kh-1]
+        uint qk_size = n_kh * 128u;
+
+        sh_q[t] = b0[kh * 128u + t];
+        sh_k[t] = b0[qk_size + kh * 128u + t];
+        float vv = b0[2u * qk_size + vh * 128u + t];
+        barrier();
+
+        float alpha_raw = b3[vh];
+        float beta_raw = b3[n_vh + vh];
+        float ssm_a = b4[vh];
+        float dt_bias = b4[n_vh + vh];
+        float sp_in = alpha_raw + dt_bias;
+        float sp = (sp_in > 20.0) ? sp_in : log(1.0 + exp(sp_in));
+        float decay = exp(clamp(ssm_a * sp, -50.0, 0.0));
+        float beta = 1.0 / (1.0 + exp(-beta_raw));
+
+        uint s_base = vh * 16384u; // 128 * 128
+        // v_pred[t] = sum_k S[k, t] * k[k] (after S *= decay)
+        float v_pred = 0.0;
+        for (uint k = 0u; k < 128u; ++k) {
+            float sv = b2[s_base + k * 128u + t] * decay;
+            b2[s_base + k * 128u + t] = sv;
+            v_pred += sv * sh_k[k];
+        }
+        float delta = (vv - v_pred) * beta;
+        float y_v = 0.0;
+        for (uint k = 0u; k < 128u; ++k) {
+            float sv = b2[s_base + k * 128u + t] + sh_k[k] * delta;
+            b2[s_base + k * 128u + t] = sv;
+            y_v += sv * sh_q[k];
+        }
+        // RMSNorm(y_v, ssm_norm) * silu(z)
+        float sq = reduce_sum(t, y_v * y_v);
+        float inv = inversesqrt(sq / 128.0 + pc.f0);
+        float wn = b4[2u * n_vh + t];
+        float zv = b1[vh * 128u + t];
+        float z_silu = zv / (1.0 + exp(-zv));
+        b5[vh * 128u + t] = (y_v * inv * wn) * z_silu;
+    } else if (pc.mode == 3u) {
+        // Split (n_heads, 2, head_dim) q_proj in b0 -> q_buf (b1) + gate_buf (b2)
+        // p0=n_heads, p1=head_dim
+        uint idx = wg * 128u + t;
+        uint total = pc.p0 * pc.p1;
+        if (idx < total) {
+            uint h = idx / pc.p1;
+            uint d = idx % pc.p1;
+            b1[idx] = b0[(h * 2u) * pc.p1 + d];
+            b2[idx] = b0[(h * 2u + 1u) * pc.p1 + d];
+        }
+    }
+}

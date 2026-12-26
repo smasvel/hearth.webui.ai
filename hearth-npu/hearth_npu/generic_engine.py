@@ -421,6 +421,7 @@ class GenericNpuEngine:
         self._sf: Any = None
         self._loaded_context_length: int | None = None
         self._dense_gpu_ctx: ctypes.c_void_p | None = None
+        self._qwen35_gpu_ctx: ctypes.c_void_p | None = None
         self._weights_cache: dict[str, np.ndarray] = {}
         self._f32_cache: dict[str, np.ndarray] = {}
         self._weights_cache_bytes: int = 0
@@ -533,18 +534,179 @@ class GenericNpuEngine:
             elif self._tokenizer is None and self.gguf_path is None:
                 self._tokenizer = Qwen4Tokenizer(self.tok_path)
             self._loaded_context_length = target_ctx
-            if (
-                cfg.get("model_type") == "dense_transformer"
-                and os.environ.get("HEARTH_NPU_GPU_DECODE", "1") != "0"
-            ):
-                self._init_dense_gpu_runner(min(target_ctx, 32768))
+            if os.environ.get("HEARTH_NPU_GPU_DECODE", "1") != "0":
+                if cfg.get("model_type") == "dense_transformer":
+                    self._init_dense_gpu_runner(min(target_ctx, 32768))
+                elif cfg.get("model_type") == "qwen35":
+                    self._init_qwen35_gpu_runner(min(target_ctx, 32768))
+            backend_name = (
+                "dense_vulkan_gpu" if self._dense_gpu_ctx else
+                ("qwen35_vulkan_gpu" if self._qwen35_gpu_ctx else f"generic_npu_{cfg.get('model_type', 'dense')}")
+            )
             return {
                 "loaded": True,
-                "backend": "dense_vulkan_gpu" if self._dense_gpu_ctx else f"generic_npu_{cfg.get('model_type', 'dense')}",
+                "backend": backend_name,
                 "load_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "loaded_context_length": target_ctx,
                 "max_context_length": max_ctx,
             }
+
+    def _init_qwen35_gpu_runner(self, max_ctx: int) -> None:
+        lib = self.npu._lib
+        if lib is None or not hasattr(lib, "hearth_qwen35_create"):
+            return
+        if self._qwen35_gpu_ctx is not None:
+            lib.hearth_qwen35_destroy(self._qwen35_gpu_ctx)
+            self._qwen35_gpu_ctx = None
+        cfg = self._config
+        n_layers = int(cfg["num_hidden_layers"])
+        head_dim = int(cfg["head_dim"])
+        k_dim = int(cfg.get("linear_key_head_dim", 128))
+        v_dim = int(cfg.get("linear_value_head_dim", 128))
+        if head_dim > 256 or k_dim != 128 or v_dim != 128:
+            return
+        lib.hearth_qwen35_create.restype = ctypes.c_void_p
+        lib.hearth_qwen35_create.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float,
+        ]
+        lib.hearth_qwen35_destroy.argtypes = [ctypes.c_void_p]
+        lib.hearth_qwen35_destroy.restype = None
+        lib.hearth_qwen35_set_global_weights.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.hearth_qwen35_set_global_weights.restype = ctypes.c_int
+        lib.hearth_qwen35_set_layer_weights.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.hearth_qwen35_set_layer_weights.restype = ctypes.c_int
+        lib.hearth_qwen35_finalize.argtypes = [ctypes.c_void_p]
+        lib.hearth_qwen35_finalize.restype = ctypes.c_int
+        lib.hearth_qwen35_reset_state.argtypes = [ctypes.c_void_p]
+        lib.hearth_qwen35_reset_state.restype = None
+        lib.hearth_qwen35_step_topk.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.hearth_qwen35_step_topk.restype = ctypes.c_int
+
+        eps = float(cfg.get("rms_norm_eps", 1e-6))
+        rope_theta = float(cfg.get("rope_theta", 10000000.0))
+        rope_dim = int(cfg.get("rope_dim", 64))
+        rope_type_int = 2 if _infer_rope_type(cfg) == "neox" else 0
+        interval = int(cfg.get("full_attention_interval", 4))
+        n_kh = int(cfg.get("linear_num_key_heads", 16))
+        n_vh = int(cfg.get("linear_num_value_heads", 16))
+        vocab_size = int(cfg.get("vocab_size_unpadded") or cfg["vocab_size"])
+
+        ctx = lib.hearth_qwen35_create(
+            int(cfg["hidden_size"]), n_layers, int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]),
+            head_dim, int(cfg["intermediate_size"]), vocab_size, int(max_ctx),
+            rope_dim, rope_type_int, interval, n_kh, n_vh, k_dim, v_dim,
+            eps, rope_theta,
+        )
+        if not ctx:
+            return
+
+        def _f32(key: str) -> tuple[np.ndarray | None, int]:
+            if key not in self._available_keys:
+                return None, 0
+            arr = np.ascontiguousarray(self._get_f32(key), dtype=np.float32)
+            return arr, int(arr.ctypes.data)
+
+        def _q8(key: str) -> tuple[np.ndarray | None, int, int, int]:
+            if key not in self._available_keys:
+                return None, 0, 0, 0
+            w = self._get_tensor(key)
+            if w.ndim != 3 or w.shape[2] != 8704:
+                raise RuntimeError(f"Non-Q8NX weight {key} shape={w.shape}")
+            wc = np.ascontiguousarray(w)
+            return wc, int(wc.ctypes.data), int(wc.shape[0]), int(wc.shape[1])
+
+        try:
+            fn_a, fn_p = _f32("model.norm.weight")
+            lm_key = "lm_head.weight" if "lm_head.weight" in self._available_keys else "model.embed_tokens.weight"
+            lm_a, lm_p, lm_rb, lm_kc = _q8(lm_key)
+            if lib.hearth_qwen35_set_global_weights(ctx, fn_p, lm_p, lm_rb, lm_kc) != 0:
+                raise RuntimeError("set_global_weights failed")
+
+            n_heads = int(cfg["num_attention_heads"])
+            for il in range(n_layers):
+                p = f"model.layers.{il}"
+                is_full = ((il + 1) % interval) == 0
+                keep: list[Any] = []
+                an_a, an_p = _f32(f"{p}.attn_norm.weight"); keep.append(an_a)
+                ffn_n_k = f"{p}.post_attention_norm.weight" if f"{p}.post_attention_norm.weight" in self._available_keys else f"{p}.ffn_norm.weight"
+                fnm_a, fnm_p = _f32(ffn_n_k); keep.append(fnm_a)
+
+                if not is_full:
+                    qkv = _q8(f"{p}.attn_qkv.weight"); keep.append(qkv[0])
+                    ag = _q8(f"{p}.attn_gate.weight"); keep.append(ag[0])
+                    so = _q8(f"{p}.ssm_out.weight"); keep.append(so[0])
+                    cw = np.asarray(self._get_f32(f"{p}.ssm_conv1d.weight"), dtype=np.float32)
+                    if cw.shape[0] != 4 and cw.shape[1] == 4:
+                        cw = cw.T
+                    cw_a = np.ascontiguousarray(cw, dtype=np.float32); keep.append(cw_a)
+                    al_a, al_p = _f32(f"{p}.ssm_alpha.weight"); keep.append(al_a)
+                    be_a, be_p = _f32(f"{p}.ssm_beta.weight"); keep.append(be_a)
+                    sa_a, sa_p = _f32(f"{p}.ssm_a"); keep.append(sa_a)
+                    dt_a, dt_p = _f32(f"{p}.ssm_dt.bias"); keep.append(dt_a)
+                    sn_a, sn_p = _f32(f"{p}.ssm_norm.weight"); keep.append(sn_a)
+                    aq = ak = av = ao = (None, 0, 0, 0)
+                    has_qg = 0
+                    qn_p = kn_p = 0
+                else:
+                    qkv = ag = so = (None, 0, 0, 0)
+                    cw_a = None
+                    al_p = be_p = sa_p = dt_p = sn_p = 0
+                    aq = _q8(f"{p}.attn_q.weight"); keep.append(aq[0])
+                    true_q = self._true_shapes.get(f"{p}.attn_q.weight")
+                    q_out_dim = int(true_q[0]) if true_q else (aq[2] * 32)
+                    has_qg = 1 if q_out_dim == (2 * n_heads * head_dim) else 0
+                    ak = _q8(f"{p}.attn_k.weight"); keep.append(ak[0])
+                    av = _q8(f"{p}.attn_v.weight"); keep.append(av[0])
+                    ao = _q8(f"{p}.attn_output.weight"); keep.append(ao[0])
+                    qn_a, qn_p = _f32(f"{p}.attn_q_norm.weight"); keep.append(qn_a)
+                    kn_a, kn_p = _f32(f"{p}.attn_k_norm.weight"); keep.append(kn_a)
+
+                fg = _q8(f"{p}.ffn_gate.weight"); keep.append(fg[0])
+                fu = _q8(f"{p}.ffn_up.weight"); keep.append(fu[0])
+                fd = _q8(f"{p}.ffn_down.weight"); keep.append(fd[0])
+
+                rc = lib.hearth_qwen35_set_layer_weights(
+                    ctx, il, 1 if is_full else 0,
+                    an_p, fnm_p,
+                    qkv[1], qkv[2], qkv[3], ag[1], ag[2], ag[3], so[1], so[2], so[3],
+                    int(cw_a.ctypes.data) if cw_a is not None else 0, al_p, be_p, sa_p, dt_p, sn_p,
+                    aq[1], aq[2], aq[3], has_qg, ak[1], ak[2], ak[3], av[1], av[2], av[3], ao[1], ao[2], ao[3],
+                    qn_p, kn_p,
+                    fg[1], fg[2], fg[3], fu[1], fu[2], fu[3], fd[1], fd[2], fd[3],
+                )
+                if rc != 0:
+                    raise RuntimeError(f"set_layer_weights({il}) failed")
+
+            if lib.hearth_qwen35_finalize(ctx) != 0:
+                raise RuntimeError("finalize failed")
+            self._qwen35_gpu_ctx = ctx
+        except Exception:
+            lib.hearth_qwen35_destroy(ctx)
+            self._qwen35_gpu_ctx = None
 
     def _init_dense_gpu_runner(self, max_ctx: int) -> None:
         lib = self.npu._lib
@@ -694,6 +856,9 @@ class GenericNpuEngine:
             if self._dense_gpu_ctx is not None and self.npu._lib is not None:
                 self.npu._lib.hearth_dense_destroy(self._dense_gpu_ctx)
                 self._dense_gpu_ctx = None
+            if self._qwen35_gpu_ctx is not None and self.npu._lib is not None:
+                self.npu._lib.hearth_qwen35_destroy(self._qwen35_gpu_ctx)
+                self._qwen35_gpu_ctx = None
             self._weights_cache.clear()
             self._f32_cache.clear()
             self._weights_cache_bytes = 0
@@ -1524,8 +1689,13 @@ class GenericNpuEngine:
             effective_max_tokens = min(max(1, int(max_tokens)), max(1, ctx_limit - len(prompt_ids)))
             rng = np.random.default_rng(seed)
 
-            if self._dense_gpu_ctx is not None and self.npu._lib is not None:
+            gpu_ctx = self._dense_gpu_ctx or self._qwen35_gpu_ctx
+            if gpu_ctx is not None and self.npu._lib is not None:
                 lib = self.npu._lib
+                is_q35 = self._qwen35_gpu_ctx is not None
+                step_fn = lib.hearth_qwen35_step_topk if is_q35 else lib.hearth_dense_step_topk
+                if is_q35:
+                    lib.hearth_qwen35_reset_state(gpu_ctx)
                 topk_vals = np.empty((256,), dtype=np.float32)
                 topk_ids = np.empty((256,), dtype=np.uint32)
                 t_pre0 = time.perf_counter()
@@ -1538,13 +1708,13 @@ class GenericNpuEngine:
                 for idx_p in range(n_p):
                     row_f32 = np.ascontiguousarray(emb_rows[idx_p], dtype=np.float32)
                     want_log = 1 if idx_p == n_p - 1 else 0
-                    rc = lib.hearth_dense_step_topk(
-                        self._dense_gpu_ctx, int(row_f32.ctypes.data), idx_p, want_log,
+                    rc = step_fn(
+                        gpu_ctx, int(row_f32.ctypes.data), idx_p, want_log,
                         int(topk_vals.ctypes.data) if want_log else 0,
                         int(topk_ids.ctypes.data) if want_log else 0,
                     )
                     if rc != 0:
-                        raise RuntimeError(f"hearth_dense_step_topk prefill failed at pos={idx_p}")
+                        raise RuntimeError(f"GPU prefill step failed at pos={idx_p}")
                 prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
 
                 generated_ids: list[int] = []
@@ -1588,12 +1758,12 @@ class GenericNpuEngine:
                         if emb_tbl is None
                         else np.ascontiguousarray(emb_tbl[int(next_id) % emb_tbl.shape[0]], dtype=np.float32)
                     )
-                    rc = lib.hearth_dense_step_topk(
-                        self._dense_gpu_ctx, int(row_f32.ctypes.data), pos, 1,
+                    rc = step_fn(
+                        gpu_ctx, int(row_f32.ctypes.data), pos, 1,
                         int(topk_vals.ctypes.data), int(topk_ids.ctypes.data),
                     )
                     if rc != 0:
-                        raise RuntimeError(f"hearth_dense_step_topk decode failed at pos={pos}")
+                        raise RuntimeError(f"GPU decode step failed at pos={pos}")
                     pos += 1
 
                 decode_ms = (time.perf_counter() - t_dec0) * 1000.0
@@ -1609,7 +1779,7 @@ class GenericNpuEngine:
                         "total_tokens": n_p + gen_count,
                     },
                     "timings": {
-                        "backend": "dense_vulkan_gpu",
+                        "backend": "qwen35_vulkan_gpu" if is_q35 else "dense_vulkan_gpu",
                         "prefill_ms": round(prefill_ms, 2),
                         "prefill_tok_per_s": round(n_p / max(prefill_ms / 1000.0, 1e-6), 3),
                         "decode_ms": round(decode_ms, 2),

@@ -18,12 +18,12 @@ find_program(GLSLC_EXECUTABLE glslc)
 
 set(HEARTH_NPU_SOURCES src/npu_engine.cpp src/qwen4_runner.cpp)
 if(Vulkan_FOUND AND GLSLC_EXECUTABLE)
-    list(APPEND HEARTH_NPU_SOURCES src/vk_igpu.cpp src/vk_decode.cpp src/inkling2_runner.cpp src/dense_runner.cpp)
+    list(APPEND HEARTH_NPU_SOURCES src/vk_igpu.cpp src/vk_decode.cpp src/inkling2_runner.cpp src/dense_runner.cpp src/qwen35_runner.cpp)
     file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
     set(HEARTH_VK_SHADERS q8nx_gemm q8nx_gemv q4k_gemv q4k_moe_gate_up q4k_moe_down
         deltanet_conv_norm deltanet_recurrence qwen_matvec qwen_mix qwen_route qwen_experts
         qwen_ple qwen_attention qwen_index qwen_select qwen_scores qwen_context qwen_gemv
-        inkling_ops inkling_attn inkling_moe dense_ops dense_attn)
+        inkling_ops inkling_attn inkling_moe dense_ops dense_attn qwen35_deltanet)
     set(HEARTH_VK_SPV_OUTPUTS)
     foreach(SH ${HEARTH_VK_SHADERS})
         set(SOURCE_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SH}.comp")
